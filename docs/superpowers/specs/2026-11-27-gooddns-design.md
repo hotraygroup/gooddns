@@ -169,7 +169,6 @@ nftset foreign #4:inet#gooddns#foreign_v4
 
 chnroute-file /var/lib/gooddns/china_ip.txt
 chnroute-refresh 24h
-chnroute-sources apnic,17mon
 
 cache-size 4096
 cache-max-ttl 600
@@ -189,7 +188,6 @@ log-level info
 | `nftset <cn\|foreign> #4:<family>#<table>#<set>` | 目标 nft set，**cn 与 foreign 各自独立可选**。未配置的一侧完全不写入，也不做任何 netlink 操作 |
 | `chnroute-file <path>` | 中国网段本地缓存文件路径，缺省 `/var/lib/gooddns/china_ip.txt`。父目录自动创建 |
 | `chnroute-refresh <duration>` | 后台刷新间隔，缺省 `24h` |
-| `chnroute-sources <apnic,17mon>` | 网段数据源，逗号分隔，缺省 `apnic,17mon`。见 3.2 的数据源盲区说明 |
 | `cache-size <n>` | 缓存条目上限，缺省 `4096`；`0` 禁用缓存 |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限，缺省 `600` |
 | `upstream-timeout <duration>` | 单个上游查询超时，缺省 `2s` |
@@ -219,31 +217,26 @@ log-level info
 
 ### 3.2 中国 IP 段（chnroute）
 
-**数据源**：APNIC delegated statistics。
+**数据源**：**只用 APNIC delegated statistics**，单一数据源。
 
 - URL：`https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest`
-- 格式：`apnic|CN|ipv4|<start>|<count>|<date>|allocated`
-- 解析：取 `apnic|CN|ipv4|*` 且末段为 `allocated` 或 `assigned` 的行，将 `[start, start+count)` 转成 IP 区间。**count 未必是 2 的幂**，故按区间而非单前缀处理（IPv4 段的 count 恰好都是 2 的幂，但解析器不依赖这一点）
-- 规模：实测 v4 8713 段；经区间合并后约 7000 个前缀
+- 格式：`apnic|CN|ipv4|<start>|<count>|<date>|<status>`
+- 解析：取国家字段为 `CN`、类型为 `ipv4`、状态为 `allocated` 或 `assigned` 的行，将 `[start, start+count)` 转成 IP 区间。**count 未必是 2 的幂**，故按区间而非单前缀处理（IPv4 段的 count 恰好都是 2 的幂，但解析器不依赖这一点）
+- 状态值：实测 CN 的 ipv4 行只有两种状态——`allocated`（8713 行）与 `assigned`（84 行），**两者都要纳入**。文件中的 `summary` 行国家字段是 `*`，会被 CN 过滤掉，不需特殊处理
+- 规模：8797 行；经区间合并后约 5500 个前缀（实测 `netipx.IPSetBuilder` 合并 8797 个区间得到 5499 个前缀）
 
 **只取 IPv4**：本项目的业务逻辑只处理 A 记录（AAAA 透传或丢弃，都不参与判定），因此网段表只加载 IPv4 部分。APNIC 文件中的 IPv6 行直接跳过。这既省内存，也让「中国 IP」的含义与实际写入 set 的内容严格一致。
 
-**数据源的已知盲区（实测）**：APNIC 的 CN 分配不等于「实际在中国运营的地址空间」。中国运营商与云厂商有大量地址注册在**香港、新加坡**等 APNIC 其他分区下。
-
-实测对比 APNIC-CN 与 17mon/china_ip_list（基于 whois + BGP 整理）：
-- APNIC CN 覆盖 8797 个前缀、约 3.43 亿地址（占 IPv4 的 8.0%）
-- 17mon 覆盖 7456 个前缀、约 3.54 亿地址（8.2%）
-- **635 个前缀（约 1324 万地址）在中国运营但不在 APNIC-CN 名单内**，典型的有 `43.0.0.0/10`、`8.160.0.0/11`（阿里云海外）、`43.168.0.0/14` 等
-
-实测佐证：`8.152.0.0` 在 APNIC 中登记为 `SG`（新加坡），但 ipinfo 查询该地址段返回 `CN Beijing / AS37963 Hangzhou Alibaba Advertising`。
-
-**影响**：这些海外注册的中国地址会被判为「非中国」，导致对应域名的 cn 应答被拒绝、改用 foreign 应答。实测中 `43.109.163.154`（阿里，APNIC 登记为 SG）与 `43.169.32.67`（腾讯，APNIC 登记为 SG）均被判为非中国，而 17mon 将其列为中国。
-
-**处置方案**：网段表支持**多数据源合并**——同时加载 APNIC-CN 与 17mon/china_ip_list 并求并集，以覆盖「注册地非中国但实际在中国运营」的地址段。17mon 无 IPv6 数据，但本项目只用 IPv4，两者恰好互补。
-
-由于两份数据的更新频率不同（APNIC 日更、17mon 季更），合并后的表需要分别记录来源与各自更新时间，刷新时各自独立更新。
-
 **判定数据结构**：`go4.org/netipx` 的 `IPSetBuilder`，构建后调用 `IPSet.Contains(addr)` 做二分查找。
+
+**单一数据源的已知取舍**：APNIC 的 CN 分配不等于「实际在中国运营的地址空间」。中国运营商与云厂商有部分地址注册在**香港、新加坡**等 APNIC 其他分区下，实测约有 635 个前缀（其中含 `43.0.0.0/10`、`8.160.0.0/11` 等阿里云/腾讯海外段）在中国运营但不在 APNIC-CN 名单内，这些地址会被判为「非中国」。
+
+本项目**确定只使用 APNIC 单一数据源**，不合并其他来源。理由：
+- APNIC 是权威的注册数据，日更、格式稳定、许可清晰（无 17mon 的 CC-BY-NC-SA 非商业限制）
+- 单一数据源意味着判定语义唯一且可解释——「中国 IP」= APNIC 登记给 CN 的地址空间，边界清晰无歧义
+- 避免多源更新频率不一致带来的维护复杂度
+
+已知代价：注册在境外但实际在中国运营的地址段会被判为非中国，导致对应域名的 cn 应答被拒绝、改用 foreign 应答。这是可接受的——这类地址段本就属于「境外节点」，走 foreign 路由在网络层面通常也是正确的。
 
 **加载流程**：
 
@@ -269,7 +262,7 @@ log-level info
 
 **为什么启动时拉不到数据就退出**：空网段表会让所有 IP 都被判定为非中国，导致所有查询都走 foreign 路由。这是个静默的错误行为，宁可启动失败。
 
-**缓存文件格式**：每行一个 CIDR，`#` 开头为注释。程序自己写出，格式与 17mon/china_ip_list 兼容，便于人工检查与外部工具消费。
+**缓存文件格式**：每行一个 CIDR，`#` 开头为注释。程序自己写出，采用通用的 `CIDR` 列表格式，便于人工检查与外部工具消费（如 `grep`、`ipcalc`）。
 
 ### 3.3 上游组（upstream）
 
@@ -469,7 +462,7 @@ resp.Truncate(size)               // 置 TC 位并裁剪记录
 **单元测试（无网络依赖）：**
 
 - `config`：各指令解析、错误配置必须报错；nftset 的四种组合（只 cn / 只 foreign / 两个 / 都不配）都能正确解析；`drop-ipv6` 的 yes/no 都能正确解析
-- `chnroute`：APNIC 文本解析（含边界：非 CN 行、allocated/assigned、count 转区间、IPv6 行被跳过）；17mon 文本解析；多源并集；`IsChina` 判定
+- `chnroute`：APNIC 文本解析（含边界：非 CN 行、非 CN 国家、`allocated` 与 `assigned` 两种状态都要纳入、`count` 转区间、IPv6 行被跳过、`summary` 行被忽略）；`IsChina` 判定
 - `chnroute` 原子更新：写 `.tmp` → rename；刷新过程中并发读取始终得到完整文件（可用 goroutine 循环读文件验证）
 - `selector`：选择策略全部分支 —— 全中国、含国外 IP、cn 失败、foreign 失败、两者失败、无 A 记录、0.0.0.0
 - `cache`：TTL 上限、LRU 淘汰、TTL=0 不缓存
