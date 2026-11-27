@@ -513,7 +513,7 @@ func TestDropIPv6DoesNotRewriteNonAAAAQueries(t *testing.T) {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
 		answer, _ := dns.NewRR("test.com. 60 IN NS ns1.test.com.")
-		authority, _ := dns.NewRR("test.com. 60 IN NS ns2.test.com.")
+		authority, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60")
 		msg.Answer = []dns.RR{answer}
 		msg.Ns = []dns.RR{authority}
 		return msg
@@ -524,8 +524,8 @@ func TestDropIPv6DoesNotRewriteNonAAAAQueries(t *testing.T) {
 	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeNS {
 		t.Fatalf("NS answer was rewritten: %v", resp.Answer)
 	}
-	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeNS {
-		t.Fatalf("NS authority was rewritten by drop-ipv6: %v", resp.Ns)
+	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
+		t.Fatalf("non-AAAA authority was rewritten by drop-ipv6: %v", resp.Ns)
 	}
 }
 
@@ -835,4 +835,126 @@ func TestHandleADropsUnsolicitedAnswerTypes(t *testing.T) {
 	}
 	check(s.Handle(request(dns.TypeA)))
 	check(s.Handle(request(dns.TypeA))) // cache hit
+}
+
+func TestHandleDropsUnrelatedAuthorityRecords(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		soa, _ := dns.NewRR("evil.example. 60 IN SOA ns.evil.example. hostmaster.evil.example. 1 2 3 4 60")
+		ns, _ := dns.NewRR("com. 60 IN NS ns.evil.example.")
+		msg.Answer = []dns.RR{a}
+		msg.Ns = []dns.RR{soa, ns}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	check := func(resp *dns.Msg) {
+		t.Helper()
+		for _, rr := range resp.Ns {
+			if strings.EqualFold(rr.Header().Name, "evil.example.") || rr.Header().Rrtype == dns.TypeNS {
+				t.Fatalf("unrelated authority record leaked: %v", rr)
+			}
+		}
+	}
+	check(s.Handle(request(dns.TypeA)))
+	check(s.Handle(request(dns.TypeA))) // cache hit
+}
+
+func TestSanitizeKeepsZoneNSECProof(t *testing.T) {
+	question := dns.Question{Name: "missing.test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	msg := new(dns.Msg)
+	msg.SetQuestion(question.Name, question.Qtype)
+	msg.Rcode = dns.RcodeNameError
+	soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60")
+	nsec, _ := dns.NewRR("aaa.test.com. 60 IN NSEC bbb.test.com. A NS RRSIG NSEC")
+	unrelated, _ := dns.NewRR("evil.example. 60 IN NSEC zzz.evil.example. A RRSIG NSEC")
+	sig := &dns.RRSIG{
+		Hdr:         dns.RR_Header{Name: "aaa.test.com.", Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 60},
+		TypeCovered: dns.TypeNSEC, Algorithm: dns.RSASHA256, Labels: 3, OrigTtl: 60, KeyTag: 1, SignerName: "test.com.", Signature: "AAAA",
+	}
+	msg.Ns = []dns.RR{soa, nsec, unrelated, sig}
+
+	sanitized := sanitizeAResponse(msg, question)
+	if sanitized == nil {
+		t.Fatal("sanitizeAResponse returned nil")
+	}
+	var haveSOA, haveNSEC, haveRRSIG bool
+	for _, rr := range sanitized.Ns {
+		switch rr.Header().Rrtype {
+		case dns.TypeSOA:
+			haveSOA = strings.EqualFold(rr.Header().Name, "test.com.")
+		case dns.TypeNSEC:
+			if strings.EqualFold(rr.Header().Name, "evil.example.") {
+				t.Fatalf("out-of-zone NSEC was kept: %v", rr)
+			}
+			haveNSEC = strings.EqualFold(rr.Header().Name, "aaa.test.com.")
+		case dns.TypeRRSIG:
+			haveRRSIG = true
+		}
+	}
+	if !haveSOA || !haveNSEC || !haveRRSIG {
+		t.Fatalf("authority after sanitize = %v, want SOA, zone NSEC and its RRSIG", sanitized.Ns)
+	}
+}
+
+func TestWithinZoneUsesLabelBoundaries(t *testing.T) {
+	tests := []struct {
+		name, zone string
+		want       bool
+	}{
+		{"test.com.", "test.com.", true},
+		{"a.test.com.", "test.com.", true},
+		{"nottest.com.", "test.com.", false},
+		{"a.test.com.", ".", true},
+		{"a.test.com.", "com.", true},
+	}
+	for _, tt := range tests {
+		if got := withinZone(tt.name, tt.zone); got != tt.want {
+			t.Fatalf("withinZone(%q, %q) = %v, want %v", tt.name, tt.zone, got, tt.want)
+		}
+	}
+}
+
+func TestAncestorNamesStopsAtRoot(t *testing.T) {
+	got := ancestorNames([]string{"a.test.com."})
+	for _, want := range []string{"a.test.com.", "test.com.", "com.", "."} {
+		if _, ok := got[want]; !ok {
+			t.Fatalf("ancestorNames missing %q: %v", want, got)
+		}
+	}
+	if len(got) != 4 {
+		t.Fatalf("ancestorNames = %v, want 4 entries", got)
+	}
+}
+
+func TestSanitizeRejectsEscapedDotAncestor(t *testing.T) {
+	question := dns.Question{Name: `foo\.test.com.`, Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	msg := new(dns.Msg)
+	msg.SetQuestion(question.Name, dns.TypeA)
+	soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60")
+	msg.Ns = []dns.RR{soa}
+
+	sanitized := sanitizeAResponse(msg, question)
+	if sanitized == nil {
+		t.Fatal("sanitizeAResponse returned nil")
+	}
+	if len(sanitized.Ns) != 0 {
+		t.Fatalf("authority = %v, want the non-ancestor SOA dropped", sanitized.Ns)
+	}
+}
+
+func TestWithinZoneHandlesEscapedDots(t *testing.T) {
+	if withinZone(`foo\.test.com.`, "test.com.") {
+		t.Fatal("foo\\.test.com. must not be treated as inside test.com.")
+	}
+	if withinZone("test.com.", `foo\.test.com.`) {
+		t.Fatal("test.com. must not be an ancestor of foo\\.test.com.")
+	}
+	if !withinZone(`bar.foo\.test.com.`, `foo\.test.com.`) {
+		t.Fatal("bar.foo\\.test.com. must be inside foo\\.test.com.")
+	}
 }

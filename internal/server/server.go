@@ -208,7 +208,7 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 		}
 	}
 	msg.Answer = filtered
-	sanitizeExtraSections(msg, question.Qclass)
+	sanitizeExtraSections(msg, question.Qclass, qname, chain)
 	return msg
 }
 
@@ -454,7 +454,7 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 		}
 	}
 	msg.Answer = filtered
-	sanitizeExtraSections(msg, question.Qclass)
+	sanitizeExtraSections(msg, question.Qclass, qname, chain)
 	return msg
 }
 
@@ -462,36 +462,97 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 // Address records belong only in the Answer section: a hostile upstream could
 // otherwise place an A record for an unrelated name in Extra, where the client
 // (and our cache) would treat it as validated additional data. Authority
-// records are limited to delegation and negative-answer types.
-func sanitizeExtraSections(msg *dns.Msg, qclass uint16) {
-	authority := make([]dns.RR, 0, len(msg.Ns))
+// records must be owned by an ancestor of the question (or of its CNAME chain),
+// with NSEC proofs confined to the zone that answered.
+func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []string) {
+	ancestors := ancestorNames(append([]string{qname}, chain...))
+
+	// The zone apex is the deepest ancestor that owns an SOA. It anchors the
+	// only authority data a recursive answer needs: the negative SOA and any
+	// NSEC/NSEC3 denial-of-existence proof.
+	zone := ""
 	for _, rr := range msg.Ns {
-		if rr.Header().Class == qclass && authorityTypeAllowed(rr) {
-			authority = append(authority, rr)
+		hdr := rr.Header()
+		if hdr.Class != qclass || hdr.Rrtype != dns.TypeSOA {
+			continue
+		}
+		owner := strings.ToLower(hdr.Name)
+		if _, ok := ancestors[owner]; ok && len(owner) > len(zone) {
+			zone = owner
 		}
 	}
-	msg.Ns = authority
+
+	type rrKey struct {
+		owner  string
+		rrtype uint16
+	}
+	selected := make([]dns.RR, 0, len(msg.Ns))
+	present := make(map[rrKey]struct{}, len(msg.Ns))
+	for _, rr := range msg.Ns {
+		hdr := rr.Header()
+		if hdr.Class != qclass {
+			continue
+		}
+		owner := strings.ToLower(hdr.Name)
+		switch hdr.Rrtype {
+		case dns.TypeSOA:
+			if zone == "" || owner != zone {
+				continue
+			}
+		case dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
+			if zone == "" || !withinZone(owner, zone) {
+				continue
+			}
+		default:
+			// RRSIGs are admitted in the second pass, only for data kept here.
+			continue
+		}
+		selected = append(selected, rr)
+		present[rrKey{owner, hdr.Rrtype}] = struct{}{}
+	}
+	for _, rr := range msg.Ns {
+		sig, isSig := rr.(*dns.RRSIG)
+		if !isSig || sig.Hdr.Class != qclass {
+			continue
+		}
+		if _, ok := present[rrKey{strings.ToLower(sig.Hdr.Name), sig.TypeCovered}]; ok {
+			selected = append(selected, rr)
+		}
+	}
+	msg.Ns = selected
 
 	// A recursive answer needs nothing from Additional; buildResponse adds
 	// its own OPT record.
 	msg.Extra = nil
 }
 
-func authorityTypeAllowed(rr dns.RR) bool {
-	switch rr.Header().Rrtype {
-	case dns.TypeSOA, dns.TypeNS, dns.TypeDS, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
-		return true
-	case dns.TypeRRSIG:
-		sig, ok := rr.(*dns.RRSIG)
-		if !ok {
-			return false
-		}
-		switch sig.TypeCovered {
-		case dns.TypeSOA, dns.TypeNS, dns.TypeDS, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
-			return true
+func ancestorNames(names []string) map[string]struct{} {
+	ancestors := make(map[string]struct{}, len(names)*3)
+	for _, name := range names {
+		current := strings.ToLower(dns.Fqdn(name))
+		for {
+			ancestors[current] = struct{}{}
+			if current == "." {
+				break
+			}
+			// Drop one label at a time. dns.Split is escape-aware, so an
+			// escaped dot inside a label is not mistaken for a separator.
+			offsets := dns.Split(current)
+			if len(offsets) < 2 {
+				current = "."
+				continue
+			}
+			current = current[offsets[1]:]
 		}
 	}
-	return false
+	return ancestors
+}
+
+// withinZone reports whether name is zone or a subdomain of it. Both arguments
+// are lower-case FQDNs. dns.IsSubDomain compares whole labels, so escaped dots
+// and look-alike suffixes such as "nottest.com." are handled correctly.
+func withinZone(name, zone string) bool {
+	return dns.IsSubDomain(zone, name)
 }
 
 func errorResponse(req *dns.Msg, rcode int) *dns.Msg {
