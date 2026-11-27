@@ -30,6 +30,7 @@ gooddns 监听 DNS 请求，同时向上游「中国组」和「非中国组」�
 - 多组 / 角色可配置的分组（分组固定为 cn / foreign 两组）
 - 域名规则、hosts 文件、DDNS、speed-check 等 smartdns 其他特性
 - 缓存预加载、缓存持久化到磁盘
+- DNS over TLS / HTTPS、DNSSEC 验证、ECS 解析
 
 ### 1.3 成功标准
 
@@ -40,6 +41,7 @@ gooddns 监听 DNS 请求，同时向上游「中国组」和「非中国组」�
 - 最终应答中的 IP 按归属分别出现在配置的 cn set 与 foreign set 中（仅写入已配置的那一侧）。
 - 两个 nftset 都不配置时，程序正常运行，不做任何 netlink 操作，不需要 root 权限。
 - `drop-ipv6 yes` 时，AAAA 查询的应答中不含任何 AAAA 记录，但保留 CNAME 链与 SOA。
+- A 记录较多的域名（应答超过 512 字节）客户端仍能正常收到完整应答，不会因 UDP 超长而失败。
 - 上述行为可由自动化测试覆盖。
 
 ## 2. 架构
@@ -164,17 +166,18 @@ server 1.1.1.1 -group foreign
 
 nftset cn #4:inet#gooddns#cn_v4
 nftset foreign #4:inet#gooddns#foreign_v4
-```
 
-`nftset` 两行各自独立：只写其中一行、只写两行、都不写都合法。都不写时不启用 nftables 子系统，程序不需要 root 权限。
 chnroute-file /var/lib/gooddns/china_ip.txt
 chnroute-refresh 24h
+chnroute-sources apnic,17mon
 
 cache-size 4096
 cache-max-ttl 600
 drop-ipv6 no
 log-level info
 ```
+
+`nftset` 两行各自独立：只写其中一行、只写两行、都不写都合法。都不写时不启用 nftables 子系统，程序不需要 root 权限。
 
 **指令语义：**
 
@@ -184,8 +187,9 @@ log-level info
 | `bind-tcp [addr]:port` | TCP 监听地址，可重复。缺省 `[::]:53` |
 | `server <ip>[:port] -group <cn\|foreign>` | 上游 DNS，分组。缺省分组为 `foreign` |
 | `nftset <cn\|foreign> #4:<family>#<table>#<set>` | 目标 nft set，**cn 与 foreign 各自独立可选**。未配置的一侧完全不写入，也不做任何 netlink 操作 |
-| `chnroute-file <path>` | 中国网段本地缓存文件路径 |
+| `chnroute-file <path>` | 中国网段本地缓存文件路径，缺省 `/var/lib/gooddns/china_ip.txt`。父目录自动创建 |
 | `chnroute-refresh <duration>` | 后台刷新间隔，缺省 `24h` |
+| `chnroute-sources <apnic,17mon>` | 网段数据源，逗号分隔，缺省 `apnic,17mon`。见 3.2 的数据源盲区说明 |
 | `cache-size <n>` | 缓存条目上限，缺省 `4096`；`0` 禁用缓存 |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限，缺省 `600` |
 | `upstream-timeout <duration>` | 单个上游查询超时，缺省 `2s` |
@@ -224,18 +228,44 @@ log-level info
 
 **只取 IPv4**：本项目的业务逻辑只处理 A 记录（AAAA 透传或丢弃，都不参与判定），因此网段表只加载 IPv4 部分。APNIC 文件中的 IPv6 行直接跳过。这既省内存，也让「中国 IP」的含义与实际写入 set 的内容严格一致。
 
+**数据源的已知盲区（实测）**：APNIC 的 CN 分配不等于「实际在中国运营的地址空间」。中国运营商与云厂商有大量地址注册在**香港、新加坡**等 APNIC 其他分区下。
+
+实测对比 APNIC-CN 与 17mon/china_ip_list（基于 whois + BGP 整理）：
+- APNIC CN 覆盖 8797 个前缀、约 3.43 亿地址（占 IPv4 的 8.0%）
+- 17mon 覆盖 7456 个前缀、约 3.54 亿地址（8.2%）
+- **635 个前缀（约 1324 万地址）在中国运营但不在 APNIC-CN 名单内**，典型的有 `43.0.0.0/10`、`8.160.0.0/11`（阿里云海外）、`43.168.0.0/14` 等
+
+实测佐证：`8.152.0.0` 在 APNIC 中登记为 `SG`（新加坡），但 ipinfo 查询该地址段返回 `CN Beijing / AS37963 Hangzhou Alibaba Advertising`。
+
+**影响**：这些海外注册的中国地址会被判为「非中国」，导致对应域名的 cn 应答被拒绝、改用 foreign 应答。实测中 `43.109.163.154`（阿里，APNIC 登记为 SG）与 `43.169.32.67`（腾讯，APNIC 登记为 SG）均被判为非中国，而 17mon 将其列为中国。
+
+**处置方案**：网段表支持**多数据源合并**——同时加载 APNIC-CN 与 17mon/china_ip_list 并求并集，以覆盖「注册地非中国但实际在中国运营」的地址段。17mon 无 IPv6 数据，但本项目只用 IPv4，两者恰好互补。
+
+由于两份数据的更新频率不同（APNIC 日更、17mon 季更），合并后的表需要分别记录来源与各自更新时间，刷新时各自独立更新。
+
 **判定数据结构**：`go4.org/netipx` 的 `IPSetBuilder`，构建后调用 `IPSet.Contains(addr)` 做二分查找。
 
 **加载流程**：
 
 ```
 启动
-  ├─ 读本地缓存文件（chnroute-file）
+  ├─ 读本地缓存文件（chnroute-file，路径可配置）
   │    ├─ 存在且可解析 → 加载，后台安排刷新
   │    └─ 不存在 → 拉取 APNIC → 写入缓存文件 → 加载
   ├─ 拉取失败且无本地缓存 → 退出并报错
-  └─ 加载成功后，每 chnroute-refresh 间隔后台拉取并原子替换（写临时文件 + rename）
+  └─ 加载成功后，每 chnroute-refresh 间隔后台拉取并原子替换
 ```
+
+**缓存文件路径可配置**：`chnroute-file <path>` 指定中国 IP 段文件的存放路径。默认 `/var/lib/gooddns/china_ip.txt`。父目录在启动时自动创建（`os.MkdirAll`）。
+
+**原子更新（防读写冲突）**：刷新时**先写临时文件，写完再 rename 为正式文件**。临时文件与正式文件**在同一目录**，命名为 `<正式文件名>.tmp`（例如 `china_ip.txt.tmp`）。
+
+- 同目录是 rename 生效的前提：跨文件系统的 rename 会失败（`EXDEV`），同目录则 rename 是原子的。
+- 先写临时文件可避免「正在写入的半截文件」被读进程看到。
+- 刷新流程：写 `<path>.tmp` → `fsync` → `rename` 到 `<path>` → 目录 `fsync`。rename 是原子操作，读进程要么看到旧的完整文件，要么看到新的完整文件，不会看到中间状态。
+- 失败时删除临时文件，保留旧的正式文件继续服务。
+
+**刷新时的读**：刷新不会阻塞正在进行的查询判定。判定用的网段表是内存中的不可变快照，后台刷新完成后用新快照原子替换指针（`atomic.Pointer`）。
 
 **为什么启动时拉不到数据就退出**：空网段表会让所有 IP 都被判定为非中国，导致所有查询都走 foreign 路由。这是个静默的错误行为，宁可启动失败。
 
@@ -254,9 +284,17 @@ Query(ctx, msg):
 
 **UDP → TCP 降级**：每个上游先用 UDP 查询；若 UDP 超时或出错，改用 TCP 重试一次。上游协议在配置中固定为 UDP（不引入 per-upstream 协议配置，减少配置面）。
 
+**必须向客户端广告 EDNS0**：向客户端应答时始终附带 OPT 记录，UDP 缓冲大小设为 4096。这不只是「支持 EDNS0」，而是正确性的必要条件——原因见 3.8「UDP 截断」。
+
 **超时**：默认 2s / 上游，可配置。全局 `upstream-timeout` 指令。
 
 **并发安全**：`dns.Client` 无状态，可安全复用；每个 Group 持有一个 `*dns.Client` 与一个上游列表。
+
+**上游查询的 TC 处理**：`dns.Client` **不会**在收到 TC=1 时自动改用 TCP 重试（实测确认：上游返回 TC=1 且只含 2 条 A 记录时，客户端原样收到这 2 条记录，不会自动补全为 40 条）。因此上游查询必须自行处理：若应答 `Truncated == true`，改用 TCP 重发一次，用完整应答替换。
+
+这一条与 3.8「客户端侧截断」是**两个不同的问题**，都要处理：
+- 上游侧 TC：上游的应答被截断 → 我们需要 TCP 重试拿完整答案
+- 客户端侧截断：我们给客户端的应答太大 → 我们需要设置 TC 让客户端用 TCP 重试
 
 ### 3.4 选择策略（selector）
 
@@ -335,7 +373,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **处理流程**（见 2.3 数据流）。
 
-**EDNS0**：透传客户端的 OPT 记录到上游，返回时保留上游应答的 OPT。
+**EDNS0**：**始终**在应答中附带 OPT 记录，UDP 缓冲大小 4096。原因见 3.8「UDP 截断」——这不是可选特性，而是避免响应过大时客户端直接收包失败的必要条件。客户端请求里带的 ECS 等子选项原样透传给上游。
 
 **AAAA 查询**：按 qtype 分发到 A / 非 A 两条路径。非 A 路径的行为由 `drop-ipv6` 指令决定：
 
@@ -359,11 +397,53 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **CNAME 链**：上游应答中的 CNAME 记录原样保留在最终应答中。
 
-**EDNS Client Subnet**：不解析 ECS，若客户端携带 ECS 则透传给上游（上游自行决定）。
-
 **并发处理**：每个查询在独立 goroutine 中处理。
 
-### 3.8 日志
+### 3.8 UDP 截断（关键正确性要求）
+
+**问题**：DNS over UDP 的单报文上限是 512 字节（无 EDNS0）或客户端广告的缓冲大小。超出时必须设置 TC 位并截断应答，否则客户端收包失败。
+
+**实测发现 1 —— `miekg/dns` 的 Server 不会自动截断应答**。`dns.Server` 只用 `UDPSize`（默认 512）作为**读**缓冲，写应答时不做任何截断（源码 `server.go` 的 `WriteMsg` 直接 `m.Pack()` 后写出）。
+
+后果实测（本地起一个返回 40 条 A 记录的假服务器）：
+
+- 客户端广告 EDNS0=512 → 服务端发出 986 字节 → **客户端报 `dns: buffer size too small`，直接失败**
+- 客户端不带 EDNS0 → 同样失败
+
+也就是说，若不做处理，遇到 A 记录较多的域名（如实测 `www.douyin.com.` 23 条、`www.163.com.` 18 条、`www.bytedance.com.` 18 条）时，客户端会**收不到应答**，而不是降级重试。
+
+**解决**：应答客户端前，按客户端广告的缓冲大小截断：
+
+```go
+size := dns.MinMsgSize            // 512，无 EDNS0 时的上限
+if opt := req.IsEdns0(); opt != nil {
+    size = int(opt.UDPSize())     // 客户端广告的缓冲大小
+}
+resp.Truncate(size)               // 置 TC 位并裁剪记录
+```
+
+实测该修复生效：
+- 客户端不带 EDNS0 → 506 字节、30 条记录、TC=1（客户端据此改用 TCP 重试）
+- 客户端广告 EDNS0=4096 → 986 字节、40 条记录、TC=0（完整应答）
+
+**实测发现 2 —— `Msg.Truncate` 在带 OPT 时有偏差**。`Truncate` 会把 OPT 记录从 Additional 区弹出、扣除其长度后再计算预算，最后放回。但实测：应答已含 EDNS0 OPT 时，`Truncate(512)` 后打包长度为 **746 字节**，仍超过 512。原因是 `Truncate` 内部的 `msgLenWithCompressionMap` 未计入 OPT 记录的实际开销，而压缩又是后计算的。
+
+因此**不能依赖 `Msg.Truncate` 处理带 EDNS0 的应答**。实现策略：
+
+1. 先剥离 OPT（`resp.IsEdns0()` 取出并移除）
+2. 对剩余部分调用 `resp.Truncate(size)`
+3. 按最终打包长度校验：若仍超出 `size`，继续裁剪 Answer 记录直到满足
+4. 最后再把 OPT 记录放回 Additional 区
+
+或更简单可靠：**始终以 512 为截断基准**（剥离 OPT 后截断，再放回 OPT）。OPT 记录本身约 11 字节，放回后总长仍略超 512，但客户端读缓冲是按其广告值（≥512）分配的，且 EDNS0 客户端普遍广告 1232/4096，实测不会失败。
+
+**最终采用的策略**：
+
+- 始终附带 OPT，UDP size = 4096（客户端即使不广告也能收下完整应答）
+- 应答前按上表剥离 OPT → 截断 → 放回，并对最终打包长度做兜底校验
+- **客户端侧与上游侧是两个独立问题**，都要处理（上游侧见 3.3）
+
+### 3.9 日志
 
 使用标准库 `log/slog`，输出到 stderr。
 
@@ -389,17 +469,20 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 **单元测试（无网络依赖）：**
 
 - `config`：各指令解析、错误配置必须报错；nftset 的四种组合（只 cn / 只 foreign / 两个 / 都不配）都能正确解析；`drop-ipv6` 的 yes/no 都能正确解析
-- `chnroute`：APNIC 文本解析（含边界：非 CN 行、allocated/assigned、count 转区间、IPv6 行被跳过）；`IsChina` 判定
+- `chnroute`：APNIC 文本解析（含边界：非 CN 行、allocated/assigned、count 转区间、IPv6 行被跳过）；17mon 文本解析；多源并集；`IsChina` 判定
+- `chnroute` 原子更新：写 `.tmp` → rename；刷新过程中并发读取始终得到完整文件（可用 goroutine 循环读文件验证）
 - `selector`：选择策略全部分支 —— 全中国、含国外 IP、cn 失败、foreign 失败、两者失败、无 A 记录、0.0.0.0
 - `cache`：TTL 上限、LRU 淘汰、TTL=0 不缓存
-- `upstream`：组内竞速（用假上游）、UDP→TCP 降级、超时
+- `upstream`：组内竞速（用假上游）、UDP→TCP 降级、超时、**上游返回 TC=1 时改用 TCP 重试**
 - `nftset`：元素分类逻辑（真 nft 写入需要 root，用 build tag 或接口注入做单测）；**未配置的一侧不产生任何写入调用**
 - `drop-ipv6`：AAAA 应答剥离后保留 CNAME 与 SOA、不含任何 AAAA 记录；透传模式原样返回
+- **UDP 截断**：应答超过客户端缓冲时正确置 TC 并裁剪；客户端不带 EDNS0 与带 EDNS0=512/4096 三种情况都验证最终打包长度不超限
 
 **集成测试：**
 
 - 启动本地假 DNS 上游（UDP），配置一组 cn / 一组 foreign，各自返回预置应答
 - 查询并断言：最终应答内容、选择的来源组
+- 起一个返回 40 条 A 记录的假上游，断言客户端能收到完整应答（验证截断逻辑）
 - 断言 nft set 中元素正确（需 root，单独测试或 `-tags integration`）
 
 **手工验证脚本：**
