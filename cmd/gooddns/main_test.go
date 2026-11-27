@@ -1,0 +1,62 @@
+package main
+
+import (
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadFirstChinaFileSkipsUnreadableCandidate(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "china_ip_list.txt")
+	if err := os.WriteFile(valid, []byte("# generated list\n1.0.0.0/8\n"), 0o644); err != nil {
+		t.Fatalf("write test list: %v", err)
+	}
+
+	set, used, err := loadFirstChinaFile([]string{filepath.Join(dir, "missing.txt"), valid})
+	if err != nil {
+		t.Fatalf("loadFirstChinaFile: %v", err)
+	}
+	if used != valid {
+		t.Fatalf("used path = %q, want %q", used, valid)
+	}
+	if !set.IsChina(net.ParseIP("1.2.3.4")) {
+		t.Fatal("loaded set does not contain 1.2.3.4")
+	}
+}
+
+func TestLoadFirstChinaFileReportsAllFailures(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.txt")
+	second := filepath.Join(dir, "second.txt")
+	if _, _, err := loadFirstChinaFile([]string{first, second}); err == nil {
+		t.Fatal("loadFirstChinaFile returned nil error for missing files")
+	}
+	if _, _, err := loadFirstChinaFile(nil); err == nil {
+		t.Fatal("loadFirstChinaFile returned nil error for an empty candidate list")
+	}
+}
+
+func TestChinaFileCandidatesStartWithConfiguredPathAndIncludeBundledList(t *testing.T) {
+	configured := filepath.Join(t.TempDir(), "china.txt")
+	paths := chinaFileCandidates(configured)
+	if len(paths) == 0 || paths[0] != configured {
+		t.Fatalf("paths = %v, want configured path first", paths)
+	}
+	want := filepath.Join("etc", "china_ip_list.txt")
+	found := false
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if seen[path] {
+			t.Fatalf("duplicate candidate %q in %v", path, paths)
+		}
+		seen[path] = true
+		if path == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("paths = %v, want bundled candidate %q", paths, want)
+	}
+}
