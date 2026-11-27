@@ -1,1 +1,97 @@
 # gooddns
+
+gooddns 是一个用 Go 编写的精简版 SmartDNS 转发器。它并发查询中国和非中国上游 DNS，再按应答 A 记录的 IP 归属选择最终结果，并可把 IP 写入对应的 nftables set。
+
+## 特性
+
+- 多个上游 DNS 固定分为 `cn` 与 `foreign` 两组；每组内部并发竞速。
+- 并发查询两组，根据 APNIC 中国 IPv4 网段判断采用哪组结果；一组失败时使用另一组的成功结果。
+- 支持 UDP 与 TCP 客户端连接，以及上游 UDP 查询失败或截断时回退到 TCP。
+- 支持 A 记录答案缓存、客户端 EDNS0 缓冲限制和 UDP 截断。
+- AAAA 默认透传；`drop-ipv6 yes` 会移除 AAAA 答案，同时保留 CNAME 和 SOA。
+- 可选地将最终答案中的中国和非中国 IPv4 地址分别写入 nftables set。set 需要预先创建，gooddns 不会创建或清理 set 元素。
+- 仓库提供 APNIC 数据快照：`etc/china_ip_list.txt`，于 2026-11-27 生成，含 5,499 个 IPv4 前缀；配置的 `chnroute-file` 不可读时会自动尝试该快照及常见安装位置，便于离线启动。运行时会按 `chnroute-refresh` 周期从 APNIC 更新。
+
+## 构建和运行
+
+需要 Go 1.25 或更新版本。
+
+```sh
+go build -o gooddns ./cmd/gooddns
+./gooddns -v
+./gooddns -c ./etc/gooddns.conf
+```
+
+默认配置路径是 `/etc/gooddns/gooddns.conf`。程序会先读取配置的 `chnroute-file`；文件不可读时依次尝试程序目录、工作目录的 `etc/china_ip_list.txt`，以及 `/usr/share/gooddns/`、`/etc/gooddns/` 下的同名快照；仍不可用则从 APNIC 下载并保存。若所有来源都失败，程序会报错退出。
+
+## 配置
+
+每行一个指令，空行和以 `#` 开头的行会忽略；行尾 `\` 可续行。
+
+| 指令 | 说明 |
+|---|---|
+| `bind <host:port>` | UDP 监听地址，可重复；默认 `[::]:53` |
+| `bind-tcp <host:port>` | TCP 监听地址，可重复；默认 `[::]:53` |
+| `server <ip[:port]> [-group cn\|foreign]` | 上游 DNS，可重复；未指定组时默认为 `foreign`；`cn` 与 `foreign` 都至少需要一个上游 |
+| `nftset cn #4:<family>#<table>#<set>` | 中国 IP 的 nftables 目标；可省略 |
+| `nftset foreign #4:<family>#<table>#<set>` | 非中国 IP 的 nftables 目标；可省略 |
+| `chnroute-file <path>` | 中国 IP 前缀本地文件；默认 `/var/lib/gooddns/china_ip.txt` |
+| `chnroute-refresh <duration>` | APNIC 刷新周期；默认 `24h` |
+| `cache-size <n>` | 缓存上限；默认 `4096`，`0` 禁用缓存 |
+| `cache-max-ttl <seconds>` | 缓存 TTL 上限；默认 `600` 秒，`0` 禁用缓存 |
+| `upstream-timeout <duration>` | 上游查询超时；默认 `2s` |
+| `drop-ipv6 <yes\|no>` | 是否移除 AAAA 答案；默认 `no` |
+| `log-level <debug\|info\|warn\|error>` | 日志级别；默认 `info` |
+
+示例配置：
+
+```conf
+bind 127.0.0.1:53
+bind-tcp 127.0.0.1:53
+
+server 223.5.5.5 -group cn
+server 119.29.29.29 -group cn
+server 8.8.8.8 -group foreign
+server 1.1.1.1 -group foreign
+
+nftset cn #4:inet#gooddns#cn_v4
+nftset foreign #4:inet#gooddns#foreign_v4
+
+chnroute-file /var/lib/gooddns/china_ip.txt
+chnroute-refresh 24h
+cache-size 4096
+cache-max-ttl 600
+upstream-timeout 2s
+drop-ipv6 no
+log-level info
+```
+
+只配置一个或两个 `nftset` 都有效；两行都省略时程序不会访问 nftables。解析完成后可使用：
+
+```sh
+dig @127.0.0.1 www.baidu.com A
+```
+
+### nftables 准备
+
+只创建配置里实际使用的 set。以下命令创建两个示例 set：
+
+```sh
+nft add table inet gooddns
+nft add set inet gooddns cn_v4 '{ type ipv4_addr; }'
+nft add set inet gooddns foreign_v4 '{ type ipv4_addr; }'
+```
+
+绑定 53 端口需要 root 或 `CAP_NET_BIND_SERVICE`。配置了 nftset 时，写入 set 需要 root 或 `CAP_NET_ADMIN`；未配置 nftset 时不需要该权限。nftables 元素永久保留，需要由系统管理规则决定何时清理。
+
+示例验证脚本位于 `scripts/verify.sh`，会查询配置的公开上游并检查 nftables set。
+
+## 中国 IP 数据说明
+
+默认快照按 APNIC delegated statistics 数据生成，只包含 `apnic|CN|ipv4` 中状态为 `allocated` 或 `assigned` 的范围；APNIC 文件中的 IPv6 范围不参与判断。运行时后台刷新失败时保留当前内存快照并继续服务。
+
+APNIC 注册国家不完全等同于网络实际运营位置。部分中国运营的地址段注册在香港、新加坡等其他地区，因此可能被分类为非中国。gooddns 有意只使用 APNIC 这一数据源，不混合其他列表。
+
+## 服务管理
+
+`etc/gooddns.service` 提供了一个 systemd 示例。按本机安装路径和配置文件位置修改 `ExecStart` 后，可复制到 `/etc/systemd/system/` 使用。

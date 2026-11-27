@@ -1,0 +1,17 @@
+[Unit]
+Description=gooddns - lightweight China-aware DNS forwarder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gooddns -c /etc/gooddns/gooddns.conf
+Restart=on-failure
+RestartSec=5
+# Writing nftables sets requires CAP_NET_ADMIN; remove it if nftset is unused.
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
