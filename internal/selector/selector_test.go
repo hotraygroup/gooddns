@@ -44,6 +44,14 @@ func TestSelectAllChina(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+func TestSelectNilChinaSetTreatsCNAnswerAsForeign(t *testing.T) {
+	cn := msgWithA("1.1.1.1")
+	foreign := msgWithA("9.9.9.9")
+	got := Select(cn, foreign, nil)
+	if got.Source != SourceForeign || got.Response != foreign {
+		t.Fatalf("got %+v, want foreign response without China data", got)
+	}
+}
 func TestSelectMixedRejectsCN(t *testing.T) {
 	cn, foreign := msgWithA("1.1.1.1", "8.8.8.8"), msgWithA("9.9.9.9")
 	got := Select(cn, foreign, testChinaSet(t))
