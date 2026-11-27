@@ -126,23 +126,37 @@ func TestParseNftSetCombinations(t *testing.T) {
 
 func TestParseErrors(t *testing.T) {
 	cases := []string{
-		"nftset cn #4:inet#t\n",           // 缺 set 段
-		"nftset cn #4:inet\n",             // 缺 table#set
-		"nftset cn inet#t#s\n",            // 缺 #4: 前缀
-		"nftset bogus #4:inet#t#s\n",      // 未知分组
-		"server 8.8.8.8 -group bogus\n",   // 未知分组
-		"server notanip -group cn\n",      // 非法 IP
-		"bogus-directive value\n",         // 未知指令
-		"cache-size notanumber\n",         // 非法整数
-		"chnroute-refresh notaduration\n", // 非法时长
-		"bind 1.2.3.4\n",                  // bind 缺端口
-		"bind-tcp notanaddr\n",            // bind-tcp 非法地址
-		"drop-ipv6 maybe\n",               // drop-ipv6 非 yes/no
+		"nftset cn #4:inet#t\n",               // 缺 set 段
+		"nftset cn #4:inet\n",                 // 缺 table#set
+		"nftset cn inet#t#s\n",                // 缺 #4: 前缀
+		"nftset bogus #4:inet#t#s\n",          // 未知分组
+		"server 8.8.8.8 -group bogus\n",       // 未知分组
+		"server notanip -group cn\n",          // 非法 IP
+		"server 8.8.8.8:notaport -group cn\n", // 非法端口
+		"server 8.8.8.8:70000 -group cn\n",    // 端口超出范围
+		"server 8.8.8.8:0 -group cn\n",        // 端口 0 不可用
+		"server 8.8.8.8: -group cn\n",         // 空端口
+		"bogus-directive value\n",             // 未知指令
+		"cache-size notanumber\n",             // 非法整数
+		"chnroute-refresh notaduration\n",     // 非法时长
+		"bind 1.2.3.4\n",                      // bind 缺端口
+		"bind-tcp notanaddr\n",                // bind-tcp 非法地址
+		"drop-ipv6 maybe\n",                   // drop-ipv6 非 yes/no
 	}
 	for _, in := range cases {
 		if _, err := Parse(strings.NewReader(in)); err == nil {
 			t.Errorf("Parse(%q) expected error, got nil", in)
 		}
+	}
+}
+
+func TestParseAcceptsIPv6ServerWithPort(t *testing.T) {
+	c, err := Parse(strings.NewReader("server [2001:4860:4860::8888]:53 -group foreign\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(c.Upstreams) != 1 || c.Upstreams[0].Addr != "[2001:4860:4860::8888]:53" {
+		t.Fatalf("Upstreams = %+v", c.Upstreams)
 	}
 }
 

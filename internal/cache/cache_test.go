@@ -103,3 +103,17 @@ func TestZeroMaxTTLNotCached(t *testing.T) {
 		t.Fatal("entry was cached with zero maximum TTL")
 	}
 }
+
+func TestGetAgesAndClampsTTL(t *testing.T) {
+	c := New(10, 30*time.Second)
+	c.Set("aged", testMsg(3600), time.Hour)
+	time.Sleep(1100 * time.Millisecond)
+	got, ok := c.Get("aged")
+	if !ok {
+		t.Fatal("expected a hit before the entry expires")
+	}
+	ttl := got.Answer[0].Header().Ttl
+	if ttl == 0 || ttl > 30 {
+		t.Fatalf("TTL = %d, want a positive value no greater than cache-max-ttl (30)", ttl)
+	}
+}

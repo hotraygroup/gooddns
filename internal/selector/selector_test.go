@@ -128,6 +128,32 @@ func TestSelectTTLMatchesResponse(t *testing.T) {
 		t.Fatalf("TTL = %v", got.TTL)
 	}
 }
+func TestSelectTTLUsesMinWhenBothGroupsSucceed(t *testing.T) {
+	cn, foreign := msgWithA("1.1.1.1"), msgWithA("9.9.9.9")
+	cn.Answer[0].Header().Ttl = 300
+	foreign.Answer[0].Header().Ttl = 60
+	got := Select(cn, foreign, testChinaSet(t))
+	if got.Source != SourceCN {
+		t.Fatalf("Source = %v, want cn", got.Source)
+	}
+	if got.TTL != 60*time.Second {
+		t.Fatalf("TTL = %v, want the minimum of both groups (60s)", got.TTL)
+	}
+}
+
+func TestSelectTTLUsesTheOnlySuccessfulGroup(t *testing.T) {
+	cn := msgWithA("1.1.1.1")
+	cn.Answer[0].Header().Ttl = 300
+	if got := Select(cn, nil, testChinaSet(t)); got.TTL != 300*time.Second {
+		t.Fatalf("CN-only TTL = %v, want 300s", got.TTL)
+	}
+	foreign := msgWithA("9.9.9.9")
+	foreign.Answer[0].Header().Ttl = 60
+	if got := Select(nil, foreign, testChinaSet(t)); got.TTL != 60*time.Second {
+		t.Fatalf("foreign-only TTL = %v, want 60s", got.TTL)
+	}
+}
+
 func TestARecordsOnlyReturnsA(t *testing.T) {
 	msg := msgWithCNAMEAndA("alias.example.com.", "1.1.1.1")
 	ips := ARecords(msg)

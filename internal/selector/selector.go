@@ -43,17 +43,36 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 			break
 		}
 	}
+	choice := Choice{TTL: responseTTL(cnIPs, foreignIPs, cn, foreign)}
 	switch {
 	case allChina:
-		return Choice{cn, SourceCN, minTTL(cn)}
+		choice.Response = cn
+		choice.Source = SourceCN
 	case len(foreignIPs) > 0:
-		return Choice{foreign, SourceForeign, minTTL(foreign)}
+		choice.Response = foreign
+		choice.Source = SourceForeign
 	case len(cnIPs) > 0:
-		return Choice{cn, SourceCN, minTTL(cn)}
+		choice.Response = cn
+		choice.Source = SourceCN
+	}
+	return choice
+}
+
+// responseTTL implements the spec's TTL rule: when both groups return usable A
+// records, use the smaller TTL; when only one does, use that group's TTL.
+func responseTTL(cnIPs, foreignIPs []net.IP, cn, foreign *dns.Msg) time.Duration {
+	switch {
+	case len(cnIPs) > 0 && len(foreignIPs) > 0:
+		return min(minTTL(cn), minTTL(foreign))
+	case len(cnIPs) > 0:
+		return minTTL(cn)
+	case len(foreignIPs) > 0:
+		return minTTL(foreign)
 	default:
-		return Choice{}
+		return 0
 	}
 }
+
 func minTTL(msg *dns.Msg) time.Duration {
 	if msg == nil || len(msg.Answer) == 0 {
 		return 0

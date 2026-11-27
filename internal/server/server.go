@@ -180,7 +180,7 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 		}
 		if s.opts.DropIPv6 {
 			resp = resp.Copy()
-			resp.Answer = filterAAAA(resp.Answer)
+			filterIPv6Response(resp, question.Name)
 		}
 		return buildResponse(req, resp, limit)
 	}
@@ -218,6 +218,21 @@ func usableResponse(msg *dns.Msg) bool {
 	return msg != nil && msg.Rcode != dns.RcodeServerFailure
 }
 
+func filterIPv6Response(msg *dns.Msg, qname string) {
+	msg.Answer = filterAAAA(msg.Answer)
+	authority := make([]dns.RR, 0, len(msg.Ns)+1)
+	for _, rr := range msg.Ns {
+		if rr.Header().Rrtype == dns.TypeSOA {
+			authority = append(authority, rr)
+		}
+	}
+	if len(authority) == 0 {
+		authority = append(authority, minimalSOA(qname))
+	}
+	msg.Ns = authority
+	msg.Extra = filterAAAA(msg.Extra)
+}
+
 func filterAAAA(records []dns.RR) []dns.RR {
 	filtered := make([]dns.RR, 0, len(records))
 	for _, rr := range records {
@@ -226,6 +241,23 @@ func filterAAAA(records []dns.RR) []dns.RR {
 		}
 	}
 	return filtered
+}
+
+func minimalSOA(qname string) *dns.SOA {
+	name := dns.Fqdn(qname)
+	mailbox := "hostmaster."
+	if name != "." {
+		mailbox = "hostmaster." + name
+	}
+	return &dns.SOA{
+		Hdr:     dns.RR_Header{Name: name, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
+		Ns:      name,
+		Mbox:    mailbox,
+		Minttl:  60,
+		Refresh: 0,
+		Retry:   0,
+		Expire:  0,
+	}
 }
 
 func splitByChina(msg *dns.Msg, china *chnroute.Set) (cn, foreign []net.IP) {

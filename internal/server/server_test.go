@@ -166,6 +166,45 @@ func TestHandlePassesThroughAAAAAndDropIPv6PreservesCNAME(t *testing.T) {
 	}
 }
 
+func TestDropIPv6FiltersAllSectionsAndSynthesizesSOA(t *testing.T) {
+	answer := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		cname, _ := dns.NewRR("test.com. 60 IN CNAME edge.test.com.")
+		answerAAAA, _ := dns.NewRR("edge.test.com. 60 IN AAAA 2001:db8::1")
+		authorityAAAA, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::2")
+		additionalAAAA, _ := dns.NewRR("ns.test.com. 60 IN AAAA 2001:db8::3")
+		msg.Answer = []dns.RR{cname, answerAAAA}
+		msg.Ns = []dns.RR{authorityAAAA}
+		msg.Extra = []dns.RR{additionalAAAA}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, answer)
+	foreign, _ := fakeGroupHandler(t, answer)
+	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeAAAA))
+
+	for _, section := range [][]dns.RR{resp.Answer, resp.Ns, resp.Extra} {
+		for _, rr := range section {
+			if rr.Header().Rrtype == dns.TypeAAAA {
+				t.Fatalf("AAAA record survived drop-ipv6: %v", rr)
+			}
+		}
+	}
+	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeCNAME {
+		t.Fatalf("answer = %v, want the CNAME preserved", resp.Answer)
+	}
+	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
+		t.Fatalf("authority = %v, want a synthesized SOA", resp.Ns)
+	}
+	soa, ok := resp.Ns[0].(*dns.SOA)
+	if !ok || soa.Minttl != 60 {
+		t.Fatalf("SOA = %#v, want minimum TTL 60", resp.Ns[0])
+	}
+	if soa.Hdr.Name != "test.com." {
+		t.Fatalf("SOA owner = %q, want test.com.", soa.Hdr.Name)
+	}
+}
+
 func TestBuildResponseAlwaysHasEDNSAndHonorsPackedLimit(t *testing.T) {
 	upstreamResp := new(dns.Msg)
 	upstreamResp.SetReply(request(dns.TypeA))

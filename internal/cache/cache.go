@@ -12,6 +12,7 @@ import (
 
 type entry struct {
 	msg       *dns.Msg
+	storedAt  time.Time
 	expiresAt time.Time
 }
 type Cache struct {
@@ -43,12 +44,43 @@ func (c *Cache) Get(key string) (*dns.Msg, bool) {
 	if !ok {
 		return nil, false
 	}
-	if time.Now().After(e.expiresAt) {
+	now := time.Now()
+	remaining := e.expiresAt.Sub(now)
+	if remaining <= 0 {
 		c.lru.Remove(key)
 		return nil, false
 	}
-	return e.msg.Copy(), true
+	msg := e.msg.Copy()
+	ageTTLs(msg, now.Sub(e.storedAt), remaining)
+	return msg, true
 }
+
+// ageTTLs reduces every record's TTL by the time the entry spent in the cache
+// and caps it at the entry's remaining lifetime, which already includes
+// cache-max-ttl. OPT records carry flags in their TTL field, so they are left
+// untouched.
+func ageTTLs(msg *dns.Msg, elapsed, remaining time.Duration) {
+	maxTTL := uint32(remaining / time.Second)
+	elapsedSec := uint32(elapsed / time.Second)
+	for _, section := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range section {
+			if rr.Header().Rrtype == dns.TypeOPT {
+				continue
+			}
+			ttl := rr.Header().Ttl
+			if elapsedSec >= ttl {
+				ttl = 0
+			} else {
+				ttl -= elapsedSec
+			}
+			if ttl > maxTTL {
+				ttl = maxTTL
+			}
+			rr.Header().Ttl = ttl
+		}
+	}
+}
+
 func (c *Cache) Set(key string, msg *dns.Msg, ttl time.Duration) {
 	if c.lru == nil || msg == nil || ttl <= 0 {
 		return
@@ -59,7 +91,8 @@ func (c *Cache) Set(key string, msg *dns.Msg, ttl time.Duration) {
 	if ttl <= 0 {
 		return
 	}
-	c.lru.Add(key, &entry{msg: msg.Copy(), expiresAt: time.Now().Add(ttl)})
+	now := time.Now()
+	c.lru.Add(key, &entry{msg: msg.Copy(), storedAt: now, expiresAt: now.Add(ttl)})
 }
 func (c *Cache) Len() int {
 	if c.lru == nil {

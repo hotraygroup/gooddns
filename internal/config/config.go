@@ -324,9 +324,13 @@ func (p *parser) parseNftSet(fields []string) error {
 // validateServerAddr accepts "IP" or "IP:port" (where IP may be an IPv6
 // literal, optionally bracketed when a port is present).
 func validateServerAddr(addr string) error {
-	if host, _, err := net.SplitHostPort(addr); err == nil {
+	if host, port, err := net.SplitHostPort(addr); err == nil {
 		if net.ParseIP(host) == nil {
 			return fmt.Errorf("invalid IP %q", host)
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("invalid port %q", port)
 		}
 		return nil
 	}
