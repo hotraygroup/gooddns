@@ -1,0 +1,402 @@
+// Package config parses and validates the gooddns configuration file.
+//
+// The file format is a line-oriented directive list in the style of smartdns:
+// one directive per line, arguments separated by whitespace, lines beginning
+// with '#' are comments, and a trailing '\' continues the directive on the
+// next line. Values are parsed strictly: a malformed directive is an error,
+// never silently ignored.
+package config
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Group identifies an upstream server group.
+type Group string
+
+const (
+	GroupCN      Group = "cn"
+	GroupForeign Group = "foreign"
+)
+
+// NftSet is one nftables set target, parsed from
+// "#4:<family>#<table>#<set>" (or "#6:...", which is accepted and kept as-is).
+type NftSet struct {
+	Family string // "inet" | "ip" | "ip6"
+	Table  string
+	Set    string
+}
+
+// Upstream is one upstream DNS server and the group it belongs to.
+type Upstream struct {
+	Addr  string // "1.2.3.4" or "1.2.3.4:53"
+	Group Group
+}
+
+// Config is the fully resolved configuration. Every field is populated when
+// Parse returns; defaults are applied for anything the file did not set.
+type Config struct {
+	UDPBinds        []string
+	TCPBinds        []string
+	Upstreams       []Upstream
+	NftSetCN        *NftSet
+	NftSetForeign   *NftSet
+	ChnrouteFile    string
+	ChnrouteRefresh time.Duration
+	CacheSize       int
+	CacheMaxTTL     time.Duration
+	UpstreamTimeout time.Duration
+	DropIPv6        bool
+	LogLevel        string
+}
+
+const (
+	defaultBind            = "[::]:53"
+	defaultChnrouteFile    = "/var/lib/gooddns/china_ip.txt"
+	defaultChnrouteRefresh = 24 * time.Hour
+	defaultCacheSize       = 4096
+	defaultCacheMaxTTL     = 600 * time.Second
+	defaultUpstreamTimeout = 2 * time.Second
+	defaultLogLevel        = "info"
+)
+
+// parser accumulates only what the configuration file explicitly set, so that
+// defaults can be filled in afterwards without overriding explicit values
+// (including explicit zero values such as "cache-size 0").
+type parser struct {
+	cfg                Config
+	chnrouteFileSet    bool
+	chnrouteRefreshSet bool
+	cacheSizeSet       bool
+	cacheMaxTTLSet     bool
+	upstreamTimeoutSet bool
+	logLevelSet        bool
+}
+
+// Parse reads a configuration file and returns it with defaults applied.
+// It does not perform cross-directive semantic validation; call Validate for
+// that.
+func Parse(r io.Reader) (*Config, error) {
+	p := &parser{}
+	sc := bufio.NewScanner(r)
+
+	var buf strings.Builder
+	startLine := 0
+	lineNo := 0
+
+	for sc.Scan() {
+		lineNo++
+		line := sc.Text()
+
+		if buf.Len() == 0 {
+			startLine = lineNo
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+		}
+
+		// A trailing backslash joins the next physical line into this
+		// directive. '#' only starts a comment at the beginning of a line,
+		// because nftset values themselves begin with '#'.
+		right := strings.TrimRight(line, " \t")
+		if strings.HasSuffix(right, "\\") {
+			buf.WriteString(strings.TrimSuffix(right, "\\"))
+			buf.WriteByte(' ')
+			continue
+		}
+
+		buf.WriteString(line)
+		text := buf.String()
+		buf.Reset()
+		if err := p.parseLine(text); err != nil {
+			return nil, fmt.Errorf("line %d: %w", startLine, err)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	if buf.Len() > 0 {
+		return nil, fmt.Errorf("line %d: unexpected end of file after line continuation", startLine)
+	}
+
+	p.applyDefaults()
+	return &p.cfg, nil
+}
+
+func (p *parser) applyDefaults() {
+	c := &p.cfg
+	if len(c.UDPBinds) == 0 {
+		c.UDPBinds = []string{defaultBind}
+	}
+	if len(c.TCPBinds) == 0 {
+		c.TCPBinds = []string{defaultBind}
+	}
+	if !p.chnrouteFileSet {
+		c.ChnrouteFile = defaultChnrouteFile
+	}
+	if !p.chnrouteRefreshSet {
+		c.ChnrouteRefresh = defaultChnrouteRefresh
+	}
+	if !p.cacheSizeSet {
+		c.CacheSize = defaultCacheSize
+	}
+	if !p.cacheMaxTTLSet {
+		c.CacheMaxTTL = defaultCacheMaxTTL
+	}
+	if !p.upstreamTimeoutSet {
+		c.UpstreamTimeout = defaultUpstreamTimeout
+	}
+	// DropIPv6 defaults to false, which is the zero value, so there is
+	// nothing to fill in here.
+	if !p.logLevelSet {
+		c.LogLevel = defaultLogLevel
+	}
+}
+
+func (p *parser) parseLine(line string) error {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return nil
+	}
+
+	switch fields[0] {
+	case "bind":
+		return p.parseBind(fields, &p.cfg.UDPBinds)
+	case "bind-tcp":
+		return p.parseBind(fields, &p.cfg.TCPBinds)
+	case "server":
+		return p.parseServer(fields)
+	case "nftset":
+		return p.parseNftSet(fields)
+	case "chnroute-file":
+		if err := wantArgs(fields, 1); err != nil {
+			return err
+		}
+		p.cfg.ChnrouteFile = fields[1]
+		p.chnrouteFileSet = true
+		return nil
+	case "chnroute-refresh":
+		if err := wantArgs(fields, 1); err != nil {
+			return err
+		}
+		d, err := time.ParseDuration(fields[1])
+		if err != nil {
+			return fmt.Errorf("chnroute-refresh: invalid duration %q: %w", fields[1], err)
+		}
+		p.cfg.ChnrouteRefresh = d
+		p.chnrouteRefreshSet = true
+		return nil
+	case "cache-size":
+		if err := wantArgs(fields, 1); err != nil {
+			return err
+		}
+		n, err := strconv.Atoi(fields[1])
+		if err != nil {
+			return fmt.Errorf("cache-size: invalid integer %q: %w", fields[1], err)
+		}
+		if n < 0 {
+			return fmt.Errorf("cache-size: must not be negative, got %d", n)
+		}
+		p.cfg.CacheSize = n
+		p.cacheSizeSet = true
+		return nil
+	case "cache-max-ttl":
+		if err := wantArgs(fields, 1); err != nil {
+			return err
+		}
+		n, err := strconv.Atoi(fields[1])
+		if err != nil {
+			return fmt.Errorf("cache-max-ttl: invalid number of seconds %q: %w", fields[1], err)
+		}
+		if n < 0 {
+			return fmt.Errorf("cache-max-ttl: must not be negative, got %d", n)
+		}
+		p.cfg.CacheMaxTTL = time.Duration(n) * time.Second
+		p.cacheMaxTTLSet = true
+		return nil
+	case "upstream-timeout":
+		if err := wantArgs(fields, 1); err != nil {
+			return err
+		}
+		d, err := time.ParseDuration(fields[1])
+		if err != nil {
+			return fmt.Errorf("upstream-timeout: invalid duration %q: %w", fields[1], err)
+		}
+		p.cfg.UpstreamTimeout = d
+		p.upstreamTimeoutSet = true
+		return nil
+	case "drop-ipv6":
+		if err := wantArgs(fields, 1); err != nil {
+			return err
+		}
+		switch fields[1] {
+		case "yes":
+			p.cfg.DropIPv6 = true
+		case "no":
+			p.cfg.DropIPv6 = false
+		default:
+			return fmt.Errorf("drop-ipv6: want \"yes\" or \"no\", got %q", fields[1])
+		}
+		return nil
+	case "log-level":
+		if err := wantArgs(fields, 1); err != nil {
+			return err
+		}
+		p.cfg.LogLevel = fields[1]
+		p.logLevelSet = true
+		return nil
+	default:
+		return fmt.Errorf("unknown directive %q", fields[0])
+	}
+}
+
+func (p *parser) parseBind(fields []string, dst *[]string) error {
+	if err := wantArgs(fields, 1); err != nil {
+		return err
+	}
+	addr := fields[1]
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		return fmt.Errorf("%s: address %q must be host:port: %w", fields[0], addr, err)
+	}
+	*dst = append(*dst, addr)
+	return nil
+}
+
+func (p *parser) parseServer(fields []string) error {
+	if len(fields) < 2 {
+		return errors.New("server: missing address")
+	}
+	addr := fields[1]
+	if err := validateServerAddr(addr); err != nil {
+		return fmt.Errorf("server: %w", err)
+	}
+
+	group := GroupForeign
+	rest := fields[2:]
+	for i := 0; i < len(rest); i++ {
+		if rest[i] != "-group" {
+			return fmt.Errorf("server: unexpected argument %q", rest[i])
+		}
+		if i+1 >= len(rest) {
+			return errors.New("server: -group requires a value")
+		}
+		g, err := parseGroup(rest[i+1])
+		if err != nil {
+			return fmt.Errorf("server: %w", err)
+		}
+		group = g
+		i++
+	}
+
+	p.cfg.Upstreams = append(p.cfg.Upstreams, Upstream{Addr: addr, Group: group})
+	return nil
+}
+
+func (p *parser) parseNftSet(fields []string) error {
+	if err := wantArgs(fields, 2); err != nil {
+		return err
+	}
+	group, err := parseGroup(fields[1])
+	if err != nil {
+		return fmt.Errorf("nftset: %w", err)
+	}
+	set, err := parseNftSetValue(fields[2])
+	if err != nil {
+		return fmt.Errorf("nftset: %w", err)
+	}
+	switch group {
+	case GroupCN:
+		p.cfg.NftSetCN = set
+	case GroupForeign:
+		p.cfg.NftSetForeign = set
+	}
+	return nil
+}
+
+// validateServerAddr accepts "IP" or "IP:port" (where IP may be an IPv6
+// literal, optionally bracketed when a port is present).
+func validateServerAddr(addr string) error {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		if net.ParseIP(host) == nil {
+			return fmt.Errorf("invalid IP %q", host)
+		}
+		return nil
+	}
+	if net.ParseIP(addr) == nil {
+		return fmt.Errorf("invalid IP %q", addr)
+	}
+	return nil
+}
+
+func parseGroup(s string) (Group, error) {
+	switch Group(s) {
+	case GroupCN:
+		return GroupCN, nil
+	case GroupForeign:
+		return GroupForeign, nil
+	default:
+		return "", fmt.Errorf("unknown group %q (want \"cn\" or \"foreign\")", s)
+	}
+}
+
+// parseNftSetValue parses "#4:inet#table#set" (or "#6:..."). The IP family
+// prefix is accepted for either family and dropped; both families are
+// accepted because the nftset writer decides which ones it actually writes.
+func parseNftSetValue(v string) (*NftSet, error) {
+	var rest string
+	switch {
+	case strings.HasPrefix(v, "#4:"):
+		rest = strings.TrimPrefix(v, "#4:")
+	case strings.HasPrefix(v, "#6:"):
+		rest = strings.TrimPrefix(v, "#6:")
+	default:
+		return nil, fmt.Errorf("value %q must start with \"#4:\" or \"#6:\"", v)
+	}
+	parts := strings.Split(rest, "#")
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("value %q must be \"#4:<family>#<table>#<set>\"", v)
+	}
+	for _, part := range parts {
+		if part == "" {
+			return nil, fmt.Errorf("value %q has an empty segment", v)
+		}
+	}
+	return &NftSet{Family: parts[0], Table: parts[1], Set: parts[2]}, nil
+}
+
+// wantArgs checks that the directive has exactly n arguments after its name.
+func wantArgs(fields []string, n int) error {
+	if len(fields)-1 != n {
+		return fmt.Errorf("%s: want %d argument(s), got %d", fields[0], n, len(fields)-1)
+	}
+	return nil
+}
+
+// Validate performs cross-directive semantic checks: each upstream group must
+// have at least one server. Per-directive format errors are reported by Parse.
+func (c *Config) Validate() error {
+	var cn, foreign int
+	for _, u := range c.Upstreams {
+		switch u.Group {
+		case GroupCN:
+			cn++
+		case GroupForeign:
+			foreign++
+		}
+	}
+	if cn == 0 {
+		return errors.New("config: cn group has no upstream servers")
+	}
+	if foreign == 0 {
+		return errors.New("config: foreign group has no upstream servers")
+	}
+	return nil
+}

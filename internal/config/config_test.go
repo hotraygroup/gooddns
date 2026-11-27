@@ -1,0 +1,223 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseFullConfig(t *testing.T) {
+	c, err := Parse(strings.NewReader(`
+bind [::]:5353
+bind 0.0.0.0:5354
+bind-tcp [::]:5353
+server 223.5.5.5 -group cn
+server 119.29.29.29:53 -group cn
+server 8.8.8.8 -group foreign
+nftset cn #4:inet#gooddns#cn_v4
+nftset foreign #4:inet#gooddns#foreign_v4
+chnroute-file /tmp/china_ip.txt
+chnroute-refresh 12h
+cache-size 100
+cache-max-ttl 300
+upstream-timeout 5s
+drop-ipv6 yes
+log-level debug
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(c.UDPBinds) != 2 || c.UDPBinds[0] != "[::]:5353" {
+		t.Errorf("UDPBinds = %v", c.UDPBinds)
+	}
+	if len(c.Upstreams) != 3 {
+		t.Fatalf("Upstreams = %d, want 3", len(c.Upstreams))
+	}
+	if c.Upstreams[0].Addr != "223.5.5.5" || c.Upstreams[0].Group != GroupCN {
+		t.Errorf("Upstreams[0] = %+v", c.Upstreams[0])
+	}
+	if c.Upstreams[1].Addr != "119.29.29.29:53" {
+		t.Errorf("Upstreams[1].Addr = %q", c.Upstreams[1].Addr)
+	}
+	if c.Upstreams[2].Group != GroupForeign {
+		t.Errorf("Upstreams[2].Group = %q", c.Upstreams[2].Group)
+	}
+	if c.NftSetCN == nil || c.NftSetCN.Family != "inet" || c.NftSetCN.Table != "gooddns" || c.NftSetCN.Set != "cn_v4" {
+		t.Errorf("NftSetCN = %+v", c.NftSetCN)
+	}
+	if c.NftSetForeign == nil || c.NftSetForeign.Set != "foreign_v4" {
+		t.Errorf("NftSetForeign = %+v", c.NftSetForeign)
+	}
+	if c.ChnrouteFile != "/tmp/china_ip.txt" {
+		t.Errorf("ChnrouteFile = %q", c.ChnrouteFile)
+	}
+	if c.ChnrouteRefresh.String() != "12h0m0s" {
+		t.Errorf("ChnrouteRefresh = %v", c.ChnrouteRefresh)
+	}
+	if c.CacheSize != 100 || c.CacheMaxTTL.Seconds() != 300 {
+		t.Errorf("cache = %d %v", c.CacheSize, c.CacheMaxTTL)
+	}
+	if c.UpstreamTimeout.Seconds() != 5 {
+		t.Errorf("UpstreamTimeout = %v", c.UpstreamTimeout)
+	}
+	if !c.DropIPv6 {
+		t.Error("DropIPv6 should be true")
+	}
+	if c.LogLevel != "debug" {
+		t.Errorf("LogLevel = %q", c.LogLevel)
+	}
+}
+
+func TestParseDefaults(t *testing.T) {
+	c, err := Parse(strings.NewReader("server 8.8.8.8 -group foreign\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(c.UDPBinds) != 1 || c.UDPBinds[0] != "[::]:53" {
+		t.Errorf("UDPBinds default = %v", c.UDPBinds)
+	}
+	if c.ChnrouteFile != "/var/lib/gooddns/china_ip.txt" {
+		t.Errorf("ChnrouteFile default = %q", c.ChnrouteFile)
+	}
+	if c.ChnrouteRefresh != 24*time.Hour {
+		t.Errorf("ChnrouteRefresh default = %v", c.ChnrouteRefresh)
+	}
+	if c.CacheSize != 4096 || c.CacheMaxTTL.Seconds() != 600 {
+		t.Errorf("cache defaults = %d %v", c.CacheSize, c.CacheMaxTTL)
+	}
+	if c.UpstreamTimeout.Seconds() != 2 {
+		t.Errorf("UpstreamTimeout default = %v", c.UpstreamTimeout)
+	}
+	if c.DropIPv6 {
+		t.Error("DropIPv6 default should be false")
+	}
+	if c.LogLevel != "info" {
+		t.Errorf("LogLevel default = %q", c.LogLevel)
+	}
+}
+
+func TestParseNftSetCombinations(t *testing.T) {
+	cases := []struct {
+		name        string
+		in          string
+		wantCN      bool
+		wantForeign bool
+	}{
+		{"both", "nftset cn #4:inet#t#s\nnftset foreign #4:inet#t#f\n", true, true},
+		{"only cn", "nftset cn #4:inet#t#s\n", true, false},
+		{"only foreign", "nftset foreign #4:inet#t#f\n", false, true},
+		{"neither", "", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Parse(strings.NewReader(tc.in))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if (c.NftSetCN != nil) != tc.wantCN {
+				t.Errorf("NftSetCN present = %v, want %v", c.NftSetCN != nil, tc.wantCN)
+			}
+			if (c.NftSetForeign != nil) != tc.wantForeign {
+				t.Errorf("NftSetForeign present = %v, want %v", c.NftSetForeign != nil, tc.wantForeign)
+			}
+		})
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	cases := []string{
+		"nftset cn #4:inet#t\n",           // 缺 set 段
+		"nftset cn #4:inet\n",             // 缺 table#set
+		"nftset cn inet#t#s\n",            // 缺 #4: 前缀
+		"nftset bogus #4:inet#t#s\n",      // 未知分组
+		"server 8.8.8.8 -group bogus\n",   // 未知分组
+		"server notanip -group cn\n",      // 非法 IP
+		"bogus-directive value\n",         // 未知指令
+		"cache-size notanumber\n",         // 非法整数
+		"chnroute-refresh notaduration\n", // 非法时长
+		"bind 1.2.3.4\n",                  // bind 缺端口
+		"bind-tcp notanaddr\n",            // bind-tcp 非法地址
+		"drop-ipv6 maybe\n",               // drop-ipv6 非 yes/no
+	}
+	for _, in := range cases {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("Parse(%q) expected error, got nil", in)
+		}
+	}
+}
+
+func TestParseCommentsAndContinuation(t *testing.T) {
+	c, err := Parse(strings.NewReader("# a comment\n\nserver 8.8.8.8 \\\n  -group foreign\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(c.Upstreams) != 1 || c.Upstreams[0].Addr != "8.8.8.8" {
+		t.Errorf("continuation failed: %+v", c.Upstreams)
+	}
+}
+
+func TestValidateRequiresBothGroups(t *testing.T) {
+	c, err := Parse(strings.NewReader("server 8.8.8.8 -group foreign\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if err := c.Validate(); err == nil {
+		t.Error("Validate should fail: cn group empty")
+	}
+
+	c2, _ := Parse(strings.NewReader("server 223.5.5.5 -group cn\n"))
+	if err := c2.Validate(); err == nil {
+		t.Error("Validate should fail: foreign group empty")
+	}
+
+	c3, _ := Parse(strings.NewReader("server 223.5.5.5 -group cn\nserver 8.8.8.8 -group foreign\n"))
+	if err := c3.Validate(); err != nil {
+		t.Errorf("Validate should pass: %v", err)
+	}
+}
+
+func TestParseExplicitZeroOverridesDefault(t *testing.T) {
+	c, err := Parse(strings.NewReader("cache-size 0\ncache-max-ttl 0\nupstream-timeout 0s\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.CacheSize != 0 {
+		t.Errorf("CacheSize = %d, want explicit 0 (default 4096 must not win)", c.CacheSize)
+	}
+	if c.CacheMaxTTL != 0 {
+		t.Errorf("CacheMaxTTL = %v, want explicit 0", c.CacheMaxTTL)
+	}
+	if c.UpstreamTimeout != 0 {
+		t.Errorf("UpstreamTimeout = %v, want explicit 0", c.UpstreamTimeout)
+	}
+}
+
+func TestParseCRLFFile(t *testing.T) {
+	c, err := Parse(strings.NewReader("server 8.8.8.8 \\\r\n  -group foreign\r\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(c.Upstreams) != 1 || c.Upstreams[0].Group != GroupForeign {
+		t.Errorf("CRLF continuation failed: %+v", c.Upstreams)
+	}
+}
+
+func TestParseNftSetIPv6PrefixAccepted(t *testing.T) {
+	c, err := Parse(strings.NewReader("nftset cn #6:ip6#t#s6\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.NftSetCN == nil || c.NftSetCN.Family != "ip6" || c.NftSetCN.Table != "t" || c.NftSetCN.Set != "s6" {
+		t.Errorf("NftSetCN = %+v", c.NftSetCN)
+	}
+}
+
+func TestParseServerDefaultsToForeignGroup(t *testing.T) {
+	c, err := Parse(strings.NewReader("server 8.8.8.8\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(c.Upstreams) != 1 || c.Upstreams[0].Group != GroupForeign {
+		t.Errorf("default group = %+v, want foreign", c.Upstreams)
+	}
+}
