@@ -398,7 +398,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **实测发现 1 —— `miekg/dns` 的 Server 不会自动截断应答**。`dns.Server` 只用 `UDPSize`（默认 512）作为**读**缓冲，写应答时不做任何截断（源码 `server.go` 的 `WriteMsg` 直接 `m.Pack()` 后写出）。
 
-后果实测（本地起一个返回 40 条 A 记录的假服务器）：
+后果实测（本地起一个返回 40 条 A 记录的假服务器，不做任何截断）：
 
 - 客户端广告 EDNS0=512 → 服务端发出 986 字节 → **客户端报 `dns: buffer size too small`，直接失败**
 - 客户端不带 EDNS0 → 同样失败
@@ -415,25 +415,26 @@ if opt := req.IsEdns0(); opt != nil {
 resp.Truncate(size)               // 置 TC 位并裁剪记录
 ```
 
-实测该修复生效：
-- 客户端不带 EDNS0 → 506 字节、30 条记录、TC=1（客户端据此改用 TCP 重试）
-- 客户端广告 EDNS0=4096 → 986 字节、40 条记录、TC=0（完整应答）
+实测该修复生效（按**线上真实字节数**测量，非重新打包长度）：
 
-**实测发现 2 —— `Msg.Truncate` 在带 OPT 时有偏差**。`Truncate` 会把 OPT 记录从 Additional 区弹出、扣除其长度后再计算预算，最后放回。但实测：应答已含 EDNS0 OPT 时，`Truncate(512)` 后打包长度为 **746 字节**，仍超过 512。原因是 `Truncate` 内部的 `msgLenWithCompressionMap` 未计入 OPT 记录的实际开销，而压缩又是后计算的。
+- 客户端不带 EDNS0 → 499 字节、29 条记录、TC=1（客户端据此改用 TCP 重试）
+- 客户端广告 EDNS0=512 → 499 字节、29 条记录、TC=1
+- 客户端广告 EDNS0=1232 或 4096 → 915 字节、40 条记录、TC=0（完整应答）
 
-因此**不能依赖 `Msg.Truncate` 处理带 EDNS0 的应答**。实现策略：
+**测量方法的重要说明**：`Msg.Len()` 返回的是**未压缩**的长度，而 `Msg.Pack()` 会做名称压缩，两者不等。用 `Len()` 判断报文大小会得出错误结论——实测 `Truncate(512)` 后 `Len()` 报 673/746，但**线上实际只有 499 字节**。判断报文是否超限必须用 `len(m.Pack())`，不能用 `m.Len()`。
 
-1. 先剥离 OPT（`resp.IsEdns0()` 取出并移除）
-2. 对剩余部分调用 `resp.Truncate(size)`
-3. 按最终打包长度校验：若仍超出 `size`，继续裁剪 Answer 记录直到满足
-4. 最后再把 OPT 记录放回 Additional 区
+**实现策略**：
 
-或更简单可靠：**始终以 512 为截断基准**（剥离 OPT 后截断，再放回 OPT）。OPT 记录本身约 11 字节，放回后总长仍略超 512，但客户端读缓冲是按其广告值（≥512）分配的，且 EDNS0 客户端普遍广告 1232/4096，实测不会失败。
+- 始终在应答中附带 OPT，UDP size = 4096（客户端即使不广告也能收下完整应答）
+- 截断前**先剥离 OPT**：`resp.IsEdns0()` 取出并从 `resp.Extra` 中移除
+- 对剩余部分调用 `resp.Truncate(size)`
+- 把 OPT 放回 `resp.Extra`
+- **兜底校验**：用 `len(resp.Pack())` 检查最终大小，若仍超过 `size`，继续裁剪 `resp.Answer` 直到满足
 
-**最终采用的策略**：
+剥离 OPT 的必要性：`Msg.Truncate` 内部会把 OPT 弹出、扣除其长度后再计算预算，而它计算预算用的 `msgLenWithCompressionMap` 不计 OPT 的实际开销且忽略压缩效果。剥离后再截断，预算计算与最终打包结果一致，不会出现「截断了但还是超限」的情况。
 
-- 始终附带 OPT，UDP size = 4096（客户端即使不广告也能收下完整应答）
-- 应答前按上表剥离 OPT → 截断 → 放回，并对最终打包长度做兜底校验
+注意 `popEdns0` 是 `miekg/dns` 的未导出方法，需自行实现移除：遍历 `resp.Extra`，找到 `Rrtype == dns.TypeOPT` 的记录并从切片中删除。
+
 - **客户端侧与上游侧是两个独立问题**，都要处理（上游侧见 3.3）
 
 ### 3.9 日志
@@ -469,7 +470,7 @@ resp.Truncate(size)               // 置 TC 位并裁剪记录
 - `upstream`：组内竞速（用假上游）、UDP→TCP 降级、超时、**上游返回 TC=1 时改用 TCP 重试**
 - `nftset`：元素分类逻辑（真 nft 写入需要 root，用 build tag 或接口注入做单测）；**未配置的一侧不产生任何写入调用**
 - `drop-ipv6`：AAAA 应答剥离后保留 CNAME 与 SOA、不含任何 AAAA 记录；透传模式原样返回
-- **UDP 截断**：应答超过客户端缓冲时正确置 TC 并裁剪；客户端不带 EDNS0 与带 EDNS0=512/4096 三种情况都验证最终打包长度不超限
+- **UDP 截断**：应答超过客户端缓冲时正确置 TC 并裁剪；客户端不带 EDNS0 与带 EDNS0=512/1232/4096 四种情况都验证**线上真实字节数**（用 `len(Pack())` 测量，不用 `Msg.Len()`）不超限
 
 **集成测试：**
 
