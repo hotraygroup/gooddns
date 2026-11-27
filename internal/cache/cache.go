@@ -31,25 +31,29 @@ func New(size int, maxTTL time.Duration) *Cache {
 	}
 	return c
 }
-func Key(name string, qtype uint16) string {
-	return strings.ToLower(name) + "|" + strconv.Itoa(int(qtype))
+func Key(name string, qtype, qclass uint16) string {
+	return strings.ToLower(name) + "|" + strconv.Itoa(int(qtype)) + "|" + strconv.Itoa(int(qclass))
 }
 func (c *Cache) Get(key string) (*dns.Msg, bool) {
 	if c.lru == nil {
 		return nil, false
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	e, ok := c.lru.Get(key)
+	c.mu.Unlock()
 	if !ok {
 		return nil, false
 	}
 	now := time.Now()
 	remaining := e.expiresAt.Sub(now)
 	if remaining <= 0 {
+		c.mu.Lock()
 		c.lru.Remove(key)
+		c.mu.Unlock()
 		return nil, false
 	}
+	// Entries are immutable after Set, so the copy and TTL walk can happen
+	// without holding the cache lock.
 	msg := e.msg.Copy()
 	ageTTLs(msg, now.Sub(e.storedAt), remaining)
 	return msg, true
@@ -82,7 +86,7 @@ func ageTTLs(msg *dns.Msg, elapsed, remaining time.Duration) {
 }
 
 func (c *Cache) Set(key string, msg *dns.Msg, ttl time.Duration) {
-	if c.lru == nil || msg == nil || ttl <= 0 {
+	if c.lru == nil || msg == nil || ttl <= 0 || msg.Truncated {
 		return
 	}
 	if ttl > c.maxTTL {

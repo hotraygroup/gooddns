@@ -190,7 +190,8 @@ log-level info
 | `chnroute-refresh <duration>` | 后台刷新间隔，缺省 `24h` |
 | `cache-size <n>` | 缓存条目上限，缺省 `4096`；`0` 禁用缓存 |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限，缺省 `600` |
-| `upstream-timeout <duration>` | 单个上游查询超时，缺省 `2s` |
+| `upstream-timeout <duration>` | 单个上游查询超时，缺省 `2s`，必须为正 |
+| `max-inflight <n>` | 同时进行中的上游查询上限，缺省 `256`；达到上限后新查询直接返回 SERVFAIL |
 | `drop-ipv6 <yes\|no>` | 是否丢弃 AAAA 记录，缺省 `no`（透传）。设为 `yes` 时只返回 A 记录的结果 |
 | `log-level <debug\|info\|warn\|error>` | 日志级别，缺省 `info` |
 

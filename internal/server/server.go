@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,7 +18,10 @@ import (
 	"gooddns/internal/upstream"
 )
 
-const defaultUpstreamTimeout = 2 * time.Second
+const (
+	defaultUpstreamTimeout = 2 * time.Second
+	defaultMaxInflight     = 256
+)
 
 type Options struct {
 	UDPBinds        []string
@@ -25,20 +29,25 @@ type Options struct {
 	UpstreamTimeout time.Duration
 	CacheMaxTTL     time.Duration
 	DropIPv6        bool
+	MaxInflight     int
 }
 
 type Server struct {
-	opts    Options
-	cn      *upstream.Group
-	foreign *upstream.Group
-	china   func() *chnroute.Set
-	cache   *cache.Cache
-	nft     *nftset.Writer
+	opts     Options
+	cn       *upstream.Group
+	foreign  *upstream.Group
+	china    func() *chnroute.Set
+	cache    *cache.Cache
+	nft      *nftset.Writer
+	inflight chan struct{}
 }
 
 func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.Set, answerCache *cache.Cache, nft *nftset.Writer) *Server {
 	if opts.UpstreamTimeout <= 0 {
 		opts.UpstreamTimeout = defaultUpstreamTimeout
+	}
+	if opts.MaxInflight <= 0 {
+		opts.MaxInflight = defaultMaxInflight
 	}
 	if chinaFunc == nil {
 		chinaFunc = func() *chnroute.Set { return nil }
@@ -46,7 +55,10 @@ func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.S
 	if answerCache == nil {
 		answerCache = cache.New(0, 0)
 	}
-	return &Server{opts: opts, cn: cn, foreign: foreign, china: chinaFunc, cache: answerCache, nft: nft}
+	return &Server{
+		opts: opts, cn: cn, foreign: foreign, china: chinaFunc, cache: answerCache, nft: nft,
+		inflight: make(chan struct{}, opts.MaxInflight),
+	}
 }
 
 func (s *Server) cacheLen() int { return s.cache.Len() }
@@ -56,7 +68,8 @@ type upstreamResult struct {
 	msg   *dns.Msg
 }
 
-func (s *Server) queryBoth(ctx context.Context, req *dns.Msg) (*dns.Msg, *dns.Msg) {
+func (s *Server) startQueries(ctx context.Context, req *dns.Msg) (<-chan upstreamResult, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
 	ch := make(chan upstreamResult, 2)
 	go func() {
 		var msg *dns.Msg
@@ -72,6 +85,12 @@ func (s *Server) queryBoth(ctx context.Context, req *dns.Msg) (*dns.Msg, *dns.Ms
 		}
 		ch <- upstreamResult{group: 1, msg: msg}
 	}()
+	return ch, cancel
+}
+
+func (s *Server) queryBoth(ctx context.Context, req *dns.Msg) (*dns.Msg, *dns.Msg) {
+	ch, cancel := s.startQueries(ctx, req)
+	defer cancel()
 
 	var cn, foreign *dns.Msg
 	for range 2 {
@@ -85,11 +104,87 @@ func (s *Server) queryBoth(ctx context.Context, req *dns.Msg) (*dns.Msg, *dns.Ms
 	return cn, foreign
 }
 
+// queryPassthrough handles queries that do not use China/foreign selection.
+// It returns as soon as one group supplies an actual answer, so a slow or
+// broken group cannot delay a usable response, and otherwise picks the most
+// useful response (an answer beats NODATA/NXDOMAIN/REFUSED).
+func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dns.Question) *dns.Msg {
+	ch, cancel := s.startQueries(ctx, req)
+	defer cancel()
+
+	var best *dns.Msg
+	bestScore := -1
+	for range 2 {
+		select {
+		case <-ctx.Done():
+			return filterAnswerClass(best, question.Qclass)
+		case result := <-ch:
+			if result.msg == nil {
+				continue
+			}
+			score := passthroughScore(result.msg, question)
+			if score > bestScore || (score == bestScore && result.group == 0) {
+				best, bestScore = result.msg, score
+			}
+			if score >= 2 {
+				return filterAnswerClass(result.msg, question.Qclass)
+			}
+		}
+	}
+	return filterAnswerClass(best, question.Qclass)
+}
+
+func passthroughScore(msg *dns.Msg, question dns.Question) int {
+	if msg == nil {
+		return -1
+	}
+	switch msg.Rcode {
+	case dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeNotImplemented, dns.RcodeFormatError:
+		return 0
+	}
+	if msg.Rcode != dns.RcodeSuccess || len(msg.Answer) == 0 {
+		return 1
+	}
+	for _, rr := range msg.Answer {
+		if rr.Header().Class != question.Qclass {
+			continue
+		}
+		if question.Qtype == dns.TypeANY || rr.Header().Rrtype == question.Qtype {
+			return 2
+		}
+		if _, ok := rr.(*dns.CNAME); ok {
+			return 1
+		}
+	}
+	return 1
+}
+
+// filterAnswerClass drops Answer records that do not belong to the query's
+// DNS class. A confused or hostile upstream must not make a CH query return IN
+// records (or vice versa).
+func filterAnswerClass(msg *dns.Msg, qclass uint16) *dns.Msg {
+	if msg == nil {
+		return nil
+	}
+	filtered := make([]dns.RR, 0, len(msg.Answer))
+	for _, rr := range msg.Answer {
+		if rr.Header().Class == qclass {
+			filtered = append(filtered, rr)
+		}
+	}
+	msg.Answer = filtered
+	return msg
+}
+
 func buildResponse(req, upstreamMsg *dns.Msg, limit int) *dns.Msg {
 	resp := new(dns.Msg)
 	resp.SetReply(req)
+	// gooddns is a recursive forwarder.
+	resp.RecursionAvailable = true
 	if upstreamMsg != nil {
 		resp.Rcode = upstreamMsg.Rcode
+		resp.Truncated = upstreamMsg.Truncated
+		resp.AuthenticatedData = upstreamMsg.AuthenticatedData
 		resp.Answer = cloneRRs(upstreamMsg.Answer)
 		resp.Ns = cloneRRs(upstreamMsg.Ns)
 		for _, rr := range upstreamMsg.Extra {
@@ -159,22 +254,34 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	if len(req.Question) != 1 {
 		return errorResponse(req, dns.RcodeFormatError)
 	}
+	if req.Response {
+		return errorResponse(req, dns.RcodeFormatError)
+	}
+	if req.Opcode != dns.OpcodeQuery {
+		return errorResponse(req, dns.RcodeNotImplemented)
+	}
 
 	question := req.Question[0]
-	if question.Qtype == dns.TypeA {
-		key := cache.Key(question.Name, question.Qtype)
+	inClass := question.Qclass == dns.ClassINET
+	cacheable := question.Qtype == dns.TypeA && inClass
+	if cacheable {
+		key := cache.Key(question.Name, question.Qtype, question.Qclass)
 		if cached, ok := s.cache.Get(key); ok {
 			s.writeNFT(cached)
 			return buildResponse(req, cached, limit)
 		}
 	}
 
+	if !s.acquireInflight() {
+		return errorResponse(req, dns.RcodeServerFailure)
+	}
+	defer s.releaseInflight()
+
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.UpstreamTimeout)
 	defer cancel()
-	cnResp, foreignResp := s.queryBoth(ctx, req)
 
-	if question.Qtype != dns.TypeA {
-		resp := choosePassthrough(cnResp, foreignResp)
+	if !cacheable {
+		resp := s.queryPassthrough(ctx, req, question)
 		if resp == nil {
 			return errorResponse(req, dns.RcodeServerFailure)
 		}
@@ -185,13 +292,88 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 		return buildResponse(req, resp, limit)
 	}
 
+	cnResp, foreignResp := s.queryBoth(ctx, req)
+	cnResp = sanitizeAResponse(cnResp, question)
+	foreignResp = sanitizeAResponse(foreignResp, question)
+
 	choice := selector.Select(cnResp, foreignResp, s.china())
 	if choice.Response == nil {
 		return errorResponse(req, dns.RcodeServerFailure)
 	}
-	s.cache.Set(cache.Key(question.Name, question.Qtype), choice.Response, min(choice.TTL, s.opts.CacheMaxTTL))
+	if !choice.Response.Truncated {
+		s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass), choice.Response, min(choice.TTL, s.opts.CacheMaxTTL))
+	}
 	s.writeNFT(choice.Response)
 	return buildResponse(req, choice.Response, limit)
+}
+
+func (s *Server) acquireInflight() bool {
+	select {
+	case s.inflight <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) releaseInflight() { <-s.inflight }
+
+// sanitizeAResponse removes A and CNAME records that cannot belong to the
+// requested question (wrong owner or class). A compromised upstream can echo
+// the correct question while smuggling an unrelated A record, which would
+// otherwise be selected and cached for the client's name.
+func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
+	if msg == nil {
+		return nil
+	}
+	allowed := map[string]struct{}{strings.ToLower(dns.Fqdn(question.Name)): {}}
+	for pass := 0; pass < len(msg.Answer); pass++ {
+		changed := false
+		for _, rr := range msg.Answer {
+			cname, ok := rr.(*dns.CNAME)
+			if !ok || cname.Hdr.Class != question.Qclass {
+				continue
+			}
+			if _, ok := allowed[strings.ToLower(cname.Hdr.Name)]; !ok {
+				continue
+			}
+			target := strings.ToLower(cname.Target)
+			if _, ok := allowed[target]; !ok {
+				allowed[target] = struct{}{}
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	filtered := make([]dns.RR, 0, len(msg.Answer))
+	for _, rr := range msg.Answer {
+		switch record := rr.(type) {
+		case *dns.A:
+			if record.Hdr.Class == question.Qclass && hasName(allowed, record.Hdr.Name) {
+				filtered = append(filtered, rr)
+			}
+		case *dns.CNAME:
+			if record.Hdr.Class == question.Qclass && hasName(allowed, record.Hdr.Name) {
+				filtered = append(filtered, rr)
+			}
+		default:
+			// Keep other types (e.g. DNSSEC records) only when they belong
+			// to the queried owner.
+			if rr.Header().Class == question.Qclass && strings.EqualFold(rr.Header().Name, question.Name) {
+				filtered = append(filtered, rr)
+			}
+		}
+	}
+	msg.Answer = filtered
+	return msg
+}
+
+func hasName(allowed map[string]struct{}, name string) bool {
+	_, ok := allowed[strings.ToLower(name)]
+	return ok
 }
 
 func errorResponse(req *dns.Msg, rcode int) *dns.Msg {
@@ -200,22 +382,9 @@ func errorResponse(req *dns.Msg, rcode int) *dns.Msg {
 		resp.SetReply(req)
 	}
 	resp.Rcode = rcode
+	resp.RecursionAvailable = true
 	resp.SetEdns0(4096, false)
 	return resp
-}
-
-func choosePassthrough(cnResp, foreignResp *dns.Msg) *dns.Msg {
-	if usableResponse(cnResp) {
-		return cnResp
-	}
-	if usableResponse(foreignResp) {
-		return foreignResp
-	}
-	return nil
-}
-
-func usableResponse(msg *dns.Msg) bool {
-	return msg != nil && msg.Rcode != dns.RcodeServerFailure
 }
 
 func filterIPv6Response(msg *dns.Msg, qname string) {

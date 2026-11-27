@@ -105,3 +105,70 @@ func TestGroupTCFallsBackToTCP(t *testing.T) {
 		t.Errorf("response: %v", resp)
 	}
 }
+
+func TestGroupRejectsResponseWithMismatchedQuestion(t *testing.T) {
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Question[0].Name = "evil.test."
+		rr, _ := dns.NewRR("evil.test. 60 IN A 1.1.1.1")
+		m.Answer = append(m.Answer, rr)
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{addr}, time.Second)
+	m := new(dns.Msg)
+	m.SetQuestion("victim.test.", dns.TypeA)
+	if resp, err := g.Query(context.Background(), m); err == nil {
+		t.Fatalf("Query accepted a reply for a different question: %v", resp)
+	}
+}
+
+func TestGroupRejectsReplyWithResponseBitClear(t *testing.T) {
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Response = false
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{addr}, time.Second)
+	m := new(dns.Msg)
+	m.SetQuestion("victim.test.", dns.TypeA)
+	if resp, err := g.Query(context.Background(), m); err == nil {
+		t.Fatalf("Query accepted a message without the QR bit: %v", resp)
+	}
+}
+
+func TestGroupDoesNotLetFailedUpstreamWinRace(t *testing.T) {
+	servfail := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeServerFailure
+		_ = w.WriteMsg(m)
+	})
+	refused := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeRefused
+		_ = w.WriteMsg(m)
+	})
+	good := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(50 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		m.Answer = append(m.Answer, rr)
+		_ = w.WriteMsg(m)
+	})
+	for _, failed := range []string{servfail, refused} {
+		g := NewGroup([]string{failed, good}, time.Second)
+		m := new(dns.Msg)
+		m.SetQuestion("test.com.", dns.TypeA)
+		resp, err := g.Query(context.Background(), m)
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("chose failed upstream response: %v", resp)
+		}
+	}
+}

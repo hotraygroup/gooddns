@@ -99,3 +99,72 @@ func TestConcurrentReadDuringUpdate(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLoadFileRejectsEmptySnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.txt")
+	if err := os.WriteFile(path, []byte("# generated list\n\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFile(path); err == nil {
+		t.Fatal("LoadFile accepted a comment-only file with no IPv4 prefixes")
+	}
+}
+
+func TestLoadFileRejectsIPv6OnlySnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v6.txt")
+	if err := os.WriteFile(path, []byte("2001:db8::/32\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFile(path); err == nil {
+		t.Fatal("LoadFile accepted a file with no IPv4 prefixes")
+	}
+}
+
+func TestLoadFileIgnoresIPv6Prefixes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mixed.txt")
+	if err := os.WriteFile(path, []byte("2001:db8::/32\n1.2.3.0/24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	set, err := LoadFile(path)
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	if set.Len() != 1 {
+		t.Fatalf("prefix count = %d, want only the IPv4 prefix", set.Len())
+	}
+	if !set.IsChinaAddr(netip.MustParseAddr("1.2.3.4")) {
+		t.Error("IPv4 prefix was not loaded")
+	}
+}
+
+func TestParseAPNICRejectsTruncatedCNRow(t *testing.T) {
+	if _, err := ParseAPNIC(strings.NewReader("apnic|CN|ipv4|1.0.0.0\n")); err == nil {
+		t.Fatal("ParseAPNIC accepted a truncated CN IPv4 row")
+	}
+}
+
+func TestAtomicUpdateRejectsSymlinkedTemporaryFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "china.txt")
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("safe\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, path+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	err := AtomicUpdate(path, func(w io.Writer) error {
+		_, e := io.WriteString(w, "attacker-controlled\n")
+		return e
+	})
+	if err == nil {
+		t.Fatal("AtomicUpdate followed a symlinked temporary path")
+	}
+	data, readErr := os.ReadFile(victim)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(data) != "safe\n" {
+		t.Fatalf("symlink target was modified: %q", data)
+	}
+}

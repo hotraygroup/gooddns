@@ -21,6 +21,7 @@ chnroute-refresh 12h
 cache-size 100
 cache-max-ttl 300
 upstream-timeout 5s
+max-inflight 64
 drop-ipv6 yes
 log-level debug
 `))
@@ -60,6 +61,9 @@ log-level debug
 	if c.UpstreamTimeout.Seconds() != 5 {
 		t.Errorf("UpstreamTimeout = %v", c.UpstreamTimeout)
 	}
+	if c.MaxInflight != 64 {
+		t.Errorf("MaxInflight = %d, want 64", c.MaxInflight)
+	}
 	if !c.DropIPv6 {
 		t.Error("DropIPv6 should be true")
 	}
@@ -87,6 +91,9 @@ func TestParseDefaults(t *testing.T) {
 	}
 	if c.UpstreamTimeout.Seconds() != 2 {
 		t.Errorf("UpstreamTimeout default = %v", c.UpstreamTimeout)
+	}
+	if c.MaxInflight != 256 {
+		t.Errorf("MaxInflight default = %d, want 256", c.MaxInflight)
 	}
 	if c.DropIPv6 {
 		t.Error("DropIPv6 default should be false")
@@ -191,7 +198,7 @@ func TestValidateRequiresBothGroups(t *testing.T) {
 }
 
 func TestParseExplicitZeroOverridesDefault(t *testing.T) {
-	c, err := Parse(strings.NewReader("cache-size 0\ncache-max-ttl 0\nupstream-timeout 0s\n"))
+	c, err := Parse(strings.NewReader("cache-size 0\ncache-max-ttl 0\n"))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -201,8 +208,26 @@ func TestParseExplicitZeroOverridesDefault(t *testing.T) {
 	if c.CacheMaxTTL != 0 {
 		t.Errorf("CacheMaxTTL = %v, want explicit 0", c.CacheMaxTTL)
 	}
-	if c.UpstreamTimeout != 0 {
-		t.Errorf("UpstreamTimeout = %v, want explicit 0", c.UpstreamTimeout)
+}
+
+func TestParseRejectsInvalidRuntimeValues(t *testing.T) {
+	cases := []string{
+		"upstream-timeout 0s\n",
+		"upstream-timeout -1s\n",
+		"max-inflight 0\n",
+		"max-inflight -1\n",
+		"chnroute-refresh 0s\n",
+		"chnroute-refresh -1h\n",
+		"log-level verbose\n",
+		"bind 127.0.0.1:0\n",
+		"bind 127.0.0.1:65536\n",
+		"bind 127.0.0.1:notaport\n",
+		"nftset cn #4:bridge#t#s\n",
+	}
+	for _, in := range cases {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("Parse(%q) expected error, got nil", strings.TrimSpace(in))
+		}
 	}
 }
 

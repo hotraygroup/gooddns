@@ -21,7 +21,15 @@ func ParseAPNIC(r io.Reader) (*Set, error) {
 	countRows := 0
 	for line := 1; sc.Scan(); line++ {
 		p := strings.Split(sc.Text(), "|")
-		if len(p) < 7 || p[0] != "apnic" || p[1] != "CN" || p[2] != "ipv4" {
+		if len(p) < 7 {
+			// A truncated CN IPv4 row means the dump is damaged; silently
+			// skipping it would under-report China and misroute traffic.
+			if len(p) >= 3 && p[0] == "apnic" && p[1] == "CN" && p[2] == "ipv4" {
+				return nil, fmt.Errorf("line %d: truncated CN IPv4 record", line)
+			}
+			continue
+		}
+		if p[0] != "apnic" || p[1] != "CN" || p[2] != "ipv4" {
 			continue
 		}
 		if p[6] != "allocated" && p[6] != "assigned" {

@@ -53,6 +53,7 @@ type Config struct {
 	CacheSize       int
 	CacheMaxTTL     time.Duration
 	UpstreamTimeout time.Duration
+	MaxInflight     int
 	DropIPv6        bool
 	LogLevel        string
 }
@@ -64,6 +65,7 @@ const (
 	defaultCacheSize       = 4096
 	defaultCacheMaxTTL     = 600 * time.Second
 	defaultUpstreamTimeout = 2 * time.Second
+	defaultMaxInflight     = 256
 	defaultLogLevel        = "info"
 )
 
@@ -77,6 +79,7 @@ type parser struct {
 	cacheSizeSet       bool
 	cacheMaxTTLSet     bool
 	upstreamTimeoutSet bool
+	maxInflightSet     bool
 	logLevelSet        bool
 }
 
@@ -154,6 +157,9 @@ func (p *parser) applyDefaults() {
 	if !p.upstreamTimeoutSet {
 		c.UpstreamTimeout = defaultUpstreamTimeout
 	}
+	if !p.maxInflightSet {
+		c.MaxInflight = defaultMaxInflight
+	}
 	// DropIPv6 defaults to false, which is the zero value, so there is
 	// nothing to fill in here.
 	if !p.logLevelSet {
@@ -190,6 +196,9 @@ func (p *parser) parseLine(line string) error {
 		d, err := time.ParseDuration(fields[1])
 		if err != nil {
 			return fmt.Errorf("chnroute-refresh: invalid duration %q: %w", fields[1], err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("chnroute-refresh: must be positive, got %s", d)
 		}
 		p.cfg.ChnrouteRefresh = d
 		p.chnrouteRefreshSet = true
@@ -230,8 +239,25 @@ func (p *parser) parseLine(line string) error {
 		if err != nil {
 			return fmt.Errorf("upstream-timeout: invalid duration %q: %w", fields[1], err)
 		}
+		if d <= 0 {
+			return fmt.Errorf("upstream-timeout: must be positive, got %s", d)
+		}
 		p.cfg.UpstreamTimeout = d
 		p.upstreamTimeoutSet = true
+		return nil
+	case "max-inflight":
+		if err := wantArgs(fields, 1); err != nil {
+			return err
+		}
+		n, err := strconv.Atoi(fields[1])
+		if err != nil {
+			return fmt.Errorf("max-inflight: invalid integer %q: %w", fields[1], err)
+		}
+		if n <= 0 {
+			return fmt.Errorf("max-inflight: must be positive, got %d", n)
+		}
+		p.cfg.MaxInflight = n
+		p.maxInflightSet = true
 		return nil
 	case "drop-ipv6":
 		if err := wantArgs(fields, 1); err != nil {
@@ -250,7 +276,12 @@ func (p *parser) parseLine(line string) error {
 		if err := wantArgs(fields, 1); err != nil {
 			return err
 		}
-		p.cfg.LogLevel = fields[1]
+		switch strings.ToLower(fields[1]) {
+		case "debug", "info", "warn", "error":
+			p.cfg.LogLevel = strings.ToLower(fields[1])
+		default:
+			return fmt.Errorf("log-level: want debug, info, warn or error, got %q", fields[1])
+		}
 		p.logLevelSet = true
 		return nil
 	default:
@@ -263,8 +294,13 @@ func (p *parser) parseBind(fields []string, dst *[]string) error {
 		return err
 	}
 	addr := fields[1]
-	if _, _, err := net.SplitHostPort(addr); err != nil {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
 		return fmt.Errorf("%s: address %q must be host:port: %w", fields[0], addr, err)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("%s: invalid port %q", fields[0], port)
 	}
 	*dst = append(*dst, addr)
 	return nil
@@ -373,6 +409,11 @@ func parseNftSetValue(v string) (*NftSet, error) {
 			return nil, fmt.Errorf("value %q has an empty segment", v)
 		}
 	}
+	switch parts[0] {
+	case "inet", "ip", "ip6":
+	default:
+		return nil, fmt.Errorf("value %q has unsupported family %q (want inet, ip or ip6)", v, parts[0])
+	}
 	return &NftSet{Family: parts[0], Table: parts[1], Set: parts[2]}, nil
 }
 
@@ -401,6 +442,15 @@ func (c *Config) Validate() error {
 	}
 	if foreign == 0 {
 		return errors.New("config: foreign group has no upstream servers")
+	}
+	if c.UpstreamTimeout <= 0 {
+		return fmt.Errorf("config: upstream-timeout must be positive, got %s", c.UpstreamTimeout)
+	}
+	if c.MaxInflight <= 0 {
+		return fmt.Errorf("config: max-inflight must be positive, got %d", c.MaxInflight)
+	}
+	if c.ChnrouteRefresh <= 0 {
+		return fmt.Errorf("config: chnroute-refresh must be positive, got %s", c.ChnrouteRefresh)
 	}
 	return nil
 }

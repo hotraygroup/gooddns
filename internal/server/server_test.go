@@ -266,3 +266,209 @@ func TestServeStopsOnContextCancel(t *testing.T) {
 		t.Fatal("Serve did not stop after context cancellation")
 	}
 }
+
+func requestForName(name string, qtype uint16) *dns.Msg {
+	msg := new(dns.Msg)
+	msg.SetQuestion(name, qtype)
+	return msg
+}
+
+func TestHandleNonAPrefersUsableAnswerOverCNFailure(t *testing.T) {
+	cases := []struct {
+		name   string
+		rcode  int
+		answer bool
+	}{
+		{"NODATA", dns.RcodeSuccess, false},
+		{"NXDOMAIN", dns.RcodeNameError, false},
+		{"REFUSED", dns.RcodeRefused, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cn, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+				msg := new(dns.Msg)
+				msg.SetReply(req)
+				msg.Rcode = tc.rcode
+				return msg
+			})
+			foreign, _ := fakeGroup(t, "test.com. 60 IN AAAA 2001:db8::1")
+			resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeAAAA))
+			if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+				t.Fatalf("response = %v, want foreign AAAA answer", resp)
+			}
+			if _, ok := resp.Answer[0].(*dns.AAAA); !ok {
+				t.Fatalf("answer = %v, want AAAA", resp.Answer[0])
+			}
+		})
+	}
+}
+
+func TestHandleDoesNotShareCacheAcrossClasses(t *testing.T) {
+	cn, cnRequests := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		ip, class := "1.1.1.1", "IN"
+		if req.Question[0].Qclass == dns.ClassCHAOS {
+			ip, class = "8.8.8.8", "CH"
+		}
+		rr, _ := dns.NewRR(fmt.Sprintf("test.com. 60 %s A %s", class, ip))
+		msg.Answer = append(msg.Answer, rr)
+		return msg
+	})
+	foreign, _ := fakeGroup(t, "test.com. 60 IN A 9.9.9.9")
+	s := testServer(t, cn, foreign, false)
+
+	chaos := request(dns.TypeA)
+	chaos.Question[0].Qclass = dns.ClassCHAOS
+	first := s.Handle(chaos)
+	in := s.Handle(request(dns.TypeA))
+
+	if len(first.Answer) != 1 || first.Answer[0].Header().Class != dns.ClassCHAOS {
+		t.Fatalf("CHAOS answer = %v", first.Answer)
+	}
+	if len(in.Answer) != 1 || in.Answer[0].Header().Class != dns.ClassINET {
+		t.Fatalf("IN answer was polluted by CH entry: %v", in.Answer)
+	}
+	if got := in.Answer[0].(*dns.A).A.String(); got != "1.1.1.1" {
+		t.Fatalf("IN answer = %s, want 1.1.1.1", got)
+	}
+	if cnRequests.Load() != 2 {
+		t.Fatalf("cn upstream requests = %d, want 2 (CH must not satisfy IN)", cnRequests.Load())
+	}
+}
+
+func TestHandleDropsUnrelatedARecordsBeforeSelection(t *testing.T) {
+	cases := []struct {
+		name    string
+		answers []string
+		want    string
+	}{
+		{
+			name:    "unrelated owner only",
+			answers: []string{"evil.test. 60 IN A 1.1.1.1"},
+			want:    "8.8.8.8",
+		},
+		{
+			name:    "unrelated owner mixed with correct owner",
+			answers: []string{"evil.test. 60 IN A 1.1.1.1", "test.com. 60 IN A 1.1.1.2"},
+			want:    "1.1.1.2",
+		},
+		{
+			name:    "wrong class",
+			answers: []string{"test.com. 60 CH A 1.1.1.1"},
+			want:    "8.8.8.8",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cn, _ := fakeGroup(t, tc.answers...)
+			foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
+			resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeA))
+			if len(resp.Answer) != 1 {
+				t.Fatalf("answer = %v, want one A record", resp.Answer)
+			}
+			a, ok := resp.Answer[0].(*dns.A)
+			if !ok || a.A.String() != tc.want {
+				t.Fatalf("answer = %v, want %s", resp.Answer[0], tc.want)
+			}
+			if a.Hdr.Name != "test.com." || a.Hdr.Class != dns.ClassINET {
+				t.Fatalf("answer owner/class = %s/%d, want test.com./IN", a.Hdr.Name, a.Hdr.Class)
+			}
+		})
+	}
+}
+
+func TestHandlePreservesUpstreamTruncationAndSkipsCache(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		msg.Truncated = true
+		return msg
+	}
+	cn, cnRequests := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	first := s.Handle(request(dns.TypeA))
+	afterFirst := cnRequests.Load()
+	second := s.Handle(request(dns.TypeA))
+	if !first.Truncated || !second.Truncated {
+		t.Fatalf("upstream TC bit was lost: first=%v second=%v", first.Truncated, second.Truncated)
+	}
+	if s.cacheLen() != 0 {
+		t.Fatalf("cache length = %d, want truncated responses not cached", s.cacheLen())
+	}
+	if cnRequests.Load() <= afterFirst {
+		t.Fatalf("cn upstream requests stayed at %d, want a second lookup", afterFirst)
+	}
+}
+
+func TestHandleRejectsNonQueryMessages(t *testing.T) {
+	s := testServer(t, nil, nil, false)
+	response := request(dns.TypeA)
+	response.Response = true
+	if got := s.Handle(response); got.Rcode != dns.RcodeFormatError {
+		t.Fatalf("QR=1 Rcode = %s, want FORMERR", dns.RcodeToString[got.Rcode])
+	}
+	update := request(dns.TypeA)
+	update.Opcode = dns.OpcodeUpdate
+	if got := s.Handle(update); got.Rcode != dns.RcodeNotImplemented {
+		t.Fatalf("UPDATE Rcode = %s, want NOTIMP", dns.RcodeToString[got.Rcode])
+	}
+}
+
+func TestHandleLimitsInflightQueries(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	handler := func(req *dns.Msg) *dns.Msg {
+		started <- struct{}{}
+		<-release
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR(req.Question[0].Name + " 60 IN A 1.1.1.1")
+		msg.Answer = append(msg.Answer, rr)
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	china := chinaSet(t)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute, MaxInflight: 1}, cn, foreign,
+		func() *chnroute.Set { return china }, cache.New(32, time.Minute), nftset.NewWriter(nil, nil))
+
+	done := make(chan *dns.Msg, 1)
+	go func() { done <- s.Handle(requestForName("first.test.", dns.TypeA)) }()
+	<-started
+
+	blocked := s.Handle(requestForName("second.test.", dns.TypeA))
+	if blocked.Rcode != dns.RcodeServerFailure {
+		close(release)
+		t.Fatalf("second query Rcode = %s, want SERVFAIL while in-flight limit is reached", dns.RcodeToString[blocked.Rcode])
+	}
+
+	close(release)
+	select {
+	case resp := <-done:
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("first response = %v", resp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first query did not finish")
+	}
+}
+
+func TestHandleKeepsCNAMEChainWhenSanitizingA(t *testing.T) {
+	cn, _ := fakeGroup(t,
+		"test.com. 60 IN CNAME edge.test.com.",
+		"edge.test.com. 60 IN A 1.1.1.1")
+	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
+	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeA))
+	if len(resp.Answer) != 2 {
+		t.Fatalf("answer = %v, want CNAME and A", resp.Answer)
+	}
+	a, ok := resp.Answer[1].(*dns.A)
+	if !ok || a.A.String() != "1.1.1.1" {
+		t.Fatalf("answer = %v, want A 1.1.1.1", resp.Answer)
+	}
+}

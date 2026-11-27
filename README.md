@@ -40,6 +40,7 @@ go build -o gooddns ./cmd/gooddns
 | `cache-size <n>` | 缓存上限；默认 `4096`，`0` 禁用缓存 |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限；默认 `600` 秒，`0` 禁用缓存 |
 | `upstream-timeout <duration>` | 上游查询超时；默认 `2s` |
+| `max-inflight <n>` | 同时进行中的上游查询上限；默认 `256`，超过后新查询直接返回 SERVFAIL |
 | `drop-ipv6 <yes\|no>` | 是否移除 AAAA 答案；默认 `no` |
 | `log-level <debug\|info\|warn\|error>` | 日志级别；默认 `info` |
 
@@ -62,6 +63,7 @@ chnroute-refresh 24h
 cache-size 4096
 cache-max-ttl 600
 upstream-timeout 2s
+max-inflight 256
 drop-ipv6 no
 log-level info
 ```

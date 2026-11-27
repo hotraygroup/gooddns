@@ -3,6 +3,7 @@ package nftset
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 
 	"github.com/google/nftables"
@@ -38,7 +39,11 @@ func newTarget(cfg *config.NftSet) *target {
 		t.family = nftables.TableFamilyIPv4
 	case "ip6":
 		t.family, t.v6 = nftables.TableFamilyIPv6, true
+		slog.Warn("ignoring IPv6 nftables set: gooddns only writes IPv4 elements",
+			"table", cfg.Table, "set", cfg.Set)
 	default:
+		slog.Warn("ignoring nftables set with unsupported family",
+			"family", cfg.Family, "table", cfg.Table, "set", cfg.Set)
 		return nil
 	}
 	return t

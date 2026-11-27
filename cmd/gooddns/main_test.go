@@ -60,3 +60,25 @@ func TestChinaFileCandidatesStartWithConfiguredPathAndIncludeBundledList(t *test
 		t.Fatalf("paths = %v, want bundled candidate %q", paths, want)
 	}
 }
+
+func TestLoadFirstChinaFileSkipsEmptyCandidate(t *testing.T) {
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty.txt")
+	valid := filepath.Join(dir, "china_ip_list.txt")
+	if err := os.WriteFile(empty, []byte("# comment only\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(valid, []byte("1.0.0.0/8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	set, used, err := loadFirstChinaFile([]string{empty, valid})
+	if err != nil {
+		t.Fatalf("loadFirstChinaFile: %v", err)
+	}
+	if used != valid {
+		t.Fatalf("used path = %q, want %q", used, valid)
+	}
+	if set.Len() == 0 || !set.IsChina(net.ParseIP("1.2.3.4")) {
+		t.Fatal("loaded set is not usable")
+	}
+}

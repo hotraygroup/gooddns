@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -43,6 +44,9 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 		go func(a string) {
 			m := msg.Copy()
 			r, e := g.queryOne(a, m)
+			if e == nil && !usableResponse(r) {
+				e = fmt.Errorf("%s: unusable response %s", a, dns.RcodeToString[r.Rcode])
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -64,10 +68,58 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	}
 	return nil, errors.Join(errs...)
 }
+
+// usableResponse rejects protocol-level failures so a broken or hostile
+// upstream that answers immediately cannot win the race and cancel healthy
+// peers. NXDOMAIN and NODATA are valid answers and remain usable.
+func usableResponse(msg *dns.Msg) bool {
+	if msg == nil || !msg.Response {
+		return false
+	}
+	switch msg.Rcode {
+	case dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeNotImplemented, dns.RcodeFormatError:
+		return false
+	}
+	return true
+}
+
+// validateResponse enforces the DNS transaction contract that the miekg/dns
+// client does not check: the reply must be a response to this exact question.
+// Without this, a compromised upstream can place an answer for another name
+// into the client's cache.
+func validateResponse(req, resp *dns.Msg) error {
+	if resp == nil {
+		return errors.New("empty response")
+	}
+	if !resp.Response {
+		return errors.New("reply does not have the QR bit set")
+	}
+	if resp.Opcode != req.Opcode {
+		return fmt.Errorf("reply opcode %d does not match query opcode %d", resp.Opcode, req.Opcode)
+	}
+	if resp.Id != req.Id {
+		return fmt.Errorf("reply id %d does not match query id %d", resp.Id, req.Id)
+	}
+	if len(req.Question) != 1 {
+		return errors.New("query does not have exactly one question")
+	}
+	if len(resp.Question) != 1 {
+		return fmt.Errorf("reply has %d questions", len(resp.Question))
+	}
+	want, got := req.Question[0], resp.Question[0]
+	if !strings.EqualFold(want.Name, got.Name) || want.Qtype != got.Qtype || want.Qclass != got.Qclass {
+		return fmt.Errorf("reply question %s/%d/%d does not match query %s/%d/%d",
+			got.Name, got.Qtype, got.Qclass, want.Name, want.Qtype, want.Qclass)
+	}
+	return nil
+}
 func (g *Group) queryOne(addr string, msg *dns.Msg) (*dns.Msg, error) {
 	r, _, e := g.udp.Exchange(msg, addr)
 	if e != nil {
 		return g.tcpQuery(msg, addr, e)
+	}
+	if e := validateResponse(msg, r); e != nil {
+		return nil, e
 	}
 	if r.Truncated {
 		return g.tcpQuery(msg, addr, nil)
@@ -80,6 +132,9 @@ func (g *Group) tcpQuery(msg *dns.Msg, addr string, prior error) (*dns.Msg, erro
 		if prior != nil {
 			return nil, fmt.Errorf("udp: %v; tcp: %w", prior, e)
 		}
+		return nil, e
+	}
+	if e := validateResponse(msg, r); e != nil {
 		return nil, e
 	}
 	return r, nil

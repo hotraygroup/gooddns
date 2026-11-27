@@ -15,17 +15,20 @@ func testMsg(ttl uint32) *dns.Msg {
 	return m
 }
 func TestKeyNormalizesCase(t *testing.T) {
-	if Key("ExAmPlE.com.", dns.TypeA) != Key("example.com.", dns.TypeA) {
+	if Key("ExAmPlE.com.", dns.TypeA, dns.ClassINET) != Key("example.com.", dns.TypeA, dns.ClassINET) {
 		t.Error("keys should be case-insensitive")
 	}
-	if Key("example.com.", dns.TypeA) == Key("example.com.", dns.TypeAAAA) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET) == Key("example.com.", dns.TypeAAAA, dns.ClassINET) {
 		t.Error("different qtypes must produce different keys")
+	}
+	if Key("example.com.", dns.TypeA, dns.ClassINET) == Key("example.com.", dns.TypeA, dns.ClassCHAOS) {
+		t.Error("different qclasses must produce different keys")
 	}
 }
 func TestGetSetHit(t *testing.T) {
 	c := New(10, 600*time.Second)
-	c.Set(Key("a.com.", dns.TypeA), testMsg(60), 60*time.Second)
-	got, ok := c.Get(Key("a.com.", dns.TypeA))
+	c.Set(Key("a.com.", dns.TypeA, dns.ClassINET), testMsg(60), 60*time.Second)
+	got, ok := c.Get(Key("a.com.", dns.TypeA, dns.ClassINET))
 	if !ok || len(got.Answer) != 1 {
 		t.Fatal("expected hit")
 	}

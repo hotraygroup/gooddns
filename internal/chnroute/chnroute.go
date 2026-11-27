@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"go4.org/netipx"
 )
@@ -30,6 +31,7 @@ func LoadFile(path string) (*Set, error) {
 	}
 	defer f.Close()
 	var b netipx.IPSetBuilder
+	ipv4 := 0
 	sc := bufio.NewScanner(f)
 	for line := 1; sc.Scan(); line++ {
 		v := strings.TrimSpace(sc.Text())
@@ -40,10 +42,21 @@ func LoadFile(path string) (*Set, error) {
 		if e != nil {
 			return nil, fmt.Errorf("line %d: %w", line, e)
 		}
+		// The China table is IPv4-only by design; ignore IPv6 rows so a
+		// mixed APNIC dump still loads, but require at least one IPv4 prefix
+		// so a comment-only or IPv6-only file cannot silently classify every
+		// address as non-China.
+		if !p.Addr().Is4() {
+			continue
+		}
 		b.AddPrefix(p)
+		ipv4++
 	}
 	if e := sc.Err(); e != nil {
 		return nil, e
+	}
+	if ipv4 == 0 {
+		return nil, fmt.Errorf("no IPv4 prefixes found")
 	}
 	s, e := b.IPSet()
 	if e != nil {
@@ -67,7 +80,9 @@ func (s *Set) WriteFile(path string) error {
 }
 func AtomicUpdate(path string, write func(io.Writer) error) error {
 	tmp := path + ".tmp"
-	f, e := os.Create(tmp)
+	// O_NOFOLLOW prevents a pre-created symlink at the temporary path from
+	// redirecting a refresh (often run as root) to an attacker-chosen file.
+	f, e := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 	if e != nil {
 		return e
 	}

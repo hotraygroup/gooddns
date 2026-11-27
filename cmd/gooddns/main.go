@@ -96,6 +96,7 @@ func run(args []string, stdout io.Writer) error {
 	dnsServer := server.New(server.Options{
 		UDPBinds: cfg.UDPBinds, TCPBinds: cfg.TCPBinds,
 		UpstreamTimeout: cfg.UpstreamTimeout, CacheMaxTTL: cfg.CacheMaxTTL, DropIPv6: cfg.DropIPv6,
+		MaxInflight: cfg.MaxInflight,
 	}, cnGroup, foreignGroup, chinaPtr.Load, answerCache, nftWriter)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -184,8 +185,11 @@ func loadFirstChinaFile(paths []string) (*chnroute.Set, string, error) {
 	var errs []error
 	for _, path := range paths {
 		china, err := chnroute.LoadFile(path)
-		if err == nil {
+		if err == nil && china.Len() > 0 {
 			return china, path, nil
+		}
+		if err == nil {
+			err = errors.New("empty China IP table")
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", path, err))
 	}
