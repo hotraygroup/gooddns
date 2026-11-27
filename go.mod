@@ -1,6 +1,6 @@
 module gooddns
 
-go 1.27.3
+go 1.25.0
 
 require (
 	github.com/google/go-cmp v0.6.0 // indirect
