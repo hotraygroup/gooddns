@@ -603,3 +603,127 @@ func TestHandleDropsARecordsFromNegativeResponse(t *testing.T) {
 		t.Fatalf("negative response with an A record was cached")
 	}
 }
+
+func TestHandlePassthroughDropsUnrelatedAnswerRecords(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		aaaa, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::1")
+		unrelated, _ := dns.NewRR("evil.example. 60 IN A 203.0.113.9")
+		msg.Answer = []dns.RR{aaaa, unrelated}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeAAAA))
+	if len(resp.Answer) != 1 {
+		t.Fatalf("passthrough answer = %v, want only the requested AAAA", resp.Answer)
+	}
+	if got := resp.Answer[0].Header(); got.Rrtype != dns.TypeAAAA || !strings.EqualFold(got.Name, "test.com.") {
+		t.Fatalf("passthrough answer = %v, want test.com. AAAA", resp.Answer[0])
+	}
+}
+
+func TestHandlePassthroughDropsWrongOwnerInOtherClass(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		good, _ := dns.NewRR("test.com. 60 CH A 203.0.113.1")
+		wrongOwner, _ := dns.NewRR("other.example. 60 CH A 203.0.113.2")
+		msg.Answer = []dns.RR{good, wrongOwner}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	req := request(dns.TypeA)
+	req.Question[0].Qclass = dns.ClassCHAOS
+	resp := testServer(t, cn, foreign, false).Handle(req)
+	if len(resp.Answer) != 1 {
+		t.Fatalf("CH passthrough answer = %v, want only test.com.", resp.Answer)
+	}
+	if got := resp.Answer[0].Header(); got.Class != dns.ClassCHAOS || !strings.EqualFold(got.Name, "test.com.") {
+		t.Fatalf("CH passthrough answer = %v, want the queried owner in class CH", resp.Answer[0])
+	}
+}
+
+func TestHandleDropsARecordBehindCNAMELoop(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		first, _ := dns.NewRR("test.com. 60 IN CNAME alias.test.com.")
+		second, _ := dns.NewRR("alias.test.com. 60 IN CNAME test.com.")
+		leaked, _ := dns.NewRR("alias.test.com. 60 IN A 203.0.113.66")
+		msg.Answer = []dns.RR{first, second, leaked}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+	resp := s.Handle(request(dns.TypeA))
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype == dns.TypeA {
+			t.Fatalf("A record from a CNAME loop was returned: %v", rr)
+		}
+	}
+	if s.cacheLen() != 0 {
+		t.Fatalf("CNAME loop answer was cached")
+	}
+}
+
+func TestSplitByChinaIgnoresTruncatedResponse(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+	msg.Answer = []dns.RR{rr}
+	msg.Truncated = true
+	cn, foreign := splitByChina(msg, chinaSet(t))
+	if len(cn) != 0 || len(foreign) != 0 {
+		t.Fatalf("splitByChina(truncated) = %v/%v, want no IPs", cn, foreign)
+	}
+}
+
+func TestHandlePassthroughKeepsRequestedTypeAndChain(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		first, _ := dns.NewRR("test.com. 60 IN MX 10 mail.test.com.")
+		second, _ := dns.NewRR("test.com. 60 IN MX 20 mail2.test.com.")
+		unrelated, _ := dns.NewRR("test.com. 60 IN A 203.0.113.9")
+		msg.Answer = []dns.RR{first, second, unrelated}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeMX))
+	if len(resp.Answer) != 2 {
+		t.Fatalf("MX passthrough answer = %v, want both MX records", resp.Answer)
+	}
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype != dns.TypeMX {
+			t.Fatalf("unexpected record in MX answer: %v", rr)
+		}
+	}
+}
+
+func TestHandlePassthroughKeepsEveryTypeForANY(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 60 IN A 203.0.113.1")
+		txt, _ := dns.NewRR(`test.com. 60 IN TXT "hello"`)
+		unrelated, _ := dns.NewRR("other.example. 60 IN A 203.0.113.2")
+		msg.Answer = []dns.RR{a, txt, unrelated}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeANY))
+	if len(resp.Answer) != 2 {
+		t.Fatalf("ANY passthrough answer = %v, want the two test.com. records", resp.Answer)
+	}
+	for _, rr := range resp.Answer {
+		if !strings.EqualFold(rr.Header().Name, "test.com.") {
+			t.Fatalf("ANY passthrough kept a record for another owner: %v", rr)
+		}
+	}
+}

@@ -117,21 +117,24 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 	for range 2 {
 		select {
 		case <-ctx.Done():
-			return filterAnswerClass(best, question.Qclass)
+			return best
 		case result := <-ch:
-			if result.msg == nil {
+			// Sanitize before ranking so unrelated records can neither win
+			// the race nor reach the client.
+			msg := sanitizePassthroughAnswer(result.msg, question)
+			if msg == nil {
 				continue
 			}
-			score := passthroughScore(result.msg, question)
+			score := passthroughScore(msg, question)
 			if score > bestScore || (score == bestScore && result.group == 0) {
-				best, bestScore = result.msg, score
+				best, bestScore = msg, score
 			}
 			if score >= 2 {
-				return filterAnswerClass(result.msg, question.Qclass)
+				return msg
 			}
 		}
 	}
-	return filterAnswerClass(best, question.Qclass)
+	return best
 }
 
 func passthroughScore(msg *dns.Msg, question dns.Question) int {
@@ -159,21 +162,89 @@ func passthroughScore(msg *dns.Msg, question dns.Question) int {
 	return 1
 }
 
-// filterAnswerClass drops Answer records that do not belong to the query's
-// DNS class. A confused or hostile upstream must not make a CH query return IN
-// records (or vice versa).
-func filterAnswerClass(msg *dns.Msg, qclass uint16) *dns.Msg {
+// sanitizePassthroughAnswer removes Answer records that cannot belong to the
+// query. A matching question does not make the rest of the reply trustworthy:
+// a compromised upstream could attach records for another owner or type. Only
+// the CNAME chain from qname and records of the requested type survive.
+func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 	if msg == nil {
 		return nil
 	}
+	qname := strings.ToLower(dns.Fqdn(question.Name))
+	chain, cnameOwners, ok := cnameChain(msg.Answer, qname, question.Qclass)
+	if !ok {
+		return nil
+	}
+	allowed := allowedNames(qname, chain)
 	filtered := make([]dns.RR, 0, len(msg.Answer))
 	for _, rr := range msg.Answer {
-		if rr.Header().Class == qclass {
+		hdr := rr.Header()
+		if hdr.Class != question.Qclass {
+			continue
+		}
+		owner := strings.ToLower(hdr.Name)
+		if _, ok := allowed[owner]; !ok {
+			continue
+		}
+		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
+			filtered = append(filtered, rr)
+			continue
+		}
+		// A CNAME owner cannot carry other data.
+		if _, hasCNAME := cnameOwners[owner]; hasCNAME {
+			continue
+		}
+		if question.Qtype == dns.TypeANY || hdr.Rrtype == question.Qtype {
+			filtered = append(filtered, rr)
+			continue
+		}
+		if sig, isSig := rr.(*dns.RRSIG); isSig && (sig.TypeCovered == question.Qtype || sig.TypeCovered == dns.TypeCNAME) {
 			filtered = append(filtered, rr)
 		}
 	}
 	msg.Answer = filtered
 	return msg
+}
+
+// cnameChain follows the CNAME records in answer from qname. ok is false when
+// the chain loops or when one owner declares conflicting targets.
+func cnameChain(answer []dns.RR, qname string, qclass uint16) (chain []string, owners map[string]string, ok bool) {
+	owners = make(map[string]string, len(answer))
+	for _, rr := range answer {
+		cname, isCNAME := rr.(*dns.CNAME)
+		if !isCNAME || cname.Hdr.Class != qclass {
+			continue
+		}
+		owner, target := strings.ToLower(cname.Hdr.Name), strings.ToLower(cname.Target)
+		if previous, exists := owners[owner]; exists && previous != target {
+			return nil, nil, false
+		}
+		owners[owner] = target
+	}
+	seen := map[string]struct{}{qname: {}}
+	for name := qname; ; {
+		target, exists := owners[name]
+		if !exists {
+			break
+		}
+		if _, duplicate := seen[target]; duplicate {
+			// Also stops CNAME loops.
+			return nil, nil, false
+		}
+		seen[target] = struct{}{}
+		chain = append(chain, target)
+		name = target
+	}
+	return chain, owners, true
+}
+
+func allowedNames(qname string, chain []string) map[string]struct{} {
+	allowed := make(map[string]struct{}, len(chain)+1)
+	allowed[qname] = struct{}{}
+	for _, name := range chain {
+		allowed[name] = struct{}{}
+	}
+	return allowed
 }
 
 func buildResponse(req, upstreamMsg *dns.Msg, limit int) *dns.Msg {
@@ -327,40 +398,34 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 	if msg == nil {
 		return nil
 	}
-	cnames := make(map[string]string, len(msg.Answer))
-	for _, rr := range msg.Answer {
-		cname, ok := rr.(*dns.CNAME)
-		if !ok || cname.Hdr.Class != question.Qclass {
-			continue
-		}
-		cnames[strings.ToLower(cname.Hdr.Name)] = strings.ToLower(cname.Target)
+	qname := strings.ToLower(dns.Fqdn(question.Name))
+	chain, cnameOwners, ok := cnameChain(msg.Answer, qname, question.Qclass)
+	if !ok {
+		// A looping or self-contradictory chain is malformed; discard the
+		// whole answer rather than trusting any part of it.
+		return nil
 	}
-	allowed := map[string]struct{}{strings.ToLower(dns.Fqdn(question.Name)): {}}
-	for name := strings.ToLower(dns.Fqdn(question.Name)); ; {
-		target, ok := cnames[name]
-		if !ok {
-			break
-		}
-		if _, seen := allowed[target]; seen {
-			// Also stops CNAME loops.
-			break
-		}
-		allowed[target] = struct{}{}
-		name = target
-	}
+	allowed := allowedNames(qname, chain)
 
 	filtered := make([]dns.RR, 0, len(msg.Answer))
 	for _, rr := range msg.Answer {
 		switch record := rr.(type) {
 		case *dns.A:
-			// A records in NXDOMAIN/other negative replies are bogus and
-			// must never be selected, cached, or written to nftables.
-			if msg.Rcode == dns.RcodeSuccess && record.Hdr.Class == question.Qclass && hasName(allowed, record.Hdr.Name) {
+			if msg.Rcode != dns.RcodeSuccess || record.Hdr.Class != question.Qclass {
+				continue
+			}
+			owner := strings.ToLower(record.Hdr.Name)
+			if _, hasCNAME := cnameOwners[owner]; hasCNAME {
+				continue
+			}
+			if _, ok := allowed[owner]; ok {
 				filtered = append(filtered, rr)
 			}
 		case *dns.CNAME:
-			if record.Hdr.Class == question.Qclass && hasName(allowed, record.Hdr.Name) {
-				filtered = append(filtered, rr)
+			if record.Hdr.Class == question.Qclass {
+				if _, ok := allowed[strings.ToLower(record.Hdr.Name)]; ok {
+					filtered = append(filtered, rr)
+				}
 			}
 		default:
 			// Keep other types (e.g. DNSSEC records) only when they belong
@@ -372,11 +437,6 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 	}
 	msg.Answer = filtered
 	return msg
-}
-
-func hasName(allowed map[string]struct{}, name string) bool {
-	_, ok := allowed[strings.ToLower(name)]
-	return ok
 }
 
 func errorResponse(req *dns.Msg, rcode int) *dns.Msg {
@@ -433,7 +493,7 @@ func minimalSOA(qname string) *dns.SOA {
 }
 
 func splitByChina(msg *dns.Msg, china *chnroute.Set) (cn, foreign []net.IP) {
-	if msg == nil || msg.Rcode != dns.RcodeSuccess {
+	if msg == nil || msg.Truncated || msg.Rcode != dns.RcodeSuccess {
 		return nil, nil
 	}
 	for _, rr := range msg.Answer {
