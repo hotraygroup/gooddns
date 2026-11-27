@@ -11,8 +11,37 @@ import (
 func cfg(side string) *config.NftSet {
 	return &config.NftSet{Family: "inet", Table: side + "table", Set: side + "set"}
 }
+
+func ips(values ...string) []net.IP {
+	out := make([]net.IP, len(values))
+	for i, value := range values {
+		out[i] = net.ParseIP(value)
+	}
+	return out
+}
+
+func assertCall(t *testing.T, got call, want *config.NftSet, wantIPs []net.IP) {
+	t.Helper()
+	if got.target == nil || got.target.table != want.Table || got.target.set != want.Set {
+		t.Fatalf("target=(%v) want table=%q set=%q", got.target, want.Table, want.Set)
+	}
+	if len(got.ips) != len(wantIPs) {
+		t.Fatalf("ips=%v want %v", got.ips, wantIPs)
+	}
+	for i := range wantIPs {
+		if !got.ips[i].Equal(wantIPs[i]) {
+			t.Fatalf("ips=%v want %v", got.ips, wantIPs)
+		}
+	}
+}
+
+type call struct {
+	target *target
+	ips    []net.IP
+}
+
 func TestAddIPsSideCalls(t *testing.T) {
-	ip1, ip2 := net.ParseIP("1.1.1.1"), net.ParseIP("8.8.8.8")
+	cnIPs, foreignIPs := ips("203.0.113.1", "203.0.113.2"), ips("198.51.100.1", "198.51.100.2")
 	tests := []struct {
 		name        string
 		cn, foreign *config.NftSet
@@ -23,37 +52,51 @@ func TestAddIPsSideCalls(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			w := NewWriter(tt.cn, tt.foreign)
-			var got []*target
-			w.writeFn = func(target *target, _ []net.IP) error { got = append(got, target); return nil }
-			if err := w.AddIPs([]net.IP{ip1}, []net.IP{ip2}); err != nil {
+			var got []call
+			w.writeFn = func(target *target, values []net.IP) error {
+				got = append(got, call{target, append([]net.IP(nil), values...)})
+				return nil
+			}
+			if err := w.AddIPs(cnIPs, foreignIPs); err != nil {
 				t.Fatal(err)
 			}
 			if len(got) != tt.want {
 				t.Fatalf("calls=%d want %d", len(got), tt.want)
 			}
+			switch tt.name {
+			case "cn":
+				assertCall(t, got[0], tt.cn, cnIPs)
+			case "foreign":
+				assertCall(t, got[0], tt.foreign, foreignIPs)
+			case "both":
+				assertCall(t, got[0], tt.cn, cnIPs)
+				assertCall(t, got[1], tt.foreign, foreignIPs)
+			}
 		})
 	}
 }
+
 func TestAddIPsBothFailures(t *testing.T) {
-	w := NewWriter(cfg("cn"), cfg("foreign"))
+	cn, foreign := cfg("cn"), cfg("foreign")
+	w := NewWriter(cn, foreign)
 	calls := 0
-	w.writeFn = func(*target, []net.IP) error {
-		calls++
-		if calls == 1 {
-			return errors.New("cn broken")
-		}
-		return errors.New("foreign broken")
-	}
-	err := w.AddIPs([]net.IP{net.ParseIP("1.1.1.1")}, []net.IP{net.ParseIP("8.8.8.8")})
-	if calls != 2 || err == nil || !strings.Contains(err.Error(), "cn broken") || !strings.Contains(err.Error(), "foreign broken") {
+	w.writeFn = func(*target, []net.IP) error { calls++; return errors.New("broken") }
+	err := w.AddIPs(ips("203.0.113.1"), ips("198.51.100.1"))
+	if calls != 2 || err == nil {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
+	for _, part := range []string{cn.Table, cn.Set, foreign.Table, foreign.Set} {
+		if !strings.Contains(err.Error(), part) {
+			t.Fatalf("error %q missing %q", err, part)
+		}
+	}
 }
+
 func TestIP6Skip(t *testing.T) {
 	w := NewWriter(&config.NftSet{Family: "ip6", Table: "t", Set: "s"}, nil)
 	calls := 0
 	w.writeFn = func(*target, []net.IP) error { calls++; return nil }
-	_ = w.AddIPs([]net.IP{net.ParseIP("1.1.1.1")}, nil)
+	_ = w.AddIPs(ips("1.1.1.1"), nil)
 	if calls != 0 {
 		t.Fatal(calls)
 	}
