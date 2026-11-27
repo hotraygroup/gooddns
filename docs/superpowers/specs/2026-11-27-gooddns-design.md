@@ -6,7 +6,9 @@
 
 ### 1.1 目标
 
-gooddns 监听 DNS 请求，同时向上游「中国组」和「非中国组」并发查询，根据应答 IP 的归属地选择最终结果，并将最终结果中的 IP 按中国 / 非中国分类写入两个可配置的 nftables set，供防火墙做逐 IP 的策略路由。
+gooddns 监听 DNS 请求，同时向上游「中国组」和「非中国组」并发查询，根据应答 IP 的归属地选择最终结果，并将最终结果中的 IP 按中国 / 非中国分类写入 nftables set，供防火墙做逐 IP 的策略路由。
+
+写入 nftables set 是**可选**的：cn 与 foreign 两个目标各自独立配置——只配一个、两个都配、都不配都合法。都不配时不启用 nftables 子系统。
 
 ### 1.2 范围
 
@@ -15,14 +17,14 @@ gooddns 监听 DNS 请求，同时向上游「中国组」和「非中国组」�
 - 多上游 DNS，每个标记为 `cn` 或 `foreign`
 - 并发查询上游，组内竞速（最快成功者胜）
 - 基于 APNIC 中国网段表的归属判定与结果选择
-- 最终应答 IP 写入 nftables set（永久保留，不自动建表）
+- 最终应答 IP 写入 nftables set（永久保留，不自动建表）；**cn / foreign 两个 set 各自独立可选**
 - DNS 应答缓存
 - UDP + TCP 服务端，UDP + TCP 上游（超时自动降级 TCP）
 
 **不包含（明确排除）：**
 
 - DNS over TLS / DNS over HTTPS（服务端与上游均不支持）
-- IPv6 业务逻辑（AAAA 不参与选择、不写 set，仅原样透传）
+- IPv6 业务逻辑（AAAA 不参与选择、不写 set；可配置为丢弃或透传，见 `drop-ipv6`）
 - nftables table / set 的自动创建
 - nftables 元素的 TTL 过期（元素永久保留）
 - 多组 / 角色可配置的分组（分组固定为 cn / foreign 两组）
@@ -35,7 +37,9 @@ gooddns 监听 DNS 请求，同时向上游「中国组」和「非中国组」�
 - 客户端查询一个境外站点（cn 上游返回非中国 IP）时，最终应答为 foreign 上游结果。
 - cn 上游不可用时，最终应答为 foreign 上游结果。
 - cn 与 foreign 上游均不可用时，返回 SERVFAIL。
-- 最终应答中的 IP 按归属分别出现在配置的 cn set 与 foreign set 中。
+- 最终应答中的 IP 按归属分别出现在配置的 cn set 与 foreign set 中（仅写入已配置的那一侧）。
+- 两个 nftset 都不配置时，程序正常运行，不做任何 netlink 操作，不需要 root 权限。
+- `drop-ipv6 yes` 时，AAAA 查询的应答中不含任何 AAAA 记录，但保留 CNAME 链与 SOA。
 - 上述行为可由自动化测试覆盖。
 
 ## 2. 架构
@@ -86,9 +90,9 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 type Group struct { /* 一组同区域的上游 */ }
 func (g *Group) Query(ctx, msg *dns.Msg) (*dns.Msg, error)
 
-// nftset: 幂等写入
-type Writer struct { /* table/family/set 标识 */ }
-func (w *Writer) AddIPs(ips []net.IP) error
+// nftset: 幂等写入；cn / foreign 两个目标各自可为 nil（未配置）
+type Writer struct { /* 两个可选的 set 引用 */ }
+func (w *Writer) AddIPs(cn, foreign []net.IP) error   // nil 侧不写
 
 // cache: 最终应答缓存
 type Cache struct { }
@@ -99,34 +103,45 @@ func (c *Cache) Set(key string, msg *dns.Msg, ttl time.Duration)
 ### 2.3 数据流
 
 ```
-客户端 A 记录查询
+客户端查询
   │
-  ├─ server: 查缓存
-  │    ├─ 命中 → 直接应答（仍写 nft set）
-  │    └─ 未命中 ↓
+  ├─ qtype == A：
+  │    ├─ server: 查缓存
+  │    │    ├─ 命中 → 直接应答（仍写 nft set）
+  │    │    └─ 未命中 ↓
+  │    │
+  │    ├─ 并发查询：
+  │    │    ├─ cn 组：组内上游竞速，最快成功者胜
+  │    │    └─ foreign 组：同上
+  │    │
+  │    ├─ selector.Select(cnResp, foreignResp, china)
+  │    │    ├─ cn 成功 且 全部 A 记录 IP 都在中国段 → 采用 cn
+  │    │    ├─ cn 成功 但含非中国 IP → 采用 foreign
+  │    │    │    └─ foreign 失败 → 退回 cn
+  │    │    ├─ cn 失败 → 采用 foreign
+  │    │    │    └─ foreign 失败 → SERVFAIL
+  │    │    └─ 两者都失败 → SERVFAIL
+  │    │
+  │    ├─ 写缓存（TTL = min(cn.TTL, foreign.TTL)，上限由配置约束）
+  │    ├─ 按最终应答的 A 记录 IP 分类：
+  │    │    ├─ 中国 IP → 写 cn set（若已配置）
+  │    │    └─ 非中国 IP → 写 foreign set（若已配置）
+  │    └─ 应答客户端
   │
-  ├─ 并发查询：
-  │    ├─ cn 组：组内上游竞速，最快成功者胜
-  │    └─ foreign 组：同上
-  │
-  ├─ selector.Select(cnResp, foreignResp, china)
-  │    ├─ cn 成功 且 全部 A 记录 IP 都在中国段 → 采用 cn
-  │    ├─ cn 成功 但含非中国 IP → 采用 foreign
-  │    │    └─ foreign 失败 → 退回 cn
-  │    ├─ cn 失败 → 采用 foreign
-  │    │    └─ foreign 失败 → SERVFAIL
-  │    └─ 两者都失败 → SERVFAIL
-  │
-  ├─ 写缓存（TTL = min(cn.TTL, foreign.TTL)，上限由配置约束）
-  ├─ 按最终应答的 A 记录 IP 分类写 nft set
-  └─ 应答客户端
+  └─ qtype != A（AAAA 等）：
+       ├─ drop-ipv6 no  → 原样透传上游应答
+       └─ drop-ipv6 yes → 剥离 AAAA 记录，保留 CNAME 与 SOA
 ```
+
+**nft set 写入是可选的**：cn / foreign 两个 set 各自独立配置，只配一个、两个都配、都不配都合法。都不配时整个 nftables 子系统不启用，程序不做任何 netlink 操作，也不需要 root 权限。
 
 ### 2.4 关键设计决策
 
 **selector 为纯函数。** 输入两组应答与中国段表，输出选中结果与来源。不触碰网络、不做 I/O。这使得最核心的策略逻辑可以在没有网络的环境下被完整单元测试覆盖。
 
 **nft set 写入与应答解耦。** 写 set 失败不导致查询失败（记日志即可）——DNS 解析成功但防火墙路由未更新，远好于让用户完全解析不了。
+
+**nft set 写入整体可选。** cn 与 foreign 两个目标各自独立配置。都不配置时 nftables 子系统完全不启用，程序不碰 netlink，也就不需要 root 或 `CAP_NET_ADMIN`——这让 gooddns 可以作为一个纯 DNS 转发器部署。
 
 **上游组内竞速而非全成功。** 单个上游延迟高或抖动不应拖垮整个组；任一上游失败时该组仍可能由其他上游成功满足。
 
@@ -149,12 +164,15 @@ server 1.1.1.1 -group foreign
 
 nftset cn #4:inet#gooddns#cn_v4
 nftset foreign #4:inet#gooddns#foreign_v4
+```
 
+`nftset` 两行各自独立：只写其中一行、只写两行、都不写都合法。都不写时不启用 nftables 子系统，程序不需要 root 权限。
 chnroute-file /var/lib/gooddns/china_ip.txt
 chnroute-refresh 24h
 
 cache-size 4096
 cache-max-ttl 600
+drop-ipv6 no
 log-level info
 ```
 
@@ -165,12 +183,13 @@ log-level info
 | `bind [addr]:port` | UDP 监听地址，可重复。缺省 `[::]:53` |
 | `bind-tcp [addr]:port` | TCP 监听地址，可重复。缺省 `[::]:53` |
 | `server <ip>[:port] -group <cn\|foreign>` | 上游 DNS，分组。缺省分组为 `foreign` |
-| `nftset <cn\|foreign> #4:<family>#<table>#<set>` | 目标 nft set。缺省不写 set |
+| `nftset <cn\|foreign> #4:<family>#<table>#<set>` | 目标 nft set，**cn 与 foreign 各自独立可选**。未配置的一侧完全不写入，也不做任何 netlink 操作 |
 | `chnroute-file <path>` | 中国网段本地缓存文件路径 |
 | `chnroute-refresh <duration>` | 后台刷新间隔，缺省 `24h` |
 | `cache-size <n>` | 缓存条目上限，缺省 `4096`；`0` 禁用缓存 |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限，缺省 `600` |
 | `upstream-timeout <duration>` | 单个上游查询超时，缺省 `2s` |
+| `drop-ipv6 <yes\|no>` | 是否丢弃 AAAA 记录，缺省 `no`（透传）。设为 `yes` 时只返回 A 记录的结果 |
 | `log-level <debug\|info\|warn\|error>` | 日志级别，缺省 `info` |
 
 **nftset 语法**沿用 smartdns 的 `#4:family#table#set` 格式（源自 smartdns `src/dns_conf/nftset.c`）。`#4:` 表示 IPv4 元素类型；本项目只写 A 记录，故仅需 `#4:`。
@@ -180,8 +199,19 @@ log-level info
 - 每组至少配置一个上游（`cn` 与 `foreign` 都必须非空）
 - `server` 地址必须是合法 IP
 - `bind` 地址必须合法
-- `nftset` 必须给出完整的 family#table#set 三段
+- `nftset` 若出现，必须给出完整的 family#table#set 三段
 - `chnroute-file` 路径的父目录须可创建
+
+**nftset 的四种组合**（全部合法，无需任何一条都必须写）：
+
+| 配置 | 行为 |
+|---|---|
+| 只配 `nftset cn ...` | 只写中国 IP，foreign IP 不写入 |
+| 只配 `nftset foreign ...` | 只写非中国 IP，中国 IP 不写入 |
+| 两个都配 | 两类 IP 分别写入各自的 set |
+| 都不配 | **完全不写任何 set**，程序不做任何 netlink 操作，也不需要 root/CAP_NET_ADMIN 权限 |
+
+对应地，未配置的一侧在运行时被直接跳过：分类阶段照常把 IP 分成中国/非中国两类，但未配置的那一类被丢弃，不产生任何写入动作。
 
 ### 3.2 中国 IP 段（chnroute）
 
@@ -189,8 +219,10 @@ log-level info
 
 - URL：`https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest`
 - 格式：`apnic|CN|ipv4|<start>|<count>|<date>|allocated`
-- 解析：取 `apnic|CN|ipv4|*` 且末段为 `allocated` 或 `assigned` 的行，将 `[start, start+count)` 转成 IP 区间。**count 不一定是 2 的幂**（IPv4 恰好都是，IPv6 则有 19/21/35 等值），故按区间而非单前缀处理
-- 规模：实测 v4 8713 段 + v6 1975 段 = 10688 行；经区间合并后约 7700 个前缀
+- 解析：取 `apnic|CN|ipv4|*` 且末段为 `allocated` 或 `assigned` 的行，将 `[start, start+count)` 转成 IP 区间。**count 未必是 2 的幂**，故按区间而非单前缀处理（IPv4 段的 count 恰好都是 2 的幂，但解析器不依赖这一点）
+- 规模：实测 v4 8713 段；经区间合并后约 7000 个前缀
+
+**只取 IPv4**：本项目的业务逻辑只处理 A 记录（AAAA 透传或丢弃，都不参与判定），因此网段表只加载 IPv4 部分。APNIC 文件中的 IPv6 行直接跳过。这既省内存，也让「中国 IP」的含义与实际写入 set 的内容严格一致。
 
 **判定数据结构**：`go4.org/netipx` 的 `IPSetBuilder`，构建后调用 `IPSet.Contains(addr)` 做二分查找。
 
@@ -254,10 +286,14 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **行为**：程序**不创建** table 与 set，只往已存在的 set 中添加元素。若 table 或 set 不存在，记 error 日志并跳过写入（不影响 DNS 应答）。
 
+**写入是可选的**：cn 与 foreign 两个 set 各自独立。未配置的一侧不写入任何内容。当两侧都未配置时，整个 nftables 子系统不启用，程序不做任何 netlink 操作，**运行不需要 root 或 CAP_NET_ADMIN**。
+
 **写入内容**：仅最终应答中的 A 记录 IP，按 `china.IsChina(ip)` 分为两组：
 
-- 中国 IP → 写入配置的 cn set
-- 非中国 IP → 写入配置的 foreign set
+- 中国 IP → 写入配置的 cn set（若该 set 已配置）
+- 非中国 IP → 写入配置的 foreign set（若该 set 已配置）
+
+分类本身无条件进行（无论是否配置了 set，都照常判定 IP 归属），只是未配置的一侧被丢弃不写。这样「只写一侧」与「两侧都写」共用同一套代码路径。
 
 **地址族**：只写 `#4:`（IPv4）。若配置给的是 `#6:`，跳过并记 warning。
 
@@ -275,7 +311,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **幂等性**：`nft add element` 对已存在元素不报错（实测第二次添加同一 IP 成功）。因此无需先读取 set 现有内容，重复写入安全。
 
-**配置未指定 nftset**：完全跳过 nftables 相关代码路径，不做任何 netlink 操作。
+**未配置的一侧**：该侧的 set 引用为空，分类结果直接丢弃，不调用任何 nftables API。
 
 ### 3.6 缓存（cache）
 
@@ -287,7 +323,9 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **淘汰**：条目数超 `cache-size` 时按 LRU 淘汰。`cache-size` 为 0 时禁用缓存。
 
-**与 nft set 的关系**：缓存命中时**仍然**执行 nft set 写入（元素永久保留且幂等，重复写入无害），确保防火墙侧不丢失条目。
+**只缓存 A 记录查询**：非 A 查询（AAAA 等）不进缓存——透传模式每次都取上游最新结果，丢弃模式每次都要重新剥离 AAAA，缓存收益低且语义易出错。
+
+**与 nft set 的关系**：缓存命中时**仍然**执行 nft set 写入（元素永久保留且幂等，重复写入无害），确保防火墙侧不丢失条目。未配置任何 nftset 时此步骤整体跳过。
 
 **并发**：读写加锁。
 
@@ -299,7 +337,25 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **EDNS0**：透传客户端的 OPT 记录到上游，返回时保留上游应答的 OPT。
 
-**AAAA 查询**：原样透传上游应答——按 qtype 分发到 A / 非 A 两条路径，非 A 路径直接返回上游应答，不参与选择、不写 set、不缓存。
+**AAAA 查询**：按 qtype 分发到 A / 非 A 两条路径。非 A 路径的行为由 `drop-ipv6` 指令决定：
+
+- `drop-ipv6 no`（缺省）：**原样透传**上游 AAAA 应答，不参与选择、不写 set、不缓存
+- `drop-ipv6 yes`：**丢弃 AAAA 记录**——仍然查询上游，但把应答中的 AAAA 记录全部剥离，只保留 CNAME 链与 SOA
+
+**丢弃模式为何仍要查询上游**：客户端的 DNS 解析流程会同时查 A 与 AAAA，若 AAAA 无结果就会立即判定「此域名无 IPv6」，不再等待超时。若完全不查询上游、直接返回空应答，则拿不到 CNAME 链——而客户端在处理 HTTPS/SVCB 记录时依赖 CNAME 链来解析别名目标，因此会连带影响 A 记录的解析结果。查询上游再剥离 AAAA，既达成了「不给 IPv6 地址」的目的，又保留了 CNAME 与 SOA 语义。
+
+**丢弃模式的应答构成**：
+- RCODE：沿用上游（通常 NOERROR；若上游返回 NXDOMAIN 也沿用）
+- Answer 区：CNAME 记录保留，AAAA 记录剥离
+- Authority 区：放上游的 SOA（上游未返回时构造一个最小 SOA，`minimum 60`）
+- Additional 区：无 AAAA
+
+这样客户端看到的是「该名称没有 IPv6 地址」，不会反复重试，也不会拿到 IPv6 地址绕过基于 IPv4 的策略路由。
+
+**已实测的上游应答结构**（用于验证上述剥离逻辑）：
+
+- 带 CNAME 的 AAAA 应答（`www.qq.com. AAAA`）：Answer 区为 `CNAME` + 2 条 `AAAA`。剥离 AAAA 后 CNAME 完整保留，符合预期。
+- NODATA 应答（`twitter.com. AAAA`）：rcode=NOERROR，Answer 区为空，**SOA 位于 Authority 区**。这正是标准 NODATA 形态，剥离逻辑把 SOA 留在 Authority 区即可得到同样的结果。
 
 **CNAME 链**：上游应答中的 CNAME 记录原样保留在最终应答中。
 
@@ -332,12 +388,13 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **单元测试（无网络依赖）：**
 
-- `config`：各指令解析、错误配置必须报错
-- `chnroute`：APNIC 文本解析（含边界：非 CN 行、allocated/assigned、count 转 CIDR）；`IsChina` 判定
+- `config`：各指令解析、错误配置必须报错；nftset 的四种组合（只 cn / 只 foreign / 两个 / 都不配）都能正确解析；`drop-ipv6` 的 yes/no 都能正确解析
+- `chnroute`：APNIC 文本解析（含边界：非 CN 行、allocated/assigned、count 转区间、IPv6 行被跳过）；`IsChina` 判定
 - `selector`：选择策略全部分支 —— 全中国、含国外 IP、cn 失败、foreign 失败、两者失败、无 A 记录、0.0.0.0
 - `cache`：TTL 上限、LRU 淘汰、TTL=0 不缓存
 - `upstream`：组内竞速（用假上游）、UDP→TCP 降级、超时
-- `nftset`：元素分类逻辑（真 nft 写入需要 root，用 build tag 或接口注入做单测）
+- `nftset`：元素分类逻辑（真 nft 写入需要 root，用 build tag 或接口注入做单测）；**未配置的一侧不产生任何写入调用**
+- `drop-ipv6`：AAAA 应答剥离后保留 CNAME 与 SOA、不含任何 AAAA 记录；透传模式原样返回
 
 **集成测试：**
 
@@ -353,15 +410,22 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **构建**：`go build -o gooddns ./cmd/gooddns`
 
-**nftables 前置准备**（由用户或部署脚本完成，程序不自动建）：
+**nftables 前置准备**（由用户或部署脚本完成，程序不自动建）。**只创建配置里实际用到的 set**：
 
 ```
 nft add table inet gooddns
+
+# 若配置了 nftset cn ...:
 nft add set inet gooddns cn_v4 { type ipv4_addr; }
+
+# 若配置了 nftset foreign ...:
 nft add set inet gooddns foreign_v4 { type ipv4_addr; }
 ```
 
-**权限**：绑定 53 端口与写 nftables 都需要 root 或相应 capability。
+**权限**：
+- 绑定 53 端口需要 root 或 `CAP_NET_BIND_SERVICE`
+- 写 nftables 需要 root 或 `CAP_NET_ADMIN`——**仅在配置了 nftset 时才需要**
+- 两个 nftset 都不配置时，程序不碰 netlink，无额外权限要求
 
 **systemd 服务**：提供 `gooddns.service` 示例。
 
