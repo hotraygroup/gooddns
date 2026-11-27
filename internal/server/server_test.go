@@ -41,6 +41,25 @@ func fakeGroup(t *testing.T, answers ...string) (*upstream.Group, *atomic.Int32)
 	})
 }
 
+func listenUDPAndTCP(t *testing.T) (net.PacketConn, net.Listener) {
+	t.Helper()
+	// Bind TCP first, then claim the same port for UDP. Retrying avoids a
+	// flake when another process grabs the TCP port between the two binds.
+	for range 20 {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen TCP for fake upstream: %v", err)
+		}
+		pc, err := net.ListenPacket("udp", listener.Addr().String())
+		if err == nil {
+			return pc, listener
+		}
+		_ = listener.Close()
+	}
+	t.Fatal("could not bind a UDP/TCP port pair for the fake upstream")
+	return nil, nil
+}
+
 func fakeGroupHandler(t *testing.T, respond func(*dns.Msg) *dns.Msg) (*upstream.Group, *atomic.Int32) {
 	t.Helper()
 	var requests atomic.Int32
@@ -49,16 +68,8 @@ func fakeGroupHandler(t *testing.T, respond func(*dns.Msg) *dns.Msg) (*upstream.
 		requests.Add(1)
 		_ = w.WriteMsg(respond(req))
 	})
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen for fake upstream: %v", err)
-	}
-	addr := pc.LocalAddr().String()
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		pc.Close()
-		t.Fatalf("listen TCP for fake upstream: %v", err)
-	}
+	pc, listener := listenUDPAndTCP(t)
+	addr := listener.Addr().String()
 	udpServer := &dns.Server{PacketConn: pc, Handler: mux, UDPSize: 4096}
 	tcpServer := &dns.Server{Listener: listener, Handler: mux}
 	go func() { _ = udpServer.ActivateAndServe() }()
@@ -793,4 +804,35 @@ func TestHandlePassthroughKeepsCNAMEChainInNegativeReply(t *testing.T) {
 	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeCNAME {
 		t.Fatalf("negative CNAME chain answer = %v, want only the CNAME", resp.Answer)
 	}
+}
+
+func TestHandleADropsUnsolicitedAnswerTypes(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		ns, _ := dns.NewRR("test.com. 60 IN NS ns.attacker.example.")
+		txt, _ := dns.NewRR(`test.com. 60 IN TXT "poison"`)
+		extra, _ := dns.NewRR(`test.com. 60 IN TXT "extra"`)
+		msg.Answer = []dns.RR{a, ns, txt}
+		msg.Extra = []dns.RR{extra}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	check := func(resp *dns.Msg) {
+		t.Helper()
+		if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeA {
+			t.Fatalf("answer = %v, want only the A record", resp.Answer)
+		}
+		for _, rr := range resp.Extra {
+			if rr.Header().Rrtype == dns.TypeTXT {
+				t.Fatalf("unsolicited TXT leaked in Extra: %v", rr)
+			}
+		}
+	}
+	check(s.Handle(request(dns.TypeA)))
+	check(s.Handle(request(dns.TypeA))) // cache hit
 }

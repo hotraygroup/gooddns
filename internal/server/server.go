@@ -208,7 +208,7 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 		}
 	}
 	msg.Answer = filtered
-	sanitizeExtraSections(msg, question.Qclass, allowed)
+	sanitizeExtraSections(msg, question.Qclass)
 	return msg
 }
 
@@ -434,25 +434,36 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 				}
 			}
 		default:
-			// Keep other types (e.g. DNSSEC records) only when they belong
-			// to the queried owner, and never in a negative reply where only
-			// the CNAME chain is meaningful.
-			if msg.Rcode == dns.RcodeSuccess && rr.Header().Class == question.Qclass && strings.EqualFold(rr.Header().Name, question.Name) {
+			// An A answer may only carry its own RRSIG. Any other type is
+			// unsolicited data that would be cached and replayed for the
+			// queried name.
+			if msg.Rcode != dns.RcodeSuccess {
+				continue
+			}
+			sig, isSig := rr.(*dns.RRSIG)
+			if !isSig || rr.Header().Class != question.Qclass {
+				continue
+			}
+			owner := strings.ToLower(rr.Header().Name)
+			if _, ok := allowed[owner]; !ok {
+				continue
+			}
+			if sig.TypeCovered == dns.TypeA || sig.TypeCovered == dns.TypeCNAME {
 				filtered = append(filtered, rr)
 			}
 		}
 	}
 	msg.Answer = filtered
-	sanitizeExtraSections(msg, question.Qclass, allowed)
+	sanitizeExtraSections(msg, question.Qclass)
 	return msg
 }
 
-// sanitizeExtraSections bounds the Authority and Additional sections. Address
-// records belong only in the Answer section: a hostile upstream could
+// sanitizeExtraSections bounds the Authority section and discards Additional.
+// Address records belong only in the Answer section: a hostile upstream could
 // otherwise place an A record for an unrelated name in Extra, where the client
 // (and our cache) would treat it as validated additional data. Authority
 // records are limited to delegation and negative-answer types.
-func sanitizeExtraSections(msg *dns.Msg, qclass uint16, allowed map[string]struct{}) {
+func sanitizeExtraSections(msg *dns.Msg, qclass uint16) {
 	authority := make([]dns.RR, 0, len(msg.Ns))
 	for _, rr := range msg.Ns {
 		if rr.Header().Class == qclass && authorityTypeAllowed(rr) {
@@ -461,23 +472,9 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, allowed map[string]struc
 	}
 	msg.Ns = authority
 
-	additional := make([]dns.RR, 0, len(msg.Extra))
-	for _, rr := range msg.Extra {
-		hdr := rr.Header()
-		if hdr.Class != qclass {
-			continue
-		}
-		if _, ok := allowed[strings.ToLower(hdr.Name)]; !ok {
-			continue
-		}
-		switch hdr.Rrtype {
-		case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME:
-			// Never valid in Additional for a recursive answer.
-			continue
-		}
-		additional = append(additional, rr)
-	}
-	msg.Extra = additional
+	// A recursive answer needs nothing from Additional; buildResponse adds
+	// its own OPT record.
+	msg.Extra = nil
 }
 
 func authorityTypeAllowed(rr dns.RR) bool {

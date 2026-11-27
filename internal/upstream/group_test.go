@@ -8,6 +8,23 @@ import (
 	"time"
 )
 
+func listenTestUDPAndTCP(t *testing.T) (net.PacketConn, net.Listener) {
+	t.Helper()
+	for range 20 {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc, err := net.ListenPacket("udp", listener.Addr().String())
+		if err == nil {
+			return pc, listener
+		}
+		_ = listener.Close()
+	}
+	t.Fatal("could not bind a UDP/TCP port pair")
+	return nil, nil
+}
+
 func fakeUpstream(t *testing.T, h dns.HandlerFunc) string {
 	t.Helper()
 	mux := dns.NewServeMux()
@@ -77,16 +94,8 @@ func TestGroupTCFallsBackToTCP(t *testing.T) {
 		}
 		w.WriteMsg(m)
 	})
-	pc, e := net.ListenPacket("udp", "127.0.0.1:0")
-	if e != nil {
-		t.Fatal(e)
-	}
-	addr := pc.LocalAddr().String()
-	host, port, _ := net.SplitHostPort(addr)
-	ln, e := net.Listen("tcp", net.JoinHostPort(host, port))
-	if e != nil {
-		t.Fatal(e)
-	}
+	pc, ln := listenTestUDPAndTCP(t)
+	addr := ln.Addr().String()
 	u := &dns.Server{PacketConn: pc, Handler: mux}
 	s := &dns.Server{Listener: ln, Handler: mux}
 	go u.ActivateAndServe()
@@ -186,16 +195,8 @@ func TestGroupRetriesOverTCPWhenUDPReplyMismatches(t *testing.T) {
 		}
 		_ = w.WriteMsg(m)
 	})
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := pc.LocalAddr().String()
-	host, port, _ := net.SplitHostPort(addr)
-	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
-	if err != nil {
-		t.Fatal(err)
-	}
+	pc, ln := listenTestUDPAndTCP(t)
+	addr := ln.Addr().String()
 	udpServer := &dns.Server{PacketConn: pc, Handler: mux}
 	tcpServer := &dns.Server{Listener: ln, Handler: mux}
 	go func() { _ = udpServer.ActivateAndServe() }()
