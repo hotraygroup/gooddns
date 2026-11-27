@@ -69,3 +69,37 @@ func TestDisabledCache(t *testing.T) {
 		t.Error("cache enabled")
 	}
 }
+
+func TestTTLClampAffectsExpiry(t *testing.T) {
+	c := New(10, 50*time.Millisecond)
+	c.Set("long", testMsg(1), time.Hour)
+	if _, ok := c.Get("long"); !ok {
+		t.Fatal("expected entry immediately after storing")
+	}
+	time.Sleep(120 * time.Millisecond)
+	if _, ok := c.Get("long"); ok {
+		t.Fatal("entry should expire at the clamped maximum TTL")
+	}
+}
+
+func TestNegativeTTLNotCached(t *testing.T) {
+	c := New(10, time.Minute)
+	c.Set("negative", testMsg(1), -time.Second)
+	if c.Len() != 0 {
+		t.Fatalf("expected empty cache, got %d entries", c.Len())
+	}
+	if _, ok := c.Get("negative"); ok {
+		t.Fatal("negative-TTL entry was cached")
+	}
+}
+
+func TestZeroMaxTTLNotCached(t *testing.T) {
+	c := New(10, 0)
+	c.Set("zero-max", testMsg(1), time.Hour)
+	if c.Len() != 0 {
+		t.Fatalf("expected empty cache, got %d entries", c.Len())
+	}
+	if _, ok := c.Get("zero-max"); ok {
+		t.Fatal("entry was cached with zero maximum TTL")
+	}
+}
