@@ -190,6 +190,11 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 			filtered = append(filtered, rr)
 			continue
 		}
+		if msg.Rcode != dns.RcodeSuccess {
+			// A negative reply may carry the CNAME chain, but any data of the
+			// requested type is bogus (NXDOMAIN cannot have an answer).
+			continue
+		}
 		// A CNAME owner cannot carry other data.
 		if _, hasCNAME := cnameOwners[owner]; hasCNAME {
 			continue
@@ -203,6 +208,7 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 		}
 	}
 	msg.Answer = filtered
+	sanitizeExtraSections(msg, question.Qclass, allowed)
 	return msg
 }
 
@@ -429,14 +435,66 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 			}
 		default:
 			// Keep other types (e.g. DNSSEC records) only when they belong
-			// to the queried owner.
-			if rr.Header().Class == question.Qclass && strings.EqualFold(rr.Header().Name, question.Name) {
+			// to the queried owner, and never in a negative reply where only
+			// the CNAME chain is meaningful.
+			if msg.Rcode == dns.RcodeSuccess && rr.Header().Class == question.Qclass && strings.EqualFold(rr.Header().Name, question.Name) {
 				filtered = append(filtered, rr)
 			}
 		}
 	}
 	msg.Answer = filtered
+	sanitizeExtraSections(msg, question.Qclass, allowed)
 	return msg
+}
+
+// sanitizeExtraSections bounds the Authority and Additional sections. Address
+// records belong only in the Answer section: a hostile upstream could
+// otherwise place an A record for an unrelated name in Extra, where the client
+// (and our cache) would treat it as validated additional data. Authority
+// records are limited to delegation and negative-answer types.
+func sanitizeExtraSections(msg *dns.Msg, qclass uint16, allowed map[string]struct{}) {
+	authority := make([]dns.RR, 0, len(msg.Ns))
+	for _, rr := range msg.Ns {
+		if rr.Header().Class == qclass && authorityTypeAllowed(rr) {
+			authority = append(authority, rr)
+		}
+	}
+	msg.Ns = authority
+
+	additional := make([]dns.RR, 0, len(msg.Extra))
+	for _, rr := range msg.Extra {
+		hdr := rr.Header()
+		if hdr.Class != qclass {
+			continue
+		}
+		if _, ok := allowed[strings.ToLower(hdr.Name)]; !ok {
+			continue
+		}
+		switch hdr.Rrtype {
+		case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME:
+			// Never valid in Additional for a recursive answer.
+			continue
+		}
+		additional = append(additional, rr)
+	}
+	msg.Extra = additional
+}
+
+func authorityTypeAllowed(rr dns.RR) bool {
+	switch rr.Header().Rrtype {
+	case dns.TypeSOA, dns.TypeNS, dns.TypeDS, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
+		return true
+	case dns.TypeRRSIG:
+		sig, ok := rr.(*dns.RRSIG)
+		if !ok {
+			return false
+		}
+		switch sig.TypeCovered {
+		case dns.TypeSOA, dns.TypeNS, dns.TypeDS, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
+			return true
+		}
+	}
+	return false
 }
 
 func errorResponse(req *dns.Msg, rcode int) *dns.Msg {

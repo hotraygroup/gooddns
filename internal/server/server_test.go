@@ -727,3 +727,70 @@ func TestHandlePassthroughKeepsEveryTypeForANY(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleDropsExtraRecordsNotJustifiedByAnswer(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		answer, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		poison, _ := dns.NewRR("evil.example. 60 IN A 203.0.113.9")
+		wrongClass, _ := dns.NewRR("test.com. 60 CH A 203.0.113.10")
+		msg.Answer = []dns.RR{answer}
+		msg.Extra = []dns.RR{poison, wrongClass}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	check := func(resp *dns.Msg) {
+		t.Helper()
+		for _, rr := range resp.Extra {
+			if rr.Header().Rrtype == dns.TypeA {
+				t.Fatalf("unrelated A record leaked in Extra: %v", rr)
+			}
+		}
+	}
+	check(s.Handle(request(dns.TypeA)))
+	check(s.Handle(request(dns.TypeA))) // cache hit
+}
+
+func TestHandlePassthroughDropsAnswerDataInNegativeReply(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		leaked, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::bad")
+		msg.Answer = []dns.RR{leaked}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeAAAA))
+	if resp.Rcode != dns.RcodeNameError {
+		t.Fatalf("Rcode = %s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
+	}
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype == dns.TypeAAAA {
+			t.Fatalf("AAAA record from an NXDOMAIN reply was returned: %v", rr)
+		}
+	}
+}
+
+func TestHandlePassthroughKeepsCNAMEChainInNegativeReply(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		cname, _ := dns.NewRR("test.com. 60 IN CNAME missing.test.com.")
+		leaked, _ := dns.NewRR("missing.test.com. 60 IN AAAA 2001:db8::bad")
+		msg.Answer = []dns.RR{cname, leaked}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeAAAA))
+	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeCNAME {
+		t.Fatalf("negative CNAME chain answer = %v, want only the CNAME", resp.Answer)
+	}
+}
