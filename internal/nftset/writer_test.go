@@ -101,3 +101,13 @@ func TestIP6Skip(t *testing.T) {
 		t.Fatal(calls)
 	}
 }
+
+func TestV6MarkerSkipsIPv4FamilySet(t *testing.T) {
+	w := NewWriter(&config.NftSet{Family: "inet", Table: "t", Set: "s", V6: true}, nil)
+	calls := 0
+	w.writeFn = func(*target, []net.IP) error { calls++; return nil }
+	_ = w.AddIPs(ips("1.1.1.1"), nil)
+	if calls != 0 {
+		t.Fatalf("IPv6-marked set received %d write call(s)", calls)
+	}
+}

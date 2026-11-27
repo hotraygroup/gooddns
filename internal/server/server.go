@@ -204,20 +204,9 @@ func buildResponse(req, upstreamMsg *dns.Msg, limit int) *dns.Msg {
 		}
 	}
 
-	// Msg.Truncate has its own OPT handling; remove ours so its size accounting
-	// and the final packed size agree.
-	var savedOPT *dns.OPT
-	for i := len(resp.Extra) - 1; i >= 0; i-- {
-		if opt, ok := resp.Extra[i].(*dns.OPT); ok {
-			savedOPT = opt
-			resp.Extra = append(resp.Extra[:i], resp.Extra[i+1:]...)
-			break
-		}
-	}
+	// Truncate accounts for the OPT record it pops and restores, so let it
+	// include our OPT in the size budget instead of adding it back after.
 	resp.Truncate(limit)
-	if savedOPT != nil {
-		resp.Extra = append(resp.Extra, savedOPT)
-	}
 	for {
 		packed, err := resp.Pack()
 		if err != nil || len(packed) <= limit || len(resp.Answer) == 0 {

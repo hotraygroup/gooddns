@@ -43,7 +43,7 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	for _, addr := range g.addrs {
 		go func(a string) {
 			m := msg.Copy()
-			r, e := g.queryOne(a, m)
+			r, e := g.queryOne(ctx, a, m)
 			if e == nil && !usableResponse(r) {
 				e = fmt.Errorf("%s: unusable response %s", a, dns.RcodeToString[r.Rcode])
 			}
@@ -113,21 +113,21 @@ func validateResponse(req, resp *dns.Msg) error {
 	}
 	return nil
 }
-func (g *Group) queryOne(addr string, msg *dns.Msg) (*dns.Msg, error) {
-	r, _, e := g.udp.Exchange(msg, addr)
+func (g *Group) queryOne(ctx context.Context, addr string, msg *dns.Msg) (*dns.Msg, error) {
+	r, _, e := g.udp.ExchangeContext(ctx, msg, addr)
 	if e != nil {
-		return g.tcpQuery(msg, addr, e)
+		return g.tcpQuery(ctx, msg, addr, e)
 	}
 	if e := validateResponse(msg, r); e != nil {
 		return nil, e
 	}
 	if r.Truncated {
-		return g.tcpQuery(msg, addr, nil)
+		return g.tcpQuery(ctx, msg, addr, nil)
 	}
 	return r, nil
 }
-func (g *Group) tcpQuery(msg *dns.Msg, addr string, prior error) (*dns.Msg, error) {
-	r, _, e := g.tcp.Exchange(msg.Copy(), addr)
+func (g *Group) tcpQuery(ctx context.Context, msg *dns.Msg, addr string, prior error) (*dns.Msg, error) {
+	r, _, e := g.tcp.ExchangeContext(ctx, msg.Copy(), addr)
 	if e != nil {
 		if prior != nil {
 			return nil, fmt.Errorf("udp: %v; tcp: %w", prior, e)

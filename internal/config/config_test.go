@@ -260,3 +260,13 @@ func TestParseServerDefaultsToForeignGroup(t *testing.T) {
 		t.Errorf("default group = %+v, want foreign", c.Upstreams)
 	}
 }
+
+func TestParseNftSetRemembersV6Marker(t *testing.T) {
+	c, err := Parse(strings.NewReader("nftset cn #6:inet#t#s\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.NftSetCN == nil || !c.NftSetCN.V6 || c.NftSetCN.Family != "inet" {
+		t.Fatalf("NftSetCN = %+v, want V6 marker preserved", c.NftSetCN)
+	}
+}

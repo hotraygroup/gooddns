@@ -32,6 +32,7 @@ type NftSet struct {
 	Family string // "inet" | "ip" | "ip6"
 	Table  string
 	Set    string
+	V6     bool // parsed from the "#6:" marker; gooddns skips these sets
 }
 
 // Upstream is one upstream DNS server and the group it belongs to.
@@ -392,11 +393,13 @@ func parseGroup(s string) (Group, error) {
 // accepted because the nftset writer decides which ones it actually writes.
 func parseNftSetValue(v string) (*NftSet, error) {
 	var rest string
+	v6 := false
 	switch {
 	case strings.HasPrefix(v, "#4:"):
 		rest = strings.TrimPrefix(v, "#4:")
 	case strings.HasPrefix(v, "#6:"):
 		rest = strings.TrimPrefix(v, "#6:")
+		v6 = true
 	default:
 		return nil, fmt.Errorf("value %q must start with \"#4:\" or \"#6:\"", v)
 	}
@@ -414,7 +417,7 @@ func parseNftSetValue(v string) (*NftSet, error) {
 	default:
 		return nil, fmt.Errorf("value %q has unsupported family %q (want inet, ip or ip6)", v, parts[0])
 	}
-	return &NftSet{Family: parts[0], Table: parts[1], Set: parts[2]}, nil
+	return &NftSet{Family: parts[0], Table: parts[1], Set: parts[2], V6: v6}, nil
 }
 
 // wantArgs checks that the directive has exactly n arguments after its name.

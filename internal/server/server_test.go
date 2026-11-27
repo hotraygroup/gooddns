@@ -420,7 +420,7 @@ func TestHandleRejectsNonQueryMessages(t *testing.T) {
 }
 
 func TestHandleLimitsInflightQueries(t *testing.T) {
-	started := make(chan struct{}, 2)
+	started := make(chan struct{}, 8)
 	release := make(chan struct{})
 	handler := func(req *dns.Msg) *dns.Msg {
 		started <- struct{}{}
@@ -470,5 +470,29 @@ func TestHandleKeepsCNAMEChainWhenSanitizingA(t *testing.T) {
 	a, ok := resp.Answer[1].(*dns.A)
 	if !ok || a.A.String() != "1.1.1.1" {
 		t.Fatalf("answer = %v, want A 1.1.1.1", resp.Answer)
+	}
+}
+
+func TestBuildResponseRespectsLimitWithoutAnswers(t *testing.T) {
+	req := request(dns.TypeA)
+	upstreamResp := new(dns.Msg)
+	upstreamResp.SetReply(req)
+	for i := 0; i < 100; i++ {
+		ns, err := dns.NewRR(fmt.Sprintf("test.com. 60 IN NS ns-%d.example.com.", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		upstreamResp.Ns = append(upstreamResp.Ns, ns)
+	}
+	resp := buildResponse(req, upstreamResp, 0)
+	packed, err := resp.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packed) > dns.MinMsgSize {
+		t.Fatalf("packed = %d bytes, want <= %d", len(packed), dns.MinMsgSize)
+	}
+	if !resp.Truncated {
+		t.Fatal("oversized authority-only response should set TC")
 	}
 }

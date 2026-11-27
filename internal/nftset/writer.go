@@ -31,6 +31,11 @@ func newTarget(cfg *config.NftSet) *target {
 	if cfg == nil {
 		return nil
 	}
+	if cfg.V6 {
+		slog.Warn("ignoring IPv6 nftables set: gooddns only writes IPv4 elements",
+			"table", cfg.Table, "set", cfg.Set)
+		return nil
+	}
 	t := &target{table: cfg.Table, set: cfg.Set}
 	switch cfg.Family {
 	case "inet":
