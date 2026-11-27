@@ -127,3 +127,59 @@ func TestARecordsOnlyReturnsA(t *testing.T) {
 		t.Fatalf("ARecords = %v", ips)
 	}
 }
+
+func TestMinTTLMultipleRecords(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("example.com.", dns.TypeA)
+	for _, rrText := range []string{
+		"example.com. 300 IN A 1.1.1.1",
+		"example.com. 120 IN A 1.1.1.2",
+		"example.com. 60 IN A 1.1.1.3",
+	} {
+		rr, err := dns.NewRR(rrText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+	}
+	if got := minTTL(msg); got != 60*time.Second {
+		t.Fatalf("minTTL = %v, want %v", got, 60*time.Second)
+	}
+}
+
+func TestMinTTLEmptyAnswer(t *testing.T) {
+	msg := new(dns.Msg)
+	if got := minTTL(msg); got != 0 {
+		t.Fatalf("minTTL = %v, want 0", got)
+	}
+}
+
+func TestMinTTLNilMessage(t *testing.T) {
+	if got := minTTL(nil); got != 0 {
+		t.Fatalf("minTTL = %v, want 0", got)
+	}
+}
+
+func TestARecordsNilMessage(t *testing.T) {
+	if got := ARecords(nil); len(got) != 0 {
+		t.Fatalf("ARecords(nil) = %v, want empty", got)
+	}
+}
+
+func TestMinTTLIgnoresNonAnswerSections(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("example.com.", dns.TypeA)
+	answer, err := dns.NewRR("example.com. 300 IN A 1.1.1.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority, err := dns.NewRR("example.com. 5 IN NS ns.example.com.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.Answer = []dns.RR{answer}
+	msg.Ns = []dns.RR{authority}
+	if got := minTTL(msg); got != 300*time.Second {
+		t.Fatalf("minTTL = %v, want %v", got, 300*time.Second)
+	}
+}
