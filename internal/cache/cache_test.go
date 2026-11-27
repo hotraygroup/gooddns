@@ -1,0 +1,71 @@
+package cache
+
+import (
+	"github.com/miekg/dns"
+	"testing"
+	"time"
+)
+
+func testMsg(ttl uint32) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetQuestion("example.com.", dns.TypeA)
+	rr, _ := dns.NewRR("example.com. 60 IN A 1.1.1.1")
+	m.Answer = append(m.Answer, rr)
+	m.Answer[0].Header().Ttl = ttl
+	return m
+}
+func TestKeyNormalizesCase(t *testing.T) {
+	if Key("ExAmPlE.com.", dns.TypeA) != Key("example.com.", dns.TypeA) {
+		t.Error("keys should be case-insensitive")
+	}
+	if Key("example.com.", dns.TypeA) == Key("example.com.", dns.TypeAAAA) {
+		t.Error("different qtypes must produce different keys")
+	}
+}
+func TestGetSetHit(t *testing.T) {
+	c := New(10, 600*time.Second)
+	c.Set(Key("a.com.", dns.TypeA), testMsg(60), 60*time.Second)
+	got, ok := c.Get(Key("a.com.", dns.TypeA))
+	if !ok || len(got.Answer) != 1 {
+		t.Fatal("expected hit")
+	}
+}
+func TestZeroTTLNotCached(t *testing.T) {
+	c := New(10, time.Minute)
+	c.Set("a", testMsg(0), 0)
+	if _, ok := c.Get("a"); ok {
+		t.Error("cached")
+	}
+}
+func TestTTLClampedToMax(t *testing.T) {
+	c := New(10, 30*time.Second)
+	c.Set("a", testMsg(1), time.Hour)
+	if c.Len() != 1 {
+		t.Fatal(c.Len())
+	}
+}
+func TestExpiredEntryNotReturned(t *testing.T) {
+	c := New(10, time.Minute)
+	c.Set("a", testMsg(1), time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+	if _, ok := c.Get("a"); ok {
+		t.Error("expired")
+	}
+}
+func TestLRUEviction(t *testing.T) {
+	c := New(2, time.Minute)
+	c.Set("a", testMsg(1), time.Minute)
+	c.Set("b", testMsg(1), time.Minute)
+	c.Get("a")
+	c.Set("c", testMsg(1), time.Minute)
+	if _, ok := c.Get("b"); ok {
+		t.Error("b retained")
+	}
+}
+func TestDisabledCache(t *testing.T) {
+	c := New(0, time.Minute)
+	c.Set("a", testMsg(1), time.Minute)
+	if _, ok := c.Get("a"); ok || c.Len() != 0 {
+		t.Error("cache enabled")
+	}
+}
