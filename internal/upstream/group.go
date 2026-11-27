@@ -44,29 +44,52 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 		go func(a string) {
 			m := msg.Copy()
 			r, e := g.queryOne(ctx, a, m)
-			if e == nil && !usableResponse(r) {
-				e = fmt.Errorf("%s: unusable response %s", a, dns.RcodeToString[r.Rcode])
-			}
 			if ctx.Err() != nil {
 				return
 			}
-			ch <- result{r, e}
+			ch <- result{msg: r, err: e}
 		}(addr)
 	}
 	errs := make([]error, 0, len(g.addrs))
+	var fallback *dns.Msg
 	for range g.addrs {
 		select {
 		case <-ctx.Done():
+			if fallback != nil {
+				return fallback, nil
+			}
 			return nil, ctx.Err()
 		case r := <-ch:
-			if r.err == nil {
+			if r.err != nil {
+				errs = append(errs, r.err)
+				continue
+			}
+			if usableResponse(r.msg) {
 				cancel()
 				return r.msg, nil
 			}
-			errs = append(errs, r.err)
+			// Keep a protocol-level negative (REFUSED, FORMERR, ...) so a
+			// resolver that refuses everything is reported as REFUSED rather
+			// than converted into SERVFAIL. A real SERVFAIL ranks lower.
+			if fallbackRank(r.msg) > fallbackRank(fallback) {
+				fallback = r.msg
+			}
 		}
 	}
+	if fallback != nil {
+		return fallback, nil
+	}
 	return nil, errors.Join(errs...)
+}
+
+func fallbackRank(msg *dns.Msg) int {
+	if msg == nil {
+		return -1
+	}
+	if msg.Rcode == dns.RcodeServerFailure {
+		return 0
+	}
+	return 1
 }
 
 // usableResponse rejects protocol-level failures so a broken or hostile

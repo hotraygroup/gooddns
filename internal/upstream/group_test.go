@@ -213,3 +213,22 @@ func TestGroupRetriesOverTCPWhenUDPReplyMismatches(t *testing.T) {
 		t.Fatalf("answer = %v, want the TCP answer for q.test.", resp.Answer)
 	}
 }
+
+func TestGroupReturnsProtocolErrorWhenAllUpstreamsRefuse(t *testing.T) {
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeRefused
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{addr}, time.Second)
+	m := new(dns.Msg)
+	m.SetQuestion("blocked.test.", dns.TypeA)
+	resp, err := g.Query(context.Background(), m)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if resp.Rcode != dns.RcodeRefused {
+		t.Fatalf("Rcode = %s, want REFUSED", dns.RcodeToString[resp.Rcode])
+	}
+}
