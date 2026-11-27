@@ -36,3 +36,94 @@ func msgWithCNAMEAndA(cname, ip string) *dns.Msg {
 	m.Answer = append(m.Answer, a)
 	return m
 }
+
+func TestSelectAllChina(t *testing.T) {
+	cn := msgWithA("1.1.1.1", "223.5.5.5")
+	got := Select(cn, msgWithA("8.8.8.8"), testChinaSet(t))
+	if got.Source != SourceCN || got.Response != cn {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectMixedRejectsCN(t *testing.T) {
+	cn, foreign := msgWithA("1.1.1.1", "8.8.8.8"), msgWithA("9.9.9.9")
+	got := Select(cn, foreign, testChinaSet(t))
+	if got.Source != SourceForeign || got.Response != foreign {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectCNFailedUsesForeign(t *testing.T) {
+	foreign := msgWithA("9.9.9.9")
+	got := Select(nil, foreign, testChinaSet(t))
+	if got.Source != SourceForeign || got.Response != foreign {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectForeignFailedFallsBackToCN(t *testing.T) {
+	cn := msgWithA("1.1.1.1")
+	got := Select(cn, nil, testChinaSet(t))
+	if got.Source != SourceCN || got.Response != cn {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectBothFailed(t *testing.T) {
+	got := Select(nil, nil, testChinaSet(t))
+	if got.Response != nil || got.Source != "" {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectCNMixedForeignFailedFallsBackToCN(t *testing.T) {
+	cn := msgWithA("1.1.1.1", "8.8.8.8")
+	got := Select(cn, nil, testChinaSet(t))
+	if got.Source != SourceCN || got.Response != cn {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectCNWithoutARecords(t *testing.T) {
+	cn := new(dns.Msg)
+	cn.SetQuestion("example.com.", dns.TypeA)
+	rr, _ := dns.NewRR("example.com. 300 IN CNAME alias.example.com.")
+	cn.Answer = append(cn.Answer, rr)
+	foreign := msgWithA("9.9.9.9")
+	got := Select(cn, foreign, testChinaSet(t))
+	if got.Source != SourceForeign || got.Response != foreign {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectZeroIPSkipped(t *testing.T) {
+	cn := msgWithA("0.0.0.0", "1.1.1.1")
+	got := Select(cn, nil, testChinaSet(t))
+	if got.Source != SourceCN || got.Response != cn {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectOnlyZeroIPIsNoARecords(t *testing.T) {
+	cn := msgWithA("0.0.0.0")
+	foreign := msgWithA("9.9.9.9")
+	got := Select(cn, foreign, testChinaSet(t))
+	if got.Source != SourceForeign || got.Response != foreign {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectCNAMECounted(t *testing.T) {
+	cn := msgWithCNAMEAndA("alias.example.com.", "1.1.1.1")
+	got := Select(cn, nil, testChinaSet(t))
+	if got.Source != SourceCN || got.Response != cn {
+		t.Fatalf("got %+v", got)
+	}
+}
+func TestSelectTTLMatchesResponse(t *testing.T) {
+	cn, foreign := msgWithA("1.1.1.1"), msgWithA("9.9.9.9")
+	cn.Answer[0].Header().Ttl = 120
+	foreign.Answer[0].Header().Ttl = 300
+	got := Select(cn, foreign, testChinaSet(t))
+	if got.TTL != 120*time.Second {
+		t.Fatalf("TTL = %v", got.TTL)
+	}
+}
+func TestARecordsOnlyReturnsA(t *testing.T) {
+	msg := msgWithCNAMEAndA("alias.example.com.", "1.1.1.1")
+	ips := ARecords(msg)
+	if len(ips) != 1 || !ips[0].Equal(net.ParseIP("1.1.1.1").To4()) {
+		t.Fatalf("ARecords = %v", ips)
+	}
+}

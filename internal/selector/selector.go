@@ -38,7 +38,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 	cnIPs, foreignIPs := ARecords(cn), ARecords(foreign)
 	allChina := len(cnIPs) > 0
 	for _, ip := range cnIPs {
-		if china.IsChina(ip) != true {
+		if !china.IsChina(ip) {
 			allChina = false
 			break
 		}
