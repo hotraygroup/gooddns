@@ -172,6 +172,8 @@ chnroute-refresh 24h
 
 cache-size 4096
 cache-max-ttl 600
+upstream-timeout 2s
+max-inflight 256
 drop-ipv6 no
 log-level info
 ```

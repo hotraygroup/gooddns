@@ -217,3 +217,49 @@ func TestMinTTLIgnoresNonAnswerSections(t *testing.T) {
 		t.Fatalf("minTTL = %v, want %v", got, 300*time.Second)
 	}
 }
+
+func TestSelectFallsBackToNegativeAnswers(t *testing.T) {
+	nxdomain := new(dns.Msg)
+	nxdomain.SetQuestion("missing.example.", dns.TypeA)
+	nxdomain.Rcode = dns.RcodeNameError
+	nodata := new(dns.Msg)
+	nodata.SetQuestion("empty.example.", dns.TypeA)
+
+	got := Select(nxdomain, nxdomain.Copy(), testChinaSet(t))
+	if got.Response != nxdomain || got.Source != SourceCN {
+		t.Fatalf("both NXDOMAIN: got %+v, want CN NXDOMAIN", got)
+	}
+
+	got = Select(nxdomain, nodata, testChinaSet(t))
+	if got.Response != nodata || got.Source != SourceForeign {
+		t.Fatalf("CN NXDOMAIN vs foreign NODATA: got %+v, want foreign NODATA", got)
+	}
+
+	got = Select(nodata, nxdomain, testChinaSet(t))
+	if got.Response != nodata || got.Source != SourceCN {
+		t.Fatalf("CN NODATA vs foreign NXDOMAIN: got %+v, want CN NODATA", got)
+	}
+}
+
+func TestSelectOnlyNonAnswerCNAMEUsesItAsFallback(t *testing.T) {
+	cn := new(dns.Msg)
+	cn.SetQuestion("example.com.", dns.TypeA)
+	rr, _ := dns.NewRR("example.com. 300 IN CNAME alias.example.com.")
+	cn.Answer = append(cn.Answer, rr)
+	foreign := new(dns.Msg)
+	foreign.SetQuestion("example.com.", dns.TypeA)
+	foreign.Rcode = dns.RcodeNameError
+
+	got := Select(cn, foreign, testChinaSet(t))
+	if got.Response != cn || got.Source != SourceCN {
+		t.Fatalf("got %+v, want the CN CNAME answer", got)
+	}
+}
+
+func TestARecordsIgnoresNegativeResponse(t *testing.T) {
+	msg := msgWithA("1.1.1.1")
+	msg.Rcode = dns.RcodeNameError
+	if ips := ARecords(msg); len(ips) != 0 {
+		t.Fatalf("ARecords(NXDOMAIN) = %v, want none", ips)
+	}
+}

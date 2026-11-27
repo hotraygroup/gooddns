@@ -496,3 +496,110 @@ func TestBuildResponseRespectsLimitWithoutAnswers(t *testing.T) {
 		t.Fatal("oversized authority-only response should set TC")
 	}
 }
+
+func TestDropIPv6DoesNotRewriteNonAAAAQueries(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		answer, _ := dns.NewRR("test.com. 60 IN NS ns1.test.com.")
+		authority, _ := dns.NewRR("test.com. 60 IN NS ns2.test.com.")
+		msg.Answer = []dns.RR{answer}
+		msg.Ns = []dns.RR{authority}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeNS))
+	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeNS {
+		t.Fatalf("NS answer was rewritten: %v", resp.Answer)
+	}
+	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeNS {
+		t.Fatalf("NS authority was rewritten by drop-ipv6: %v", resp.Ns)
+	}
+}
+
+func TestHandlePassesThroughNegativeAResponses(t *testing.T) {
+	negative := func(rcode int, soa bool) *upstream.Group {
+		g, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			msg.Rcode = rcode
+			if soa {
+				rr, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60")
+				msg.Ns = []dns.RR{rr}
+			}
+			return msg
+		})
+		return g
+	}
+
+	resp := testServer(t, negative(dns.RcodeNameError, false), negative(dns.RcodeNameError, false), false).Handle(request(dns.TypeA))
+	if resp.Rcode != dns.RcodeNameError {
+		t.Fatalf("both groups NXDOMAIN: Rcode = %s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
+	}
+
+	resp = testServer(t, negative(dns.RcodeSuccess, true), negative(dns.RcodeSuccess, true), false).Handle(request(dns.TypeA))
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
+		t.Fatalf("both groups NODATA: response = %v, want empty NOERROR", resp)
+	}
+	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
+		t.Fatalf("NODATA authority = %v, want the upstream SOA", resp.Ns)
+	}
+}
+
+func TestHandleRejectsTSIGRequests(t *testing.T) {
+	s := testServer(t, nil, nil, false)
+	req := request(dns.TypeA)
+	req.SetTsig("key.test.", dns.HmacSHA256, 300, time.Now().Unix())
+	if got := s.Handle(req); got.Rcode != dns.RcodeNotImplemented {
+		t.Fatalf("TSIG Rcode = %s, want NOTIMP", dns.RcodeToString[got.Rcode])
+	}
+}
+
+func TestBuildResponseDropsUpstreamTSIG(t *testing.T) {
+	req := request(dns.TypeA)
+	upstreamResp := new(dns.Msg)
+	upstreamResp.SetReply(req)
+	upstreamResp.Extra = append(upstreamResp.Extra, &dns.TSIG{
+		Hdr:        dns.RR_Header{Name: "key.test.", Rrtype: dns.TypeTSIG, Class: dns.ClassANY},
+		Algorithm:  dns.HmacSHA256,
+		TimeSigned: 1,
+		Fudge:      300,
+	})
+	resp := buildResponse(req, upstreamResp, 0)
+	for _, rr := range resp.Extra {
+		if rr.Header().Rrtype == dns.TypeTSIG {
+			t.Fatalf("upstream TSIG was copied into the response: %v", rr)
+		}
+	}
+}
+
+func TestHandleDropsARecordsFromNegativeResponse(t *testing.T) {
+	cn, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	foreign, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		return msg
+	})
+	s := testServer(t, cn, foreign, false)
+	resp := s.Handle(request(dns.TypeA))
+	if resp.Rcode != dns.RcodeNameError {
+		t.Fatalf("Rcode = %s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
+	}
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype == dns.TypeA {
+			t.Fatalf("A record from a negative response was returned: %v", rr)
+		}
+	}
+	if s.cacheLen() != 0 {
+		t.Fatalf("negative response with an A record was cached")
+	}
+}

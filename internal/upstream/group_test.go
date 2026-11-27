@@ -172,3 +172,44 @@ func TestGroupDoesNotLetFailedUpstreamWinRace(t *testing.T) {
 		}
 	}
 }
+
+func TestGroupRetriesOverTCPWhenUDPReplyMismatches(t *testing.T) {
+	mux := dns.NewServeMux()
+	mux.HandleFunc("q.test.", func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
+			rr, _ := dns.NewRR("q.test. 60 IN A 10.0.0.1")
+			m.Answer = append(m.Answer, rr)
+		} else {
+			m.Question[0].Name = "evil.test."
+		}
+		_ = w.WriteMsg(m)
+	})
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := pc.LocalAddr().String()
+	host, port, _ := net.SplitHostPort(addr)
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpServer := &dns.Server{PacketConn: pc, Handler: mux}
+	tcpServer := &dns.Server{Listener: ln, Handler: mux}
+	go func() { _ = udpServer.ActivateAndServe() }()
+	go func() { _ = tcpServer.ActivateAndServe() }()
+	t.Cleanup(func() { _ = udpServer.Shutdown(); _ = tcpServer.Shutdown() })
+
+	g := NewGroup([]string{addr}, time.Second)
+	m := new(dns.Msg)
+	m.SetQuestion("q.test.", dns.TypeA)
+	resp, err := g.Query(context.Background(), m)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 || resp.Answer[0].Header().Name != "q.test." {
+		t.Fatalf("answer = %v, want the TCP answer for q.test.", resp.Answer)
+	}
+}

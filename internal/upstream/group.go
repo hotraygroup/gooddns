@@ -119,7 +119,9 @@ func (g *Group) queryOne(ctx context.Context, addr string, msg *dns.Msg) (*dns.M
 		return g.tcpQuery(ctx, msg, addr, e)
 	}
 	if e := validateResponse(msg, r); e != nil {
-		return nil, e
+		// A spoofed or broken UDP reply must not deny the query when the
+		// upstream can still answer over TCP.
+		return g.tcpQuery(ctx, msg, addr, e)
 	}
 	if r.Truncated {
 		return g.tcpQuery(ctx, msg, addr, nil)

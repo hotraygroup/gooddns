@@ -22,7 +22,7 @@ type Choice struct {
 }
 
 func ARecords(msg *dns.Msg) []net.IP {
-	if msg == nil {
+	if msg == nil || msg.Rcode != dns.RcodeSuccess {
 		return nil
 	}
 	var ips []net.IP
@@ -54,8 +54,36 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 	case len(cnIPs) > 0:
 		choice.Response = cn
 		choice.Source = SourceCN
+	default:
+		// No group returned an A record. Preserve a negative or CNAME-only
+		// answer instead of turning every NXDOMAIN/NODATA into SERVFAIL.
+		cnScore, foreignScore := negativeScore(cn), negativeScore(foreign)
+		switch {
+		case cnScore >= 0 && cnScore >= foreignScore:
+			choice.Response = cn
+			choice.Source = SourceCN
+		case foreignScore >= 0:
+			choice.Response = foreign
+			choice.Source = SourceForeign
+		}
 	}
 	return choice
+}
+
+// negativeScore ranks responses that carry no A records. NOERROR (NODATA or a
+// CNAME-only answer) beats NXDOMAIN, and NXDOMAIN beats a protocol failure.
+func negativeScore(msg *dns.Msg) int {
+	if msg == nil {
+		return -1
+	}
+	switch msg.Rcode {
+	case dns.RcodeSuccess:
+		return 2
+	case dns.RcodeNameError:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // responseTTL implements the spec's TTL rule: when both groups return usable A

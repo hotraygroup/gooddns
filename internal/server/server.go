@@ -184,11 +184,18 @@ func buildResponse(req, upstreamMsg *dns.Msg, limit int) *dns.Msg {
 	if upstreamMsg != nil {
 		resp.Rcode = upstreamMsg.Rcode
 		resp.Truncated = upstreamMsg.Truncated
-		resp.AuthenticatedData = upstreamMsg.AuthenticatedData
+		// Do not copy AD: this process neither validates DNSSEC nor preserves
+		// every record (drop-ipv6 synthesizes an SOA), so asserting AD would
+		// claim validation it cannot guarantee.
 		resp.Answer = cloneRRs(upstreamMsg.Answer)
 		resp.Ns = cloneRRs(upstreamMsg.Ns)
 		for _, rr := range upstreamMsg.Extra {
-			if rr.Header().Rrtype != dns.TypeOPT {
+			switch rr.Header().Rrtype {
+			case dns.TypeOPT, dns.TypeTSIG:
+				// OPT is rebuilt below. A TSIG signature cannot survive the
+				// header/EDNS rewrite, and leaving it in place would also
+				// disable Msg.Truncate.
+			default:
 				resp.Extra = append(resp.Extra, dns.Copy(rr))
 			}
 		}
@@ -249,6 +256,11 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	if req.Opcode != dns.OpcodeQuery {
 		return errorResponse(req, dns.RcodeNotImplemented)
 	}
+	// gooddns rewrites the response header and EDNS section, so it cannot
+	// preserve a TSIG signature. Reject rather than return an invalid one.
+	if req.IsTsig() != nil {
+		return errorResponse(req, dns.RcodeNotImplemented)
+	}
 
 	question := req.Question[0]
 	inClass := question.Qclass == dns.ClassINET
@@ -274,7 +286,7 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 		if resp == nil {
 			return errorResponse(req, dns.RcodeServerFailure)
 		}
-		if s.opts.DropIPv6 {
+		if s.opts.DropIPv6 && question.Qtype == dns.TypeAAAA {
 			resp = resp.Copy()
 			filterIPv6Response(resp, question.Name)
 		}
@@ -315,33 +327,35 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 	if msg == nil {
 		return nil
 	}
-	allowed := map[string]struct{}{strings.ToLower(dns.Fqdn(question.Name)): {}}
-	for pass := 0; pass < len(msg.Answer); pass++ {
-		changed := false
-		for _, rr := range msg.Answer {
-			cname, ok := rr.(*dns.CNAME)
-			if !ok || cname.Hdr.Class != question.Qclass {
-				continue
-			}
-			if _, ok := allowed[strings.ToLower(cname.Hdr.Name)]; !ok {
-				continue
-			}
-			target := strings.ToLower(cname.Target)
-			if _, ok := allowed[target]; !ok {
-				allowed[target] = struct{}{}
-				changed = true
-			}
+	cnames := make(map[string]string, len(msg.Answer))
+	for _, rr := range msg.Answer {
+		cname, ok := rr.(*dns.CNAME)
+		if !ok || cname.Hdr.Class != question.Qclass {
+			continue
 		}
-		if !changed {
+		cnames[strings.ToLower(cname.Hdr.Name)] = strings.ToLower(cname.Target)
+	}
+	allowed := map[string]struct{}{strings.ToLower(dns.Fqdn(question.Name)): {}}
+	for name := strings.ToLower(dns.Fqdn(question.Name)); ; {
+		target, ok := cnames[name]
+		if !ok {
 			break
 		}
+		if _, seen := allowed[target]; seen {
+			// Also stops CNAME loops.
+			break
+		}
+		allowed[target] = struct{}{}
+		name = target
 	}
 
 	filtered := make([]dns.RR, 0, len(msg.Answer))
 	for _, rr := range msg.Answer {
 		switch record := rr.(type) {
 		case *dns.A:
-			if record.Hdr.Class == question.Qclass && hasName(allowed, record.Hdr.Name) {
+			// A records in NXDOMAIN/other negative replies are bogus and
+			// must never be selected, cached, or written to nftables.
+			if msg.Rcode == dns.RcodeSuccess && record.Hdr.Class == question.Qclass && hasName(allowed, record.Hdr.Name) {
 				filtered = append(filtered, rr)
 			}
 		case *dns.CNAME:
@@ -419,7 +433,7 @@ func minimalSOA(qname string) *dns.SOA {
 }
 
 func splitByChina(msg *dns.Msg, china *chnroute.Set) (cn, foreign []net.IP) {
-	if msg == nil {
+	if msg == nil || msg.Rcode != dns.RcodeSuccess {
 		return nil, nil
 	}
 	for _, rr := range msg.Answer {
