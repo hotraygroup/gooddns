@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -21,11 +20,7 @@ func NewGroup(addrs []string, timeout time.Duration) *Group {
 	normalized := make([]string, len(addrs))
 	for i, a := range addrs {
 		if _, _, e := net.SplitHostPort(a); e != nil {
-			if strings.Contains(a, ":") {
-				a = net.JoinHostPort(a, "53")
-			} else {
-				a = net.JoinHostPort(a, "53")
-			}
+			a = net.JoinHostPort(a, "53")
 		}
 		normalized[i] = a
 	}

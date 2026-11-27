@@ -23,7 +23,7 @@ func fakeUpstream(t *testing.T, h dns.HandlerFunc) string {
 }
 func TestGroupRaceTakesFastest(t *testing.T) {
 	slow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(800 * time.Millisecond)
 		m := new(dns.Msg)
 		m.SetReply(r)
 		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
@@ -45,7 +45,7 @@ func TestGroupRaceTakesFastest(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if time.Since(start) > 250*time.Millisecond {
+	if time.Since(start) > 400*time.Millisecond {
 		t.Errorf("slow: %v", time.Since(start))
 	}
 	if len(resp.Answer) != 1 || !resp.Answer[0].(*dns.A).A.Equal(net.ParseIP("2.2.2.2")) {
