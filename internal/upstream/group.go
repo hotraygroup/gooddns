@@ -270,6 +270,13 @@ func classify(msg, req *dns.Msg) kind {
 	if msg == nil || !msg.Response || len(req.Question) != 1 {
 		return kindUnusable
 	}
+	// A reply to a QUERY must be a QUERY response. An upstream that answers
+	// with another opcode is confused or hostile, and its answer must not win
+	// a race. validateResponse checks this before the reply reaches us; the
+	// classification repeats it so the rule holds for any caller.
+	if msg.Opcode != dns.OpcodeQuery {
+		return kindUnusable
+	}
 	question := req.Question[0]
 	qname := strings.ToLower(dns.Fqdn(question.Name))
 	// Conflicting CNAME targets or a loop make the sanitizer discard the whole

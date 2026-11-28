@@ -2293,3 +2293,85 @@ func TestRRSIGAtCNAMEOwnerIsDeliverable(t *testing.T) {
 		t.Fatal("an RRSIG at a CNAME owner could not settle")
 	}
 }
+
+// `classify` is the only place the race's rules live, so its six kinds must be
+// correct for every shape an upstream can return. This table is the contract:
+// a change that reclassifies any row is a behaviour change and must be argued.
+func TestClassifyContract(t *testing.T) {
+	tests := []struct {
+		name   string
+		rcode  int
+		trunc  bool
+		answer []string
+		want   kind
+	}{
+		{"deliverable A", dns.RcodeSuccess, false, []string{"t.test. 60 IN A 1.1.1.1"}, kindDeliverable},
+		{"NODATA", dns.RcodeSuccess, false, nil, kindNODATA},
+		{"NODATA with a CNAME chain", dns.RcodeSuccess, false, []string{"t.test. 60 IN CNAME a.test."}, kindNODATA},
+		{"NXDOMAIN", dns.RcodeNameError, false, nil, kindNXDOMAIN},
+		{"NXDOMAIN with a CNAME chain", dns.RcodeNameError, false, []string{"t.test. 60 IN CNAME gone.test."}, kindNXDOMAIN},
+		{"NXDOMAIN carrying an A", dns.RcodeNameError, false, []string{"t.test. 60 IN A 1.1.1.1"}, kindNXDOMAIN},
+		{"truncated", dns.RcodeSuccess, true, nil, kindTruncated},
+		{"truncated NXDOMAIN", dns.RcodeNameError, true, nil, kindTruncated},
+		{"truncated with records", dns.RcodeSuccess, true, []string{"t.test. 60 IN A 1.1.1.1"}, kindTruncated},
+		{"garbage: unspecified address", dns.RcodeSuccess, false, []string{"t.test. 60 IN A 0.0.0.0"}, kindGarbage},
+		{"garbage: unrelated owner", dns.RcodeSuccess, false, []string{"evil.test. 60 IN A 1.1.1.1"}, kindGarbage},
+		{"garbage: wrong type", dns.RcodeSuccess, false, []string{`t.test. 60 IN TXT "x"`}, kindGarbage},
+		{"unusable: REFUSED", dns.RcodeRefused, false, nil, kindUnusable},
+		{"unusable: SERVFAIL", dns.RcodeServerFailure, false, nil, kindUnusable},
+		{"unusable: BADVERS", dns.RcodeBadVers, false, nil, kindUnusable},
+		{"unusable: conflicting CNAMEs", dns.RcodeSuccess, false, []string{
+			"t.test. 60 IN CNAME a.test.",
+			"t.test. 60 IN CNAME b.test.",
+		}, kindUnusable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := new(dns.Msg)
+			req.SetQuestion("t.test.", dns.TypeA)
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			msg.Rcode = tc.rcode
+			msg.Truncated = tc.trunc
+			for _, text := range tc.answer {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			if got := classify(msg, req); got != tc.want {
+				t.Fatalf("classify = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// One deliverable record among junk still makes the reply deliverable.
+	mixed := new(dns.Msg)
+	mixed.SetQuestion("t.test.", dns.TypeA)
+	mixed.SetReply(mixed)
+	for _, text := range []string{"t.test. 60 IN A 1.1.1.1", `t.test. 60 IN TXT "x"`} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		mixed.Answer = append(mixed.Answer, rr)
+	}
+	if got := classify(mixed, mixed); got != kindDeliverable {
+		t.Fatalf("one deliverable record among junk classified %v", got)
+	}
+
+	// A reply carrying another opcode is not an answer to a query.
+	wrongOpcode := new(dns.Msg)
+	wrongOpcode.SetQuestion("t.test.", dns.TypeA)
+	wrongOpcode.Response = true
+	wrongOpcode.Opcode = dns.OpcodeUpdate
+	rr, err := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	wrongOpcode.Answer = []dns.RR{rr}
+	if got := classify(wrongOpcode, wrongOpcode); got != kindUnusable {
+		t.Fatalf("a non-QUERY opcode classified %v", got)
+	}
+}
