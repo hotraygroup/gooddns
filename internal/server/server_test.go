@@ -5051,6 +5051,20 @@ func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 				t.Fatalf("%s: predicted %v, filter kept usable data=%v (%v -> %v)",
 					name, predicted, kept, msg.Answer, filtered.Answer)
 			}
+			// The prediction must depend on Answer alone. filterIPv6Response
+			// also rewrites Authority and Additional — and synthesizes an SOA
+			// when it empties the answer — but none of that makes a reply the
+			// client can act on: a synthesized SOA is NODATA, not data. Pinning
+			// the independence keeps a future "look at Ns too" change from
+			// silently redefining what winning the race means.
+			if predicted != survivesIPv6Filter(&dns.Msg{
+				MsgHdr: msg.MsgHdr,
+				Answer: msg.Answer,
+				Ns:     []dns.RR{},
+				Extra:  []dns.RR{},
+			}) {
+				t.Fatalf("%s: prediction changed when only Authority/Additional were removed", name)
+			}
 		}
 	})
 }
