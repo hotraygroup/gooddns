@@ -134,11 +134,16 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 // that does not exist.
 const negativeGrace = 200 * time.Millisecond
 
-// answered reports whether msg settles the race: it is a usable response that
-// actually carries records. A truncated message does not settle it — the
-// answer may be missing precisely what the policy has to inspect.
+// answered reports whether msg settles the race: it is a successful response
+// that actually carries records.
+//
+// The RCODE check matters as much as the record count. An NXDOMAIN may legally
+// carry a CNAME chain in its Answer (RFC 2308 §2.1), so counting records alone
+// would let a negative settle the race against a peer that holds the name's
+// real address. A truncated message never settles it either: the answer may be
+// missing precisely what the policy has to inspect.
 func answered(msg *dns.Msg) bool {
-	return usableResponse(msg) && !msg.Truncated && len(msg.Answer) > 0
+	return usableResponse(msg) && msg.Rcode == dns.RcodeSuccess && !msg.Truncated && len(msg.Answer) > 0
 }
 
 // replyRank orders non-settling replies so the best one is kept while the

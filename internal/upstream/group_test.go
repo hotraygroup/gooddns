@@ -595,3 +595,72 @@ func TestReplyRankOrdering(t *testing.T) {
 		}
 	}
 }
+
+// An NXDOMAIN may legitimately carry a CNAME chain in Answer (RFC 2308 §2.1).
+// Having records must not make it settle the race: it is still a negative
+// answer, and a peer may hold the name's real address.
+func TestGroupNXDOMAINWithCNAMEDoesNotSettle(t *testing.T) {
+	nx := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		c, _ := dns.NewRR("x.test. 60 IN CNAME missing.test.")
+		m.Answer = []dns.RR{c}
+		_ = w.WriteMsg(m)
+	})
+	answer := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(50 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("x.test. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{nx, answer}, 5*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("x.test.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(ARecordsIn(resp)) == 0 {
+		t.Fatalf("rcode=%d answers=%v: an NXDOMAIN carrying a CNAME settled the race", resp.Rcode, resp.Answer)
+	}
+}
+
+// A CNAME-only NOERROR is a genuine answer shape and must settle the race.
+func TestGroupCNAMEOnlySettlesRace(t *testing.T) {
+	cnameOnly := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		c, _ := dns.NewRR("x.test. 60 IN CNAME y.test.")
+		m.Answer = []dns.RR{c}
+		_ = w.WriteMsg(m)
+	})
+	silent := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(2 * time.Second)
+	})
+	g := NewGroup([]string{cnameOnly, silent}, 5*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("x.test.", dns.TypeA)
+	start := time.Now()
+	if _, err := g.Query(context.Background(), req); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("a CNAME-only answer waited %v for a silent peer", elapsed)
+	}
+}
+
+// ARecordsIn reports whether msg carries any A record, regardless of RCODE.
+func ARecordsIn(msg *dns.Msg) []*dns.A {
+	var out []*dns.A
+	for _, rr := range msg.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			out = append(out, a)
+		}
+	}
+	return out
+}
