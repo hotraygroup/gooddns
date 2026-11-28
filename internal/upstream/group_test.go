@@ -570,9 +570,11 @@ func TestGroupNegativeGraceLetsFastAnswerWin(t *testing.T) {
 // (REFUSED, SERVFAIL), and a truncated answer beats a plain refusal because it
 // still tells the client to retry over TCP.
 func TestReplyRankOrdering(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
 	mk := func(rcode int, truncated bool) *dns.Msg {
 		m := new(dns.Msg)
-		m.Response = true
+		m.SetReply(req)
 		m.Rcode = rcode
 		m.Truncated = truncated
 		return m
@@ -593,9 +595,9 @@ func TestReplyRankOrdering(t *testing.T) {
 	}
 	for i := 1; i < len(ordered); i++ {
 		hi, lo := ordered[i-1], ordered[i]
-		if replyRank(hi.msg) <= replyRank(lo.msg) {
+		if replyRank(hi.msg, req) <= replyRank(lo.msg, req) {
 			t.Errorf("%s (rank %d) must outrank %s (rank %d)",
-				hi.name, replyRank(hi.msg), lo.name, replyRank(lo.msg))
+				hi.name, replyRank(hi.msg, req), lo.name, replyRank(lo.msg, req))
 		}
 	}
 }
@@ -1570,5 +1572,88 @@ func TestGroupClassANYChainSettles(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
 		t.Fatalf("a wildcard-class chain waited %v", elapsed)
+	}
+}
+
+// A message the sanitizer will discard is not a negative answer. Ranking it as
+// NODATA let a broken peer beat a valid NXDOMAIN from another peer in the same
+// group, and the server then turned the exchange into SERVFAIL; starting the
+// grace on one let it preempt a healthy peer.
+func TestGroupStructurallyInvalidReplyIsNotANegative(t *testing.T) {
+	malformedAnswer := func(req *dns.Msg) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetReply(req)
+		for _, target := range []string{"a.test.", "b.test."} {
+			c, err := dns.NewRR("test.com. 60 IN CNAME " + target)
+			if err != nil {
+				t.Errorf("parse: %v", err)
+				return m
+			}
+			m.Answer = append(m.Answer, c)
+		}
+		return m
+	}
+
+	t.Run("does not outrank a valid negative", func(t *testing.T) {
+		req := new(dns.Msg)
+		req.SetQuestion("test.com.", dns.TypeA)
+		malformed := malformedAnswer(req)
+		nxdomain := new(dns.Msg)
+		nxdomain.SetReply(req)
+		nxdomain.Rcode = dns.RcodeNameError
+
+		if replyRank(malformed, req) >= replyRank(nxdomain, req) {
+			t.Fatalf("malformed rank %d, NXDOMAIN rank %d",
+				replyRank(malformed, req), replyRank(nxdomain, req))
+		}
+	})
+
+	t.Run("does not start the grace", func(t *testing.T) {
+		broken := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			_ = w.WriteMsg(malformedAnswer(r))
+		})
+		healthy := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			time.Sleep(1500 * time.Millisecond)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+			m.Answer = []dns.RR{rr}
+			_ = w.WriteMsg(m)
+		})
+		g := NewGroup([]string{broken, healthy}, 3*time.Second)
+
+		req := new(dns.Msg)
+		req.SetQuestion("test.com.", dns.TypeA)
+		resp, err := g.Query(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		if len(ARecordsIn(resp)) == 0 {
+			t.Fatalf("the healthy peer's answer was lost: %v", resp.Answer)
+		}
+	})
+}
+
+// Only NOERROR and NXDOMAIN describe the name. The extended rcodes are
+// failures too, and must not settle a race nor start the grace.
+func TestUsableResponseRejectsExtendedErrors(t *testing.T) {
+	for _, rcode := range []int{
+		dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeNotImplemented, dns.RcodeFormatError,
+		dns.RcodeBadVers, dns.RcodeNotAuth, dns.RcodeYXDomain, dns.RcodeNotZone,
+	} {
+		m := new(dns.Msg)
+		m.Response = true
+		m.Rcode = rcode
+		if usableResponse(m) {
+			t.Errorf("rcode %d (%s) is treated as a usable answer", rcode, dns.RcodeToString[rcode])
+		}
+	}
+	for _, rcode := range []int{dns.RcodeSuccess, dns.RcodeNameError} {
+		m := new(dns.Msg)
+		m.Response = true
+		m.Rcode = rcode
+		if !usableResponse(m) {
+			t.Errorf("rcode %d (%s) is rejected but describes the name", rcode, dns.RcodeToString[rcode])
+		}
 	}
 }

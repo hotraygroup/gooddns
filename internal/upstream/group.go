@@ -154,12 +154,12 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 				// Policy-rejected, not negative: keep it as a candidate but do
 				// not start the short window. The peer that could satisfy the
 				// policy deserves the full budget.
-				if replyRank(r.msg) > replyRank(fallback) {
+				if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 					fallback = r.msg
 				}
 				continue
 			}
-			if replyRank(r.msg) > replyRank(fallback) {
+			if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 				fallback = r.msg
 			}
 			// Only a reply that says something about the name starts the short
@@ -167,7 +167,7 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 			// nothing about the name and is not a negative: cutting the race
 			// short on one cancels a peer that can still answer inside the
 			// budget. Keep it as a fallback and wait.
-			if graceCh == nil && usableResponse(r.msg) {
+			if graceCh == nil && usableResponse(r.msg) && structurallyValid(r.msg, msg) {
 				graceCh = time.After(negativeGrace(g.timeout))
 			}
 		}
@@ -284,6 +284,18 @@ func answered(msg, req *dns.Msg) bool {
 	return false
 }
 
+// structurallyValid reports whether msg is a reply the server can use at all:
+// it must be a response to this question whose CNAME structure survives
+// sanitizing. This is the same test `answered` applies before letting a reply
+// settle, reused for the fallback ranking.
+func structurallyValid(msg, req *dns.Msg) bool {
+	if msg == nil || !msg.Response || len(req.Question) != 1 {
+		return false
+	}
+	question := req.Question[0]
+	return validCNAMEChain(msg, strings.ToLower(dns.Fqdn(question.Name)), question.Qclass)
+}
+
 // validCNAMEChain reports whether the answer's CNAME structure is one the
 // server's sanitizer would keep: no owner claims two different targets, no
 // loop, and no other record at a CNAME owner (RFC 1034 §3.6.2 — a CNAME owner
@@ -379,9 +391,16 @@ func answeringOwners(msg *dns.Msg, qname string, qclass uint16) map[string]struc
 // NODATA outranks NXDOMAIN because it says something narrower: the name may
 // still have other record types. A truncated reply outranks a plain refusal
 // because TC tells the client to retry rather than giving up.
-func replyRank(msg *dns.Msg) int {
+func replyRank(msg, req *dns.Msg) int {
 	if msg == nil {
 		return -1
+	}
+	// A message the sanitizer will discard is not a negative answer. Ranking it
+	// as NODATA would let a broken or hostile peer beat a valid NXDOMAIN from
+	// another peer in the same group, and the server would then turn the whole
+	// exchange into SERVFAIL.
+	if !structurallyValid(msg, req) {
+		return 0
 	}
 	if msg.Truncated {
 		// Truncation means records may have been cut, so the RCODE says less
@@ -411,11 +430,15 @@ func usableResponse(msg *dns.Msg) bool {
 	if msg == nil || !msg.Response {
 		return false
 	}
+	// Only NOERROR and NXDOMAIN are statements about the name. Every other
+	// rcode — the four classic failures and the extended ones (BADVERS,
+	// NOTAUTH, YXDOMAIN, …) — describes a problem reaching an answer, so it
+	// must not settle a race nor start the negative grace.
 	switch msg.Rcode {
-	case dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeNotImplemented, dns.RcodeFormatError:
-		return false
+	case dns.RcodeSuccess, dns.RcodeNameError:
+		return true
 	}
-	return true
+	return false
 }
 
 // validateResponse enforces the DNS transaction contract that the miekg/dns
