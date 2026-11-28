@@ -2724,3 +2724,75 @@ func TestClassifyAgreesWithSanitizersOnEdgeShapes(t *testing.T) {
 		}
 	})
 }
+
+// A truncated UDP reply is a valid result even when the TCP retry fails: TC
+// tells the client to retry, and forwarding it is better than SERVFAIL. The
+// retry exists to replace it with a complete answer, not to require one.
+func TestGroupKeepsTruncatedReplyWhenTCPFails(t *testing.T) {
+	// UDP-only upstream: it answers TC, and there is no TCP listener.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	mux := dns.NewServeMux()
+	mux.HandleFunc(".", func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Truncated = true
+		rr, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	srv := &dns.Server{PacketConn: pc, Handler: mux}
+	go srv.ActivateAndServe()
+	t.Cleanup(func() { srv.Shutdown() })
+
+	g := NewGroup([]string{pc.LocalAddr().String()}, time.Second)
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if !resp.Truncated {
+		t.Fatalf("the truncated reply was replaced by %v", resp.Answer)
+	}
+}
+
+// An OPT is a pseudo-record: it carries EDNS parameters, never answer data.
+// The sanitizer drops it from Answer, so a reply whose only Answer record is an
+// OPT must not be classified deliverable — otherwise it settles the race and
+// cancels a peer whose answer would have reached the client.
+func TestGroupOPTInAnswerIsNotDeliverable(t *testing.T) {
+	optOnly := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		opt := new(dns.OPT)
+		opt.Hdr.Name = "t.test."
+		opt.Hdr.Rrtype = dns.TypeOPT
+		opt.SetUDPSize(4096)
+		m.Answer = []dns.RR{opt}
+		_ = w.WriteMsg(m)
+	})
+	healthy := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(100 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR(`t.test. 60 IN TXT "real"`)
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{optOnly, healthy}, time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeANY)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype == dns.TypeOPT {
+			t.Fatalf("an OPT in Answer settled the race: %v", resp.Answer)
+		}
+	}
+}

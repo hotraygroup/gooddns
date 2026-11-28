@@ -366,6 +366,11 @@ func carriesDeliverableRecord(msg *dns.Msg, question dns.Question, qname string)
 	}
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
+		if hdr.Rrtype == dns.TypeOPT || hdr.Rrtype == dns.TypeTSIG {
+			// A pseudo-record carries EDNS or transaction parameters, never
+			// answer data, and the sanitizer drops it from Answer.
+			continue
+		}
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
 			continue
 		}
@@ -723,7 +728,13 @@ func (g *Group) queryOne(ctx context.Context, addr string, msg *dns.Msg) (*dns.M
 		return g.tcpQuery(attemptCtx, msg, addr, e)
 	}
 	if r.Truncated {
-		return g.tcpQuery(attemptCtx, msg, addr, nil)
+		// TCP may give the complete answer; if it does not, the truncated
+		// reply is still worth forwarding. TC tells the client to retry, which
+		// is strictly better than the SERVFAIL that dropping it produces.
+		if full, e := g.tcpQuery(attemptCtx, msg, addr, nil); e == nil {
+			return full, nil
+		}
+		return r, nil
 	}
 	return r, nil
 }
