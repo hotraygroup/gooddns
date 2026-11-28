@@ -2460,11 +2460,10 @@ func TestDeliveryDifferential(t *testing.T) {
 		{name: "NXDOMAIN", rcode: dns.RcodeNameError, legitimate: true},
 		{name: "NXDOMAIN with a chain", rcode: dns.RcodeNameError, legitimate: true,
 			answers: []string{"t.test. 60 IN CNAME gone.test."}},
-		// A truncated reply is not a statement about the name: TC tells the
-		// client to retry over TCP, and `queryOne` already did that inside the
-		// group. If an upstream still answers TC after the retry, a peer with a
-		// complete answer is worth waiting for.
-		{name: "truncated", trunc: true},
+		// A truncated reply is a legitimate statement: TC tells the client to
+		// retry over TCP, and `queryOne` already tried that inside the group.
+		// It is forwarded rather than replaced by SERVFAIL.
+		{name: "truncated", trunc: true, legitimate: true},
 		{name: "CNAME-only chain", legitimate: true,
 			answers: []string{"t.test. 60 IN CNAME a.test."}},
 

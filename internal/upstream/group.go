@@ -146,7 +146,7 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 				// candidate and let the peers that might satisfy the policy
 				// use the full budget — a window an earlier negative opened
 				// must not close on them.
-				if acceptedRank(r.msg, msg, accepts) > acceptedRank(fallback, msg, accepts) {
+				if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 					fallback = r.msg
 				}
 				graceCh = nil
@@ -156,7 +156,7 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 				// the best so far and give the remaining peers a short window
 				// — unless a policy-satisfying answer is already waiting on
 				// them, which the caller's predicate can see.
-				if acceptedRank(r.msg, msg, accepts) > acceptedRank(fallback, msg, accepts) {
+				if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 					fallback = r.msg
 				}
 				if graceCh == nil && classify(fallback, msg) != kindDeliverable {
@@ -168,7 +168,7 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 				// outranks a NOERROR whose records all fail) but never let it
 				// start the window: doing so would hand it the win over a peer
 				// about to deliver a real record.
-				if acceptedRank(r.msg, msg, accepts) > acceptedRank(fallback, msg, accepts) {
+				if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 					fallback = r.msg
 				}
 			}
@@ -589,21 +589,6 @@ func answeringOwners(msg *dns.Msg, qname string, qclass uint16) map[string]struc
 		name = target
 	}
 	return owners
-}
-
-// acceptedRank folds the caller's verdict into the rank. A deliverable the
-// caller's predicate rejects delivers nothing the caller asked for — with
-// drop-ipv6, the filter will empty it — so it must rank below every reply the
-// caller accepts, including a CNAME chain, or the group discards the
-// surviving peer before the server ever sees it.
-func acceptedRank(msg, req *dns.Msg, accepts func(*dns.Msg) bool) int {
-	rank := replyRank(msg, req)
-	if rank == 6 && accepts != nil && !accepts(msg) {
-		// Below NODATA and NXDOMAIN: those are statements about the name that
-		// survive, while this delivers nothing.
-		return 3
-	}
-	return rank
 }
 
 // replyRank orders replies so the best one is kept while the remaining
