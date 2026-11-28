@@ -2114,3 +2114,48 @@ func TestDeliverableRecordCoversEveryQtype(t *testing.T) {
 		}
 	}
 }
+
+// A CNAME owner cannot carry other data (RFC 1034 §3.6.2) and the sanitizer
+// drops it. Counting that record as an answer let a reply of `CNAME + A at the
+// same owner` settle the race, and the client received a bare CNAME while a
+// peer was 100 ms from delivering the address.
+func TestCNAMEOwnerDataIsNotAnAnswer(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+
+	smuggling := new(dns.Msg)
+	smuggling.SetReply(req)
+	for _, text := range []string{
+		"test.com. 60 IN CNAME target.test.",
+		"test.com. 60 IN A 8.8.8.8",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		smuggling.Answer = append(smuggling.Answer, rr)
+	}
+	if answered(smuggling, req) {
+		t.Fatal("a reply with an A at a CNAME owner settled the race")
+	}
+	if deliverableRecord(smuggling, req) {
+		t.Fatal("a reply with an A at a CNAME owner counted as deliverable")
+	}
+
+	// A real chain still counts.
+	proper := new(dns.Msg)
+	proper.SetReply(req)
+	for _, text := range []string{
+		"test.com. 60 IN CNAME target.test.",
+		"target.test. 60 IN A 1.1.1.1",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		proper.Answer = append(proper.Answer, rr)
+	}
+	if !answered(proper, req) || !deliverableRecord(proper, req) {
+		t.Fatal("a proper CNAME chain was rejected")
+	}
+}

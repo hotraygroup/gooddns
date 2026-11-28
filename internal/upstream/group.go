@@ -252,6 +252,7 @@ func answered(msg, req *dns.Msg) bool {
 		return false
 	}
 	owners := answeringOwners(msg, qname, question.Qclass)
+	cnameOwners := cnameOwnerSet(msg, question.Qclass)
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
@@ -261,6 +262,14 @@ func answered(msg, req *dns.Msg) bool {
 		}
 		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
 			continue
+		}
+		// A CNAME owner cannot carry other data (RFC 1034 §3.6.2), and the
+		// sanitizer drops it. Settling on such a reply would leave the client
+		// with a CNAME and no address.
+		if _, hasCNAME := cnameOwners[strings.ToLower(hdr.Name)]; hasCNAME {
+			if _, isCNAME := rr.(*dns.CNAME); !isCNAME {
+				continue
+			}
 		}
 		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
 			// A CNAME is an answer only when the client asked for one. For an
@@ -296,6 +305,21 @@ func answered(msg, req *dns.Msg) bool {
 	return false
 }
 
+// cnameOwnerSet returns the owners that hold a CNAME of this class. A CNAME
+// owner cannot carry other data, and the sanitizer drops it, so any record at
+// one of these names must not count as an answer.
+func cnameOwnerSet(msg *dns.Msg, qclass uint16) map[string]struct{} {
+	owners := make(map[string]struct{})
+	for _, rr := range msg.Answer {
+		cname, ok := rr.(*dns.CNAME)
+		if !ok || (cname.Hdr.Class != qclass && qclass != dns.ClassANY) {
+			continue
+		}
+		owners[strings.ToLower(cname.Hdr.Name)] = struct{}{}
+	}
+	return owners
+}
+
 // deliverableRecord reports whether msg delivers a record the client asked
 // for: one the sanitizer keeps and the selector can use. It is stricter than a
 // record count — a CNAME-only or 0.0.0.0 answer for an A query delivers no
@@ -315,6 +339,7 @@ func deliverableRecord(msg, req *dns.Msg) bool {
 		return false
 	}
 	owners := answeringOwners(msg, qname, question.Qclass)
+	cnameOwners := cnameOwnerSet(msg, question.Qclass)
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
@@ -322,6 +347,13 @@ func deliverableRecord(msg, req *dns.Msg) bool {
 		}
 		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
 			continue
+		}
+		// A CNAME owner cannot carry other data: the sanitizer drops it, so it
+		// must not make this reply look like an answer.
+		if _, hasCNAME := cnameOwners[strings.ToLower(hdr.Name)]; hasCNAME {
+			if _, isCNAME := rr.(*dns.CNAME); !isCNAME {
+				continue
+			}
 		}
 		// The record must be of the type the client asked for. A CNAME leads
 		// to the answer, so it counts only when a CNAME was requested (or ANY);
