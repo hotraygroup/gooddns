@@ -104,6 +104,12 @@ func (s *Server) chinaSnapshot() (*chnroute.Set, uint64) {
 	return set, s.chinaGen
 }
 
+// New builds a Server. chinaFunc must return the *same pointer* for as long as
+// the route table is unchanged: chinaSnapshot compares pointers to decide
+// whether a refresh happened, and a caller that builds a fresh Set per call
+// bumps the generation on every query — which invalidates the whole cache entry
+// by entry and leaves the cache permanently empty. `cmd/gooddns` holds one
+// atomic.Pointer and swaps it on refresh, which is the intended shape.
 func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.Set, answerCache *cache.Cache, nft *nftset.Writer) *Server {
 	if opts.UpstreamTimeout <= 0 {
 		opts.UpstreamTimeout = defaultUpstreamTimeout

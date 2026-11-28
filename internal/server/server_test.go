@@ -6332,3 +6332,45 @@ func TestStrippedJunkNeverDisplacesATruncatedReply(t *testing.T) {
 		})
 	}
 }
+
+// chinaSnapshot compares the pointer chinaFunc returns, so a caller that builds
+// a fresh Set per call bumps the generation on every query. Every cache entry is
+// then written under a key that never recurs, and the cache is permanently
+// empty — silently, with correct answers, so only an upstream-request count
+// reveals it. `cmd/gooddns` swaps one atomic.Pointer, which is the contract New
+// now documents; this pins the two behaviours so the contract is not just prose.
+func TestChinaFuncMustReturnAStablePointerForTheCacheToWork(t *testing.T) {
+	var hits atomic.Int32
+	nx := func(req *dns.Msg) *dns.Msg {
+		hits.Add(1)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("probe.test. 300 IN SOA ns.probe.test. hm.probe.test. 1 2 3 4 300")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	run := func(chinaFunc func() *chnroute.Set) int32 {
+		hits.Store(0)
+		s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute},
+			upstream.NewGroup([]string{"127.0.0.1:1"}, time.Second),
+			upstream.NewGroup([]string{listenFakeUpstream(t, nx)}, time.Second),
+			chinaFunc, cache.New(8, time.Minute), nil)
+		for range 3 {
+			req := new(dns.Msg)
+			req.SetQuestion("probe.test.", dns.TypeA)
+			s.Handle(req)
+		}
+		return hits.Load()
+	}
+
+	stable := chinaSet(t)
+	if got := run(func() *chnroute.Set { return stable }); got != 1 {
+		t.Fatalf("stable pointer: %d upstream queries for three identical requests, want 1", got)
+	}
+	if got := run(func() *chnroute.Set { return chinaSet(t) }); got != 3 {
+		t.Fatalf("fresh pointer: %d upstream queries, want 3 — New documents that "+
+			"a fresh pointer per call defeats the cache, so a change here means "+
+			"the contract changed", got)
+	}
+}
