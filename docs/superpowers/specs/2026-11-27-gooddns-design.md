@@ -124,7 +124,7 @@ func (c *Cache) Set(key string, msg *dns.Msg, ttl time.Duration)
   │    │    │    └─ foreign 失败 → SERVFAIL
   │    │    └─ 两者都失败 → SERVFAIL
   │    │
-  │    ├─ 写缓存（TTL = min(cn.TTL, foreign.TTL)，上限由配置约束）
+  │    ├─ 写缓存（TTL = 被选中应答的 TTL（见 §3.4），上限由配置约束）
   │    ├─ 按最终应答的 A 记录 IP 分类：
   │    │    ├─ 中国 IP → 写 cn set（若已配置）
   │    │    └─ 非中国 IP → 写 foreign set（若已配置）
@@ -275,9 +275,26 @@ log-level info
 ```
 Query(ctx, msg):
   对组内每个上游并发发起查询（各自 goroutine + context timeout）
-  谁先返回成功应答就采用，其余取消
-  全部失败 → 返回错误
+  可判定为最终答案的应答 → 立即采用，取消其余
+  负应答 → 保留并按质量排序，等一个短宽限期看是否有 peer 给出记录
+  宽限期到期或全部返回 → 返回已保留的最佳应答；全部失败 → 返回错误
 ```
+
+**「可判定为最终答案」的条件**（缺一不可）：
+
+1. 成功 rcode、未截断
+2. 携带与查询匹配的记录：owner 在 qname 或其 CNAME 链上、class 与问题一致、类型为所请求的类型（CNAME 仅在被请求时算数；ANY 接受任意非签名记录；RRSIG 仅在 RRSIG 查询时算数）
+3. CNAME 结构合法：同一 owner 不声明两个目标、无环、CNAME owner 上无其他数据
+
+「匹配」而非「任意记录」是必需的：一个损坏或恶意的上游可以只附一条无关记录就赢得竞速，取消正握着真正答案的 peer——这正是竞速逻辑要防止的失败。
+
+**cn 组额外条件**：所有 A 记录必须都是中国 IP（见 §3.4）。不满足的应答不取消其余上游，但仍保留为候选——peer 可能给出符合策略的答案。
+
+**负应答的宽限期**：NODATA/NXDOMAIN 等不立即胜出，按其信息量排序（NODATA > NXDOMAIN > 截断 > REFUSED > SERVFAIL），并等待 `upstream-timeout/2`（上限 1 秒）以便慢一点的 peer 给出真正的记录。没有这个窗口，一条陈旧的负缓存就会压过健康的上游；窗口太长，每个不存在的名字都要等满超时。
+
+**策略拒绝的应答不进入宽限期**：它携带记录、只是不符合策略，应该给可能符合策略的 peer 完整预算。
+
+**cn 决定性的情形不必等 foreign**：cn 返回全部中国 IP 的应答时，`Select` 的首个分支必然选它，缓存 TTL 与 nft 分类也都取自 cn，foreign 的应答不影响任何结果，因此直接结束竞速。
 
 **UDP → TCP 降级**：每个上游先用 UDP 查询；若 UDP 超时或出错，改用 TCP 重试一次。上游协议在配置中固定为 UDP（不引入 per-upstream 协议配置，减少配置面）。
 
@@ -330,7 +347,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **写入是可选的**：cn 与 foreign 两个 set 各自独立。未配置的一侧不写入任何内容。当两侧都未配置时，整个 nftables 子系统不启用，程序不做任何 netlink 操作，**运行不需要 root 或 CAP_NET_ADMIN**。
 
-**写入内容**：仅最终应答中的 A 记录 IP，按 `china.IsChina(ip)` 分为两组：
+**写入内容**：仅**实际交付给客户端的应答**中的 A 记录 IP（即经过截断之后的那份），按 `china.IsChina(ip)` 分为两组：
 
 - 中国 IP → 写入配置的 cn set（若该 set 已配置）
 - 非中国 IP → 写入配置的 foreign set（若该 set 已配置）
