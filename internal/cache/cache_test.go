@@ -1,9 +1,12 @@
 package cache
 
 import (
-	"github.com/miekg/dns"
+	"net"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 func testMsg(ttl uint32) *dns.Msg {
@@ -127,6 +130,33 @@ func TestSetSkipsOversizedMessages(t *testing.T) {
 	c.Set("small", testMsg(60), time.Minute)
 	if _, ok := c.Get("small"); !ok {
 		t.Fatal("small answer was not cached")
+	}
+}
+
+func TestSetMeasuresOversizedMessageWithoutCompression(t *testing.T) {
+	c := New(4, time.Minute)
+	// A long owner name repeated many times is tiny when compressed but over
+	// the cap uncompressed. Msg.Len would report the compressed size.
+	name := strings.Repeat(strings.Repeat("a", 61)+".", 4)
+	m := new(dns.Msg)
+	m.SetQuestion(name, dns.TypeA)
+	ip := net.ParseIP("1.1.1.1").To4()
+	for range 400 {
+		m.Answer = append(m.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   ip,
+		})
+	}
+	m.Compress = true
+	if m.Len() >= maxMessageLen {
+		t.Fatalf("compressed Len = %d, test needs it under %d", m.Len(), maxMessageLen)
+	}
+	if uncompressedLen(m) <= maxMessageLen {
+		t.Fatalf("uncompressed Len = %d, test needs it over %d", uncompressedLen(m), maxMessageLen)
+	}
+	c.Set("big", m, time.Minute)
+	if _, ok := c.Get("big"); ok {
+		t.Fatal("oversized message was cached because Len reported its compressed size")
 	}
 }
 

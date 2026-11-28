@@ -11,6 +11,19 @@ import (
 	"github.com/miekg/dns"
 )
 
+// uncompressedLen returns the message size without name compression. Msg.Len
+// reports the compressed size when msg.Compress is set, which would let a large
+// answer slip past the cache size bound. The shallow copy only changes the flag
+// for the measurement; Set still stores a deep copy.
+func uncompressedLen(msg *dns.Msg) int {
+	if !msg.Compress {
+		return msg.Len()
+	}
+	clone := *msg
+	clone.Compress = false
+	return clone.Len()
+}
+
 // maxMessageLen bounds one cached answer. Without it a hostile zone can make
 // each of the cache-size entries hold tens of kilobytes of A records, turning
 // the entry-count-bounded cache into a remote memory exhaustion vector. Large
@@ -119,7 +132,7 @@ func (c *Cache) Set(key string, msg *dns.Msg, ttl time.Duration) {
 	if ttl > c.maxTTL {
 		ttl = c.maxTTL
 	}
-	if ttl <= 0 || msg.Len() > maxMessageLen {
+	if ttl <= 0 || uncompressedLen(msg) > maxMessageLen {
 		return
 	}
 	now := time.Now()
