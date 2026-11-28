@@ -69,6 +69,12 @@ const (
 	defaultUpstreamTimeout = 2 * time.Second
 	defaultMaxInflight     = 256
 	defaultLogLevel        = "info"
+
+	// minUpstreamTimeout is the smallest budget the upstream layer can split
+	// into a positive UDP attempt (two thirds) and a TCP retry. Integer
+	// division makes 1ns round to a zero deadline, which fails every query
+	// regardless of upstream health; 2ns is the first value that survives.
+	minUpstreamTimeout = 2 * time.Nanosecond
 )
 
 // parser accumulates only what the configuration file explicitly set, so that
@@ -246,8 +252,12 @@ func (p *parser) parseLine(line string) error {
 		if err != nil {
 			return fmt.Errorf("upstream-timeout: invalid duration %q: %w", fields[1], err)
 		}
-		if d <= 0 {
-			return fmt.Errorf("upstream-timeout: must be positive, got %s", d)
+		if d < minUpstreamTimeout {
+			// The upstream splits this budget into a UDP attempt (two
+			// thirds) and a TCP retry. At 1ns integer division rounds that
+			// share to a zero-length deadline, which fails every query
+			// regardless of upstream health, so no usable value is rejected.
+			return fmt.Errorf("upstream-timeout: must be at least %s, got %s", minUpstreamTimeout, d)
 		}
 		p.cfg.UpstreamTimeout = d
 		p.upstreamTimeoutSet = true
@@ -457,8 +467,8 @@ func (c *Config) Validate() error {
 	if foreign == 0 {
 		return errors.New("config: foreign group has no upstream servers")
 	}
-	if c.UpstreamTimeout <= 0 {
-		return fmt.Errorf("config: upstream-timeout must be positive, got %s", c.UpstreamTimeout)
+	if c.UpstreamTimeout < minUpstreamTimeout {
+		return fmt.Errorf("config: upstream-timeout must be at least %s, got %s", minUpstreamTimeout, c.UpstreamTimeout)
 	}
 	if c.MaxInflight <= 0 {
 		return fmt.Errorf("config: max-inflight must be positive, got %d", c.MaxInflight)

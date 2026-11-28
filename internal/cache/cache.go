@@ -74,18 +74,24 @@ func (c *Cache) Get(key string) (*dns.Msg, bool) {
 	}
 	c.mu.Lock()
 	e, ok := c.lru.Get(key)
-	c.mu.Unlock()
 	if !ok {
+		c.mu.Unlock()
 		return nil, false
 	}
 	now := time.Now()
 	remaining := e.expiresAt.Sub(now)
 	if remaining <= 0 {
-		c.mu.Lock()
-		c.lru.Remove(key)
+		// Remove the entry we actually inspected, not whatever is under the
+		// key now: another goroutine may have Set a fresh entry between the
+		// Get and this line, and removing that one would turn a live entry
+		// into a spurious miss.
+		if current, found := c.lru.Peek(key); found && current == e {
+			c.lru.Remove(key)
+		}
 		c.mu.Unlock()
 		return nil, false
 	}
+	c.mu.Unlock()
 	// Entries are immutable after Set, so the copy and TTL walk can happen
 	// without holding the cache lock.
 	msg := e.msg.Copy()

@@ -152,6 +152,170 @@ func TestHandleCachesAnswerAndSkipsFurtherUpstreamQueries(t *testing.T) {
 	}
 }
 
+// cache-max-ttl bounds the lifetime of a cached entry, but the entry's records
+// keep their upstream TTL. A client that misses the cache therefore receives a
+// TTL far above the configured cap, and one that hits it receives a value that
+// jumps back up on the next miss. The cap must apply to the answer we send.
+func TestHandleCapsClientFacingTTLAtCacheMaxTTL(t *testing.T) {
+	cn, _ := fakeGroup(t, "test.com. 300 IN A 1.1.1.1")
+	foreign, _ := fakeGroup(t, "test.com. 300 IN A 8.8.8.8")
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 60 * time.Second
+
+	for _, resp := range []*dns.Msg{s.Handle(request(dns.TypeA)), s.Handle(request(dns.TypeA))} {
+		a, ok := resp.Answer[0].(*dns.A)
+		if !ok {
+			t.Fatalf("answer = %v, want an A record", resp.Answer)
+		}
+		if a.Hdr.Ttl > 60 {
+			t.Fatalf("client TTL = %d, want at most cache-max-ttl 60", a.Hdr.Ttl)
+		}
+	}
+}
+
+// cache-max-ttl must not shorten a TTL that is already below it, otherwise a
+// short-lived record would be advertised as longer-lived than its zone said.
+func TestHandleNeverRaisesShortTTL(t *testing.T) {
+	cn, _ := fakeGroup(t, "test.com. 30 IN A 1.1.1.1")
+	foreign, _ := fakeGroup(t, "test.com. 30 IN A 8.8.8.8")
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 60 * time.Second
+
+	a := s.Handle(request(dns.TypeA)).Answer[0].(*dns.A)
+	if a.Hdr.Ttl != 30 {
+		t.Fatalf("client TTL = %d, want the upstream 30 left unchanged", a.Hdr.Ttl)
+	}
+}
+
+// cache-max-ttl 0 disables the cache; it must not be read as "advertise every
+// answer as expiring immediately".
+func TestHandleDoesNotZeroTTLWhenCacheDisabled(t *testing.T) {
+	cn, _ := fakeGroup(t, "test.com. 300 IN A 1.1.1.1")
+	foreign, _ := fakeGroup(t, "test.com. 300 IN A 8.8.8.8")
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 0
+
+	a := s.Handle(request(dns.TypeA)).Answer[0].(*dns.A)
+	if a.Hdr.Ttl != 300 {
+		t.Fatalf("client TTL = %d, want the upstream 300 with caching disabled", a.Hdr.Ttl)
+	}
+}
+
+// A sub-second cap would truncate to a zero-second TTL and tell every client to
+// treat the answer as already expired. Cache-max-ttl is parsed as whole seconds
+// from the config file, but Options is a public field, so the conversion must
+// not turn a positive value into zero.
+func TestHandleSubSecondCapDoesNotZeroTTL(t *testing.T) {
+	cn, _ := fakeGroup(t, "test.com. 300 IN A 1.1.1.1")
+	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 500 * time.Millisecond
+
+	a := s.Handle(request(dns.TypeA)).Answer[0].(*dns.A)
+	if a.Hdr.Ttl == 0 {
+		t.Fatalf("client TTL = 0, want a positive value for a positive cap")
+	}
+	if a.Hdr.Ttl > 60 {
+		t.Fatalf("client TTL = %d, want at most 60", a.Hdr.Ttl)
+	}
+}
+
+// RRSIG.OrigTtl is not a cache lifetime: it is the TTL the RRset had when it
+// was signed, and validating resolvers compare it against the RRset's TTL to
+// detect a downgrade. The cap must shorten Hdr.Ttl only; rewriting OrigTtl
+// would invalidate every signature that passes through us.
+func TestHandleCapsTTLWithoutTouchingRRSIGOrigTTL(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 300 IN A 1.1.1.1")
+		sig, _ := dns.NewRR("test.com. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 12345 test.com. AAAA")
+		msg.Answer = []dns.RR{a, sig}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 60 * time.Second
+
+	resp := s.Handle(request(dns.TypeA))
+	var sawSig bool
+	for _, rr := range resp.Answer {
+		sig, ok := rr.(*dns.RRSIG)
+		if !ok {
+			continue
+		}
+		sawSig = true
+		if sig.Hdr.Ttl != 60 {
+			t.Errorf("RRSIG TTL = %d, want it capped to 60", sig.Hdr.Ttl)
+		}
+		if sig.OrigTtl != 300 {
+			t.Errorf("RRSIG OrigTtl = %d, want the signed value 300 left alone", sig.OrigTtl)
+		}
+	}
+	if !sawSig {
+		t.Fatalf("RRSIG did not survive: %v", resp.Answer)
+	}
+}
+
+// RFC 2308 says the negative-caching TTL is the minimum of the SOA record's TTL
+// and its MINIMUM field, and resolvers that follow BIND/Unbound use MINIMUM.
+// Capping only the record TTL therefore leaves the effective negative cache
+// lifetime far above cache-max-ttl: the SOA header says 60 while MINIMUM still
+// says 86400, and the client caches the NXDOMAIN for a day.
+func TestHandleCapsSOAMinimumForNegativeCaching(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test.com. 3600 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 86400")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 60 * time.Second
+
+	resp := s.Handle(request(dns.TypeA))
+	if len(resp.Ns) != 1 {
+		t.Fatalf("authority = %v, want the SOA", resp.Ns)
+	}
+	soa, ok := resp.Ns[0].(*dns.SOA)
+	if !ok {
+		t.Fatalf("authority = %v, want an SOA", resp.Ns)
+	}
+	if soa.Minttl > 60 {
+		t.Fatalf("SOA MINIMUM = %d, want at most 60; the client would negative-cache for %d seconds",
+			soa.Minttl, min(soa.Hdr.Ttl, soa.Minttl))
+	}
+}
+
+// The cap belongs to every section, not just Answer: the authority SOA's TTL
+// drives negative caching at the client, so leaving it uncapped lets a negative
+// answer outlive the policy.
+func TestHandleCapsAuthorityTTLToo(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		soa, _ := dns.NewRR("test.com. 900 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 900")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 60 * time.Second
+
+	resp := s.Handle(request(dns.TypeA))
+	if len(resp.Ns) != 1 {
+		t.Fatalf("authority = %v, want the SOA", resp.Ns)
+	}
+	if ttl := resp.Ns[0].Header().Ttl; ttl > 60 {
+		t.Fatalf("authority TTL = %d, want at most 60", ttl)
+	}
+}
+
 func TestHandlePassesThroughAAAAAndDropIPv6PreservesCNAME(t *testing.T) {
 	answer := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
@@ -232,7 +396,7 @@ func TestBuildResponseAlwaysHasEDNSAndHonorsPackedLimit(t *testing.T) {
 		if size > 0 {
 			req.SetEdns0(size, false)
 		}
-		resp := buildResponse(req, upstreamResp, 0)
+		resp := buildResponse(req, upstreamResp, 0, 0)
 		packed, err := resp.Pack()
 		if err != nil {
 			t.Fatal(err)
@@ -278,6 +442,412 @@ func TestServeStopsOnContextCancel(t *testing.T) {
 		t.Fatal("Serve did not stop after context cancellation")
 	}
 }
+
+// panicWriter stands in for a dns.ResponseWriter whose WriteMsg fails in a way
+// that panics. It exists only to drive serve into the recovery path.
+type panicWriter struct{}
+
+func (panicWriter) LocalAddr() net.Addr  { return &net.UDPAddr{} }
+func (panicWriter) RemoteAddr() net.Addr { return &net.UDPAddr{} }
+func (panicWriter) WriteMsg(*dns.Msg) error {
+	panic("simulated crash inside the DNS write path")
+}
+func (panicWriter) Write([]byte) (int, error) { return 0, nil }
+func (panicWriter) Close() error              { return nil }
+func (panicWriter) TsigStatus() error         { return nil }
+func (panicWriter) TsigTimersOnly(bool)       {}
+func (panicWriter) Hijack()                   {}
+
+// A panic anywhere in the request path must not kill the process. miekg/dns
+// calls Handler.ServeDNS with no recover of its own, so one bug (or one
+// future nil dereference) would otherwise terminate the daemon and every
+// listener with it, including in-flight queries that had nothing to do with
+// the failing one.
+func TestServeRecoversFromHandlerPanic(t *testing.T) {
+	s := New(Options{UpstreamTimeout: time.Second}, nil, nil, nil, nil, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.serve(panicWriter{}, request(dns.TypeA))
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not return after a panic in the write path")
+	}
+}
+
+// A panic while answering one query must leave the daemon able to answer the
+// next one, and the client of the failing query must learn it failed rather
+// than waiting out its own timeout.
+func TestServeAnswersServerFailureAfterPanic(t *testing.T) {
+	var calls atomic.Int32
+	// handle consults the route table after querying, so a panicking accessor
+	// reproduces a nil dereference in the selection path.
+	panicky := func() *chnroute.Set {
+		if calls.Add(1) == 1 {
+			panic("simulated crash while loading the route table")
+		}
+		return nil
+	}
+	s := New(Options{UpstreamTimeout: time.Second}, nil, nil, panicky, nil, nil)
+
+	writer := newRecordingWriter()
+	s.serve(writer, request(dns.TypeA))
+	if writer.msg == nil {
+		t.Fatal("serve wrote no response for the failing query")
+	}
+	if writer.msg.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("rcode = %d, want SERVFAIL", writer.msg.Rcode)
+	}
+
+	// The server must still work afterwards.
+	healthy := newRecordingWriter()
+	s.serve(healthy, request(dns.TypeA))
+	if healthy.msg == nil {
+		t.Fatal("serve stopped answering after one panicking query")
+	}
+}
+
+// gooddns reads at most ednsUDPSize bytes from an upstream. Forwarding the
+// client's own advertisement would let a 50-byte query make every upstream
+// allocate and send up to 64 KiB, which we then truncate to 4096 — paying for
+// the amplification we exist to prevent. The outbound OPT must advertise what
+// this process can actually receive.
+func TestUpstreamOPTIsRewrittenToLocalBufferSize(t *testing.T) {
+	var advertised atomic.Int32
+	advertised.Store(-1)
+	handler := func(req *dns.Msg) *dns.Msg {
+		if opt := req.IsEdns0(); opt != nil {
+			advertised.Store(int32(opt.UDPSize()))
+		}
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{a}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	req := request(dns.TypeA)
+	req.SetEdns0(65535, true)
+	if resp := s.Handle(req); resp == nil {
+		t.Fatal("no response")
+	}
+	got := advertised.Load()
+	if got != ednsUDPSize {
+		t.Fatalf("upstream saw UDP size %d, want %d (the size we can actually read)", got, ednsUDPSize)
+	}
+	// The DO bit must survive the rewrite so signed upstreams still answer.
+}
+
+// RFC 6891 §6.1.1: a message carrying more than one OPT MUST be answered with
+// FORMERR. gooddns reads only the last OPT (req.IsEdns0), so a request whose
+// first OPT carries ECS looks ECS-free to the cache guard while the first OPT
+// still reaches the upstream — a subnet-specific answer cached under a
+// non-ECS key and served to every other client.
+func TestHandleRejectsMultipleOPTRecords(t *testing.T) {
+	cn, cnRequests := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
+	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
+	s := testServer(t, cn, foreign, false)
+
+	req := request(dns.TypeA)
+	optUE := new(dns.OPT)
+	optUE.Hdr.Name = "."
+	optUE.Hdr.Rrtype = dns.TypeOPT
+	optUE.SetUDPSize(4096)
+	subnet := new(dns.EDNS0_SUBNET)
+	subnet.Code = dns.EDNS0SUBNET
+	subnet.Family = 1
+	subnet.SourceNetmask = 24
+	subnet.Address = []byte{203, 0, 113, 0}
+	optUE.Option = append(optUE.Option, subnet)
+	clean := new(dns.OPT)
+	clean.Hdr.Name = "."
+	clean.Hdr.Rrtype = dns.TypeOPT
+	clean.SetUDPSize(4096)
+	req.Extra = []dns.RR{optUE, clean}
+
+	resp := s.Handle(req)
+	if resp.Rcode != dns.RcodeFormatError {
+		t.Fatalf("rcode = %d, want FORMERR for a two-OPT request", resp.Rcode)
+	}
+	if cnRequests.Load() != 0 {
+		t.Fatal("a malformed two-OPT request was forwarded upstream")
+	}
+	if s.cacheLen() != 0 {
+		t.Fatal("a malformed two-OPT request populated the cache")
+	}
+}
+
+// RFC 2308 §8 makes negative caching mandatory for a resolver that caches at
+// all. Without it every NXDOMAIN and NODATA is re-queried against both groups,
+// so a client repeating one missing name multiplies upstream load without
+// limit. The negative TTL comes from the authority SOA: min(record TTL,
+// MINIMUM).
+func TestHandleCachesNegativeAnswer(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test.com. 3600 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 300")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	cn, cnRequests := fakeGroupHandler(t, handler)
+	foreign, foreignRequests := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	first := s.Handle(request(dns.TypeA))
+	second := s.Handle(request(dns.TypeA))
+
+	if first.Rcode != dns.RcodeNameError || second.Rcode != dns.RcodeNameError {
+		t.Fatalf("rcodes = %d/%d, want NXDOMAIN for both", first.Rcode, second.Rcode)
+	}
+	if got := cnRequests.Load(); got != 1 {
+		t.Fatalf("cn queried %d times for one repeated NXDOMAIN, want 1 (negative answer must be cached)", got)
+	}
+	if got := foreignRequests.Load(); got != 1 {
+		t.Fatalf("foreign queried %d times, want 1", got)
+	}
+	if second.Ns == nil {
+		t.Fatal("cached NXDOMAIN lost its authority SOA")
+	}
+}
+
+// A cached negative answer keeps ageing: the SOA TTL the second client sees
+// must not exceed the first's.
+func TestCachedNegativeAnswerAgesTTL(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test.com. 300 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 120")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 60 * time.Second
+
+	first := s.Handle(request(dns.TypeA))
+	second := s.Handle(request(dns.TypeA))
+	firstTTL := first.Ns[0].Header().Ttl
+	secondTTL := second.Ns[0].Header().Ttl
+	if secondTTL > firstTTL {
+		t.Fatalf("cached negative TTL %d exceeds the fresh one %d", secondTTL, firstTTL)
+	}
+}
+
+// A truncated negative answer is not a trustworthy cache entry.
+func TestTruncatedNegativeAnswerNotCached(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		msg.Truncated = true
+		soa, _ := dns.NewRR("test.com. 300 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 300")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	cn, cnRequests := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	s.Handle(request(dns.TypeA))
+	s.Handle(request(dns.TypeA))
+	if got := cnRequests.Load(); got < 2 {
+		t.Fatalf("cn queried %d times, want the truncated answer to be refetched", got)
+	}
+}
+
+// The cn and foreign queries run concurrently. Sharing an EDNS0 option object
+// between them — or with the client's own request — is a data race waiting for
+// the first code that mutates it (padding adjustment, cookie rewriting).
+func TestUpstreamRequestCopiesEDNS0Options(t *testing.T) {
+	req := request(dns.TypeA)
+	req.SetEdns0(65535, true)
+	subnet := new(dns.EDNS0_SUBNET)
+	subnet.Code = dns.EDNS0SUBNET
+	subnet.Family = 1
+	subnet.SourceNetmask = 24
+	subnet.Address = []byte{203, 0, 113, 0}
+	req.IsEdns0().Option = append(req.IsEdns0().Option, subnet)
+	cookie := &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"}
+	req.IsEdns0().Option = append(req.IsEdns0().Option, cookie)
+
+	first := upstreamRequest(req)
+	second := upstreamRequest(req)
+
+	firstOpt, secondOpt, clientOpt := first.IsEdns0(), second.IsEdns0(), req.IsEdns0()
+	if firstOpt == nil || secondOpt == nil {
+		t.Fatal("upstreamRequest dropped EDNS0 entirely")
+	}
+	if len(firstOpt.Option) != 2 {
+		t.Fatalf("outbound options = %v, want ECS and COOKIE", firstOpt.Option)
+	}
+	if firstOpt.Option[0] == secondOpt.Option[0] || firstOpt.Option[0] == clientOpt.Option[0] {
+		t.Fatal("ECS option object is shared between queries or with the client request")
+	}
+	if firstOpt.Option[1] == secondOpt.Option[1] || firstOpt.Option[1] == clientOpt.Option[1] {
+		t.Fatal("COOKIE option object is shared between queries or with the client request")
+	}
+	// The copy must carry the same data, not just a distinct pointer.
+	got, ok := firstOpt.Option[0].(*dns.EDNS0_SUBNET)
+	if !ok || got.SourceNetmask != 24 || !got.Address.Equal(net.IP{203, 0, 113, 0}) {
+		t.Fatalf("copied ECS lost its data: %#v", firstOpt.Option[0])
+	}
+}
+
+// Every EDNS0 option the client sent can change the upstream answer: ECS picks
+// a subnet, DAU/DHU/N3U tell a signed zone which algorithms we understand,
+// COOKIE authenticates us. Rewriting the OPT must change only the buffer size,
+// not silently drop options.
+func TestUpstreamRequestPreservesEveryEDNSOption(t *testing.T) {
+	req := request(dns.TypeA)
+	req.SetEdns0(65535, true)
+	opt := req.IsEdns0()
+	opt.Option = append(opt.Option,
+		&dns.EDNS0_DAU{Code: dns.EDNS0DAU, AlgCode: []uint8{dns.RSASHA256, dns.ECDSAP256SHA256}},
+		&dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"},
+		&dns.EDNS0_SUBNET{
+			Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24,
+			Address: []byte{203, 0, 113, 0},
+		},
+	)
+
+	out := upstreamRequest(req)
+	outOpt := out.IsEdns0()
+	if outOpt == nil {
+		t.Fatal("upstreamRequest dropped EDNS0 entirely")
+	}
+	if got := outOpt.UDPSize(); got != ednsUDPSize {
+		t.Fatalf("outbound UDP size = %d, want %d", got, ednsUDPSize)
+	}
+	seen := make(map[uint16]bool)
+	for _, option := range outOpt.Option {
+		seen[option.Option()] = true
+	}
+	for _, want := range []uint16{dns.EDNS0DAU, dns.EDNS0COOKIE, dns.EDNS0SUBNET} {
+		if !seen[want] {
+			t.Fatalf("EDNS0 option %d was dropped; outbound options = %v", want, outOpt.Option)
+		}
+	}
+	// Data inside an option must survive too, not just its type.
+	for _, option := range outOpt.Option {
+		if dau, ok := option.(*dns.EDNS0_DAU); ok && len(dau.AlgCode) != 2 {
+			t.Fatalf("DAU algorithm list truncated: %v", dau.AlgCode)
+		}
+	}
+}
+
+// The rewrite must not drop the DO bit: a DNSSEC-capable upstream stops sending
+// RRSIGs if the outbound request stops asking for them.
+func TestUpstreamOPTKeepsDOBit(t *testing.T) {
+	var sawDO atomic.Bool
+	handler := func(req *dns.Msg) *dns.Msg {
+		if opt := req.IsEdns0(); opt != nil && opt.Do() {
+			sawDO.Store(true)
+		}
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{a}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	req := request(dns.TypeA)
+	req.SetEdns0(1232, true)
+	s.Handle(req)
+	if !sawDO.Load() {
+		t.Fatal("outbound request lost the DO bit")
+	}
+}
+
+// A request without EDNS0 must not gain an OPT on the way out; some upstreams
+// treat an unexpected OPT as a reason to answer differently.
+func TestUpstreamOPTNotAddedWhenAbsent(t *testing.T) {
+	var sawOPT atomic.Bool
+	handler := func(req *dns.Msg) *dns.Msg {
+		if req.IsEdns0() != nil {
+			sawOPT.Store(true)
+		}
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{a}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	req := request(dns.TypeA) // no SetEdns0
+	s.Handle(req)
+	if sawOPT.Load() {
+		t.Fatal("added an OPT to a request that had none")
+	}
+}
+
+// panicRemoteAddrWriter panics in RemoteAddr, which serve consults before it
+// knows whether the transport is TCP.
+type panicRemoteAddrWriter struct{}
+
+func (panicRemoteAddrWriter) LocalAddr() net.Addr  { return &net.UDPAddr{} }
+func (panicRemoteAddrWriter) RemoteAddr() net.Addr { panic("RemoteAddr panics") }
+func (panicRemoteAddrWriter) WriteMsg(*dns.Msg) error {
+	return nil
+}
+func (panicRemoteAddrWriter) Write(b []byte) (int, error) { return len(b), nil }
+func (panicRemoteAddrWriter) Close() error                { return nil }
+func (panicRemoteAddrWriter) TsigStatus() error           { return nil }
+func (panicRemoteAddrWriter) TsigTimersOnly(bool)         {}
+func (panicRemoteAddrWriter) Hijack()                     {}
+
+// The recovery guard has to cover the whole handler body. Registering it after
+// the transport check leaves a window where a panic still escapes and kills the
+// process — the exact failure the guard exists to prevent.
+func TestServeRecoversFromPanicInRemoteAddr(t *testing.T) {
+	s := New(Options{UpstreamTimeout: time.Second}, nil, nil, nil, nil, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("panic escaped serve(): %v", r)
+			}
+		}()
+		s.serve(panicRemoteAddrWriter{}, request(dns.TypeA))
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not return")
+	}
+}
+
+// recordingWriter captures the message serve writes.
+type recordingWriter struct {
+	msg *dns.Msg
+}
+
+func newRecordingWriter() *recordingWriter           { return &recordingWriter{} }
+func (w *recordingWriter) LocalAddr() net.Addr       { return &net.UDPAddr{} }
+func (w *recordingWriter) RemoteAddr() net.Addr      { return &net.UDPAddr{} }
+func (w *recordingWriter) WriteMsg(m *dns.Msg) error { w.msg = m; return nil }
+func (w *recordingWriter) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+func (w *recordingWriter) Close() error        { return nil }
+func (w *recordingWriter) TsigStatus() error   { return nil }
+func (w *recordingWriter) TsigTimersOnly(bool) {}
+func (w *recordingWriter) Hijack()             {}
 
 func requestForName(name string, qtype uint16) *dns.Msg {
 	msg := new(dns.Msg)
@@ -496,7 +1066,7 @@ func TestBuildResponseRespectsLimitWithoutAnswers(t *testing.T) {
 		}
 		upstreamResp.Ns = append(upstreamResp.Ns, ns)
 	}
-	resp := buildResponse(req, upstreamResp, 0)
+	resp := buildResponse(req, upstreamResp, 0, 0)
 	packed, err := resp.Pack()
 	if err != nil {
 		t.Fatal(err)
@@ -904,9 +1474,14 @@ func TestHandleCapsUDPResponseToAdvertisedSize(t *testing.T) {
 	req.SetEdns0(65535, false)
 
 	first := s.Handle(req)
+	// The outbound OPT now advertises our own 4096-byte receive size, so an
+	// upstream answer larger than that comes back truncated and is retried
+	// over TCP: two upstream requests for one client query.
+	queriesAfterFirst := cnRequests.Load()
 	cached := s.Handle(req)
-	if got := cnRequests.Load(); got != 1 {
-		t.Fatalf("upstream queries = %d, want 1 (second answer must come from the cache)", got)
+	if got := cnRequests.Load(); got != queriesAfterFirst {
+		t.Fatalf("upstream queries = %d after a cache hit, want %d (the second client query must be served from cache)",
+			got, queriesAfterFirst)
 	}
 	for name, resp := range map[string]*dns.Msg{"first": first, "cached": cached} {
 		packed, err := resp.Pack()
@@ -970,7 +1545,7 @@ func TestBuildResponseDropsUpstreamTSIG(t *testing.T) {
 		TimeSigned: 1,
 		Fudge:      300,
 	})
-	resp := buildResponse(req, upstreamResp, 0)
+	resp := buildResponse(req, upstreamResp, 0, 0)
 	for _, rr := range resp.Extra {
 		if rr.Header().Rrtype == dns.TypeTSIG {
 			t.Fatalf("upstream TSIG was copied into the response: %v", rr)
@@ -1071,6 +1646,40 @@ func TestHandleDropsARecordBehindCNAMELoop(t *testing.T) {
 	}
 	if s.cacheLen() != 0 {
 		t.Fatalf("CNAME loop answer was cached")
+	}
+}
+
+// An unspecified address is not a route: 0.0.0.0 is what a blocking resolver
+// returns to mean "there is no address", and writing it into an nftables set
+// would make routing or firewall rules match it as if it were a real foreign
+// destination. selector.ARecords already skips it, so selection and the nft
+// write must agree.
+func TestSplitByChinaSkipsUnspecifiedAddress(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	blocked, _ := dns.NewRR("test.com. 60 IN A 0.0.0.0")
+	real, _ := dns.NewRR("test.com. 60 IN A 8.8.8.8")
+	msg.Answer = []dns.RR{blocked, real}
+
+	cn, foreign := splitByChina(msg, chinaSet(t))
+	if len(cn) != 0 {
+		t.Fatalf("cn = %v, want nothing", cn)
+	}
+	if len(foreign) != 1 || !foreign[0].Equal(net.ParseIP("8.8.8.8")) {
+		t.Fatalf("foreign = %v, want only 8.8.8.8", foreign)
+	}
+}
+
+// A response whose only A record is unspecified must not be written at all.
+func TestSplitByChinaAllUnspecifiedYieldsNothing(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	blocked, _ := dns.NewRR("test.com. 60 IN A 0.0.0.0")
+	msg.Answer = []dns.RR{blocked}
+
+	cn, foreign := splitByChina(msg, chinaSet(t))
+	if len(cn) != 0 || len(foreign) != 0 {
+		t.Fatalf("splitByChina(0.0.0.0) = %v/%v, want no IPs", cn, foreign)
 	}
 }
 
@@ -1255,6 +1864,429 @@ func TestHandleDropsUnrelatedAuthorityRecords(t *testing.T) {
 	}
 	check(s.Handle(request(dns.TypeA)))
 	check(s.Handle(request(dns.TypeA))) // cache hit
+}
+
+// A CNAME owner cannot carry an A record, so sanitizeAResponse drops one when
+// a hostile upstream attaches it. Its RRSIG(A) must go with it: a signature
+// covering an RRset that is not in the answer is a dangling signature that a
+// validating client resolves as bogus, turning a poisoned answer into a
+// resolution failure for a name that was otherwise fine.
+func TestSanitizeDropsRRSIGForDroppedARecord(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	cname, _ := dns.NewRR("test.com. 300 IN CNAME edge.test.com.")
+	smuggled, _ := dns.NewRR("test.com. 300 IN A 203.0.113.9")
+	sig, _ := dns.NewRR("test.com. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 12345 test.com. AAAA")
+	msg.Answer = []dns.RR{cname, smuggled, sig}
+
+	sanitized := sanitizeAResponse(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+	if sanitized == nil {
+		t.Fatalf("sanitize dropped the whole answer")
+	}
+	for _, rr := range sanitized.Answer {
+		if _, isSig := rr.(*dns.RRSIG); isSig {
+			t.Fatalf("dangling RRSIG survived with no RRset to cover: %v", rr)
+		}
+		if _, isA := rr.(*dns.A); isA {
+			t.Fatalf("A record at a CNAME owner survived: %v", rr)
+		}
+	}
+}
+
+// The RRSIG(CNAME) at that owner is legitimate and must survive: its RRset
+// did not get dropped.
+func TestSanitizeKeepsRRSIGForKeptCNAME(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	cname, _ := dns.NewRR("test.com. 300 IN CNAME edge.test.com.")
+	sig, _ := dns.NewRR("test.com. 300 IN RRSIG CNAME 8 2 300 20300101000000 20200101000000 12345 test.com. AAAA")
+	msg.Answer = []dns.RR{cname, sig}
+
+	sanitized := sanitizeAResponse(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+	var sawSig bool
+	for _, rr := range sanitized.Answer {
+		if _, isSig := rr.(*dns.RRSIG); isSig {
+			sawSig = true
+		}
+	}
+	if !sawSig {
+		t.Fatalf("sanitize dropped the RRSIG covering the surviving CNAME: %v", sanitized.Answer)
+	}
+}
+
+// A signature is only meaningful next to the RRset it covers. The CNAME-owner
+// rule covers one way an A record can be dropped; there are others, and a
+// signature left behind by any of them makes a validating client call a good
+// answer bogus. These cases all share one root cause: the Answer filter never
+// checks that the RRset a signature covers actually survived. The Authority
+// filter in sanitizeExtraSections already does this correctly with a
+// present-set pass; the Answer filter must match it.
+func TestSanitizeDropsUnpairedRRSIG(t *testing.T) {
+	sigA := "test.com. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 12345 test.com. AAAA"
+	sigCNAME := "test.com. 300 IN RRSIG CNAME 8 2 300 20300101000000 20200101000000 12345 test.com. AAAA"
+
+	tests := []struct {
+		name   string
+		answer []string
+	}{
+		{
+			// No A record at all, only its signature.
+			name:   "sig without any A record",
+			answer: []string{sigA},
+		},
+		{
+			// The A was dropped for a class mismatch; the signature is INET.
+			name:   "sig for an A dropped over class",
+			answer: []string{sigA},
+		},
+		{
+			// CNAME signature with no CNAME in the answer.
+			name:   "sig without any CNAME record",
+			answer: []string{"test.com. 300 IN A 1.1.1.1", sigCNAME},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("test.com.", dns.TypeA)
+			for _, text := range tc.answer {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			if tc.name == "sig for an A dropped over class" {
+				// Replace the A with one in a different class.
+				msg.Answer = []dns.RR{&dns.A{
+					Hdr: dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeA, Class: dns.ClassCHAOS, Ttl: 300},
+					A:   []byte{1, 1, 1, 1},
+				}}
+				sig, _ := dns.NewRR(sigA)
+				msg.Answer = append(msg.Answer, sig)
+			}
+
+			out := sanitizeAResponse(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+			if out == nil {
+				t.Fatalf("sanitize dropped the whole answer")
+			}
+			for _, rr := range out.Answer {
+				sig, isSig := rr.(*dns.RRSIG)
+				if !isSig {
+					continue
+				}
+				// Every surviving signature must have a covering RRset left.
+				var covered bool
+				for _, other := range out.Answer {
+					if other.Header().Rrtype == sig.TypeCovered &&
+						strings.EqualFold(other.Header().Name, sig.Hdr.Name) {
+						covered = true
+						break
+					}
+				}
+				if !covered {
+					t.Fatalf("RRSIG covering type %d has no RRset left in %v", sig.TypeCovered, out.Answer)
+				}
+			}
+		})
+	}
+}
+
+// dispatchSanitize runs the sanitizer the handler would run for this question
+// type, so a test does not have to know which path a type takes.
+func dispatchSanitize(msg *dns.Msg, question dns.Question) *dns.Msg {
+	if question.Qtype == dns.TypeA && question.Qclass == dns.ClassINET {
+		return sanitizeAResponse(msg, question)
+	}
+	return sanitizePassthroughAnswer(msg, question)
+}
+
+// assertNoOrphanRRSIG checks that every surviving signature has its RRset.
+func assertNoOrphanRRSIG(t *testing.T, msg *dns.Msg) {
+	t.Helper()
+	for _, rr := range msg.Answer {
+		sig, isSig := rr.(*dns.RRSIG)
+		if !isSig {
+			continue
+		}
+		var covered bool
+		for _, other := range msg.Answer {
+			if other.Header().Rrtype == sig.TypeCovered &&
+				strings.EqualFold(other.Header().Name, sig.Hdr.Name) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			t.Fatalf("RRSIG covering type %d has no RRset left in %v", sig.TypeCovered, msg.Answer)
+		}
+	}
+}
+
+// assertKeepsRRSIG fails unless a signature covering rrType at owner survives.
+func assertKeepsRRSIG(t *testing.T, msg *dns.Msg, owner string, rrType uint16) {
+	t.Helper()
+	for _, rr := range msg.Answer {
+		if sig, ok := rr.(*dns.RRSIG); ok &&
+			sig.TypeCovered == rrType && strings.EqualFold(sig.Hdr.Name, owner) {
+			return
+		}
+	}
+	t.Fatalf("RRSIG(%d) at %s was dropped from %v", rrType, owner, msg.Answer)
+}
+
+// DNS allows a signature at the very records the sanitizers are most eager to
+// drop. RRSIG(CNAME) must survive wherever the CNAME survives, and the same
+// pairing rule — a signature lives only if its RRset does — has to hold on
+// both the A path and the passthrough path, at every RCODE.
+func TestSanitizeKeepsRRSIGForSurvivingRRset(t *testing.T) {
+	const (
+		cnameSig = "www.test.com. 300 IN RRSIG CNAME 8 2 300 20300101000000 20200101000000 1 test.com. AAAA"
+		aaaaSig  = "edge.cdn.test. 300 IN RRSIG AAAA 8 2 300 20300101000000 20200101000000 1 cdn.test. AAAA"
+	)
+
+	tests := []struct {
+		name    string
+		qtype   uint16
+		rcode   int
+		answer  []string
+		keepSig []struct {
+			owner string
+			rrtyp uint16
+		}
+	}{
+		{
+			name:   "passthrough keeps CNAME signature",
+			qtype:  dns.TypeAAAA,
+			rcode:  dns.RcodeSuccess,
+			answer: []string{"www.test.com. 300 IN CNAME edge.cdn.test.", cnameSig, "edge.cdn.test. 300 IN AAAA 2001:db8::1", aaaaSig},
+			keepSig: []struct {
+				owner string
+				rrtyp uint16
+			}{{"www.test.com.", dns.TypeCNAME}, {"edge.cdn.test.", dns.TypeAAAA}},
+		},
+		{
+			name:   "A path keeps CNAME signature on NXDOMAIN",
+			qtype:  dns.TypeA,
+			rcode:  dns.RcodeNameError,
+			answer: []string{"www.test.com. 300 IN CNAME missing.test.net.", cnameSig},
+			keepSig: []struct {
+				owner string
+				rrtyp uint16
+			}{{"www.test.com.", dns.TypeCNAME}},
+		},
+		{
+			name:   "passthrough keeps CNAME signature on NXDOMAIN",
+			qtype:  dns.TypeAAAA,
+			rcode:  dns.RcodeNameError,
+			answer: []string{"www.test.com. 300 IN CNAME missing.test.net.", cnameSig},
+			keepSig: []struct {
+				owner string
+				rrtyp uint16
+			}{{"www.test.com.", dns.TypeCNAME}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("www.test.com.", tc.qtype)
+			msg.Rcode = tc.rcode
+			for _, text := range tc.answer {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			out := dispatchSanitize(msg, dns.Question{Name: "www.test.com.", Qtype: tc.qtype, Qclass: dns.ClassINET})
+			if out == nil {
+				t.Fatalf("sanitize dropped the whole answer")
+			}
+			assertNoOrphanRRSIG(t, out)
+			for _, want := range tc.keepSig {
+				assertKeepsRRSIG(t, out, want.owner, want.rrtyp)
+			}
+		})
+	}
+}
+
+// A DNAME above the qname cannot be verified. RFC 6672 puts the DNAME in the
+// zone that owns the ancestor name, but this process has no bailiwick
+// information for an ancestor above the qname's own zone, and without DNSSEC
+// validation there is nothing to check a claimed `com. DNAME attacker.example.`
+// against. Forwarding it hands a downstream cache a rule that redirects every
+// name under that ancestor — the worst possible outcome for a resolver whose
+// job is to detect poisoned answers. Drop DNAME from A/AAAA answers entirely.
+func TestSanitizeDropsDNAMEFromAddressAnswers(t *testing.T) {
+	tests := []struct {
+		name   string
+		qtype  uint16
+		owner  string
+		answer []string
+	}{
+		{
+			name:  "A path, DNAME at com. with matching CNAME",
+			qtype: dns.TypeA,
+			owner: "com.",
+			answer: []string{
+				"com. 300 IN DNAME attacker.example.",
+				"www.victim.com. 300 IN CNAME www.victim.attacker.example.",
+				"www.victim.attacker.example. 60 IN A 1.1.1.1",
+			},
+		},
+		{
+			name:  "A path, DNAME at the root",
+			qtype: dns.TypeA,
+			owner: ".",
+			answer: []string{
+				". 300 IN DNAME attacker.example.",
+				"www.victim.com. 300 IN CNAME www.victim.attacker.example.",
+				"www.victim.attacker.example. 60 IN A 1.1.1.1",
+			},
+		},
+		{
+			name:  "passthrough, DNAME at com.",
+			qtype: dns.TypeAAAA,
+			owner: "com.",
+			answer: []string{
+				"com. 300 IN DNAME attacker.example.",
+				"www.victim.com. 300 IN CNAME www.victim.attacker.example.",
+				"www.victim.attacker.example. 60 IN AAAA 2001:db8::1",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("www.victim.com.", tc.qtype)
+			for _, text := range tc.answer {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			out := dispatchSanitize(msg, dns.Question{Name: "www.victim.com.", Qtype: tc.qtype, Qclass: dns.ClassINET})
+			if out == nil {
+				t.Fatalf("sanitize dropped the whole answer")
+			}
+			for _, rr := range out.Answer {
+				switch record := rr.(type) {
+				case *dns.DNAME:
+					t.Fatalf("unverifiable ancestor DNAME forwarded to the client: %v", record)
+				case *dns.RRSIG:
+					if record.TypeCovered == dns.TypeDNAME {
+						t.Fatalf("RRSIG(DNAME) survived without its DNAME: %v", record)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Dropping DNAME from address answers must not break an explicit DNAME query,
+// where the DNAME RRset is the answer itself.
+func TestSanitizeKeepsDNAMEForDNAMEQuery(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("example.com.", dns.TypeDNAME)
+	for _, text := range []string{
+		"example.com. 300 IN DNAME example.net.",
+		"example.com. 300 IN RRSIG DNAME 8 2 300 20300101000000 20200101000000 1 example.com. AAAA",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+	}
+	out := sanitizePassthroughAnswer(msg, dns.Question{Name: "example.com.", Qtype: dns.TypeDNAME, Qclass: dns.ClassINET})
+	var sawDNAME, sawSig bool
+	for _, rr := range out.Answer {
+		switch record := rr.(type) {
+		case *dns.DNAME:
+			sawDNAME = true
+		case *dns.RRSIG:
+			if record.TypeCovered == dns.TypeDNAME {
+				sawSig = true
+			}
+		}
+	}
+	if !sawDNAME {
+		t.Fatalf("a DNAME query lost its answer: %v", out.Answer)
+	}
+	if !sawSig {
+		t.Fatalf("DNAME query lost its signature: %v", out.Answer)
+	}
+}
+
+// Recognizing a DNAME owner must not widen the set of owners allowed to carry
+// address data. A DNAME owner cannot have other data at the same name (RFC
+// 6672 §2.3), so admitting one by name would let a hostile upstream place a
+// DNAME at a high ancestor — `com.`, even `.` — and smuggle A records for that
+// ancestor, which the client would then treat as authoritative for every name
+// below it.
+func TestSanitizeDNAMEOwnerCannotCarryOtherData(t *testing.T) {
+	tests := []struct {
+		name   string
+		qtype  uint16
+		owner  string
+		answer []string
+	}{
+		{
+			name:  "A path, DNAME at com.",
+			qtype: dns.TypeA,
+			owner: "com.",
+			answer: []string{
+				"com. 300 IN DNAME evil.example.",
+				"com. 300 IN A 203.0.113.66",
+				"test.com. 300 IN A 1.1.1.1",
+			},
+		},
+		{
+			name:  "A path, DNAME at the root",
+			qtype: dns.TypeA,
+			owner: ".",
+			answer: []string{
+				". 300 IN DNAME evil.example.",
+				". 300 IN A 203.0.113.66",
+				"test.com. 300 IN A 1.1.1.1",
+			},
+		},
+		{
+			name:  "passthrough path, DNAME at com.",
+			qtype: dns.TypeAAAA,
+			owner: "com.",
+			answer: []string{
+				"com. 300 IN DNAME evil.example.",
+				"com. 300 IN AAAA 2001:db8::66",
+				"test.com. 300 IN AAAA 2001:db8::1",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("test.com.", tc.qtype)
+			for _, text := range tc.answer {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			out := dispatchSanitize(msg, dns.Question{Name: "test.com.", Qtype: tc.qtype, Qclass: dns.ClassINET})
+			if out == nil {
+				t.Fatalf("sanitize dropped the whole answer")
+			}
+			for _, rr := range out.Answer {
+				hdr := rr.Header()
+				if hdr.Name == tc.owner && hdr.Rrtype != dns.TypeDNAME && hdr.Rrtype != dns.TypeRRSIG {
+					t.Fatalf("smuggled %s record at DNAME owner %s survived: %v", dns.TypeToString[hdr.Rrtype], tc.owner, rr)
+				}
+			}
+		})
+	}
 }
 
 func TestSanitizeKeepsZoneNSECProof(t *testing.T) {
@@ -1517,5 +2549,306 @@ func TestWithinZoneHandlesEscapedDots(t *testing.T) {
 	}
 	if !withinZone(`bar.foo\.test.com.`, `foo\.test.com.`) {
 		t.Fatal("bar.foo\\.test.com. must be inside foo\\.test.com.")
+	}
+}
+
+// A signature filter must not over-drop: an ANY answer keeps a signature per
+// surviving RRset, and a signature in a class other than the question's must
+// not be admitted even when its RRset is present.
+func TestSanitizeRRSIGMatchingIsExact(t *testing.T) {
+	t.Run("ANY keeps a signature per RRset", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("test.com.", dns.TypeANY)
+		for _, text := range []string{
+			"test.com. 300 IN A 1.1.1.1",
+			"test.com. 300 IN AAAA 2001:db8::1",
+			"test.com. 300 IN MX 10 mail.test.com.",
+			"test.com. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 1 test.com. AAAA",
+			"test.com. 300 IN RRSIG MX 8 2 300 20300101000000 20200101000000 1 test.com. AAAA",
+			"test.com. 300 IN RRSIG AAAA 8 2 300 20300101000000 20200101000000 1 test.com. AAAA",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		out := sanitizePassthroughAnswer(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeANY, Qclass: dns.ClassINET})
+		var sigs int
+		for _, rr := range out.Answer {
+			if _, ok := rr.(*dns.RRSIG); ok {
+				sigs++
+			}
+		}
+		if sigs != 3 {
+			t.Fatalf("kept %d of 3 signatures for surviving RRsets: %v", sigs, out.Answer)
+		}
+	})
+
+	t.Run("signature in another class is rejected", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("test.com.", dns.TypeA)
+		a, _ := dns.NewRR("test.com. 300 IN A 1.1.1.1")
+		msg.Answer = append(msg.Answer, a, &dns.RRSIG{
+			Hdr:         dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeRRSIG, Class: dns.ClassCHAOS, Ttl: 300},
+			TypeCovered: dns.TypeA, Algorithm: dns.RSASHA256, Labels: 2, OrigTtl: 300, KeyTag: 1,
+			SignerName: "test.com.", Signature: "AAAA",
+		})
+		out := sanitizeAResponse(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+		for _, rr := range out.Answer {
+			if _, ok := rr.(*dns.RRSIG); ok {
+				t.Fatalf("RRSIG in CHAOS class survived an INET query: %v", rr)
+			}
+		}
+	})
+
+	t.Run("RRset in another class does not cover an INET signature", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("test.com.", dns.TypeA)
+		msg.Answer = append(msg.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeA, Class: dns.ClassCHAOS, Ttl: 300},
+			A:   []byte{1, 1, 1, 1},
+		})
+		sig, _ := dns.NewRR("test.com. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 1 test.com. AAAA")
+		msg.Answer = append(msg.Answer, sig)
+		out := sanitizeAResponse(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+		for _, rr := range out.Answer {
+			if _, ok := rr.(*dns.RRSIG); ok {
+				t.Fatalf("signature admitted for an RRset dropped over class: %v", rr)
+			}
+		}
+	})
+}
+
+// A record with TTL 0 must not be cached at all, and must not fall through to
+// the negative-answer path: choice.TTL is 0 both for "no A records" and for "A
+// records that expire immediately", and only the first should be cached under
+// an SOA-derived lifetime.
+func TestZeroTTLAnswerIsNotCached(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 0 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{a}
+		soa, _ := dns.NewRR("com. 3600 IN SOA ns.com. hostmaster.com. 1 2 3 4 3600")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	cn, cnRequests := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 60 * time.Second
+
+	s.Handle(request(dns.TypeA))
+	s.Handle(request(dns.TypeA))
+	if got := cnRequests.Load(); got != 2 {
+		t.Fatalf("cn queried %d times, want 2: a zero-TTL answer must not be cached", got)
+	}
+}
+
+// The cache-hit path re-runs writeNFT on the cached message. A cached negative
+// answer must not claim an nftables write: splitByChina rejects non-success
+// RCODEs, and a claim would hide the real answer's write for a minute.
+func TestNegativeCacheHitDoesNotWriteNFT(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test.com. 300 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 300")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	writer := nftset.NewWriter(&config.NftSet{Family: "inet", Table: "t", Set: "s"}, nil)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute},
+		cn, foreign, func() *chnroute.Set { return chinaSet(t) }, cache.New(32, time.Minute), writer)
+
+	s.Handle(request(dns.TypeA))
+	s.Handle(request(dns.TypeA)) // cache hit
+	if len(s.nftSeen) != 0 {
+		t.Fatalf("negative answer produced %d nft write claims", len(s.nftSeen))
+	}
+}
+
+// CNAME and DNAME describe how a name was rewritten toward an answer. On a
+// failure RCODE there is no answer for them to lead to, so a failure carrying
+// them is a smuggling attempt: a client or downstream cache that stores answer
+// RRsets despite the RCODE would be poisoned.
+func TestSanitizeDropsAnswerDataOnFailureRcode(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeRefused, dns.RcodeServerFailure, dns.RcodeNotImplemented} {
+		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("test.com.", dns.TypeA)
+			msg.Rcode = rcode
+			for _, text := range []string{
+				". 300 IN DNAME evil.example.",
+				"test.com. 300 IN CNAME evil.example.",
+			} {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			out := sanitizeAResponse(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+			if len(out.Answer) != 0 {
+				t.Fatalf("a %s response carried answer data: %v", dns.RcodeToString[rcode], out.Answer)
+			}
+		})
+	}
+}
+
+// An answer whose only A records are 0.0.0.0 is a blocking answer, not a
+// negative one. Caching it under the authority SOA's lifetime would keep
+// serving it long after its zero TTL said to stop.
+func TestUnspecifiedOnlyAnswerIsNotNegativeCached(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 0 IN A 0.0.0.0")
+		msg.Answer = []dns.RR{a}
+		soa, _ := dns.NewRR("com. 3600 IN SOA ns.com. hostmaster.com. 1 2 3 4 3600")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	cn, cnRequests := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 60 * time.Second
+
+	s.Handle(request(dns.TypeA))
+	s.Handle(request(dns.TypeA))
+	if got := cnRequests.Load(); got != 2 {
+		t.Fatalf("cn queried %d times, want 2: a 0.0.0.0 blocking answer must not be cached", got)
+	}
+}
+
+// A query carries no answer data: Answer and Authority are empty by definition,
+// and Additional holds at most one OPT. Accepting anything else forwards
+// client-chosen records to every upstream (amplification, and an OPT hidden in
+// Answer evades the ECS/cache guard entirely).
+func TestHandleRejectsQueryWithAnswerOrAuthorityData(t *testing.T) {
+	tests := []struct {
+		name   string
+		answer string
+		ns     string
+	}{
+		{name: "TXT in Answer", answer: `evil.example. 60 IN TXT "junk"`},
+		{name: "A in Answer", answer: "evil.example. 60 IN A 203.0.113.9"},
+		{name: "NS in Authority", ns: "evil.example. 60 IN NS ns.evil.example."},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cn, cnRequests := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
+			foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
+			s := testServer(t, cn, foreign, false)
+
+			req := request(dns.TypeA)
+			text := tc.answer
+			if text == "" {
+				text = tc.ns
+			}
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			if tc.answer != "" {
+				req.Answer = []dns.RR{rr}
+			} else {
+				req.Ns = []dns.RR{rr}
+			}
+
+			resp := s.Handle(req)
+			if resp.Rcode != dns.RcodeFormatError {
+				t.Fatalf("rcode = %d, want FORMERR", resp.Rcode)
+			}
+			if cnRequests.Load() != 0 {
+				t.Fatal("a query carrying answer data was forwarded upstream")
+			}
+		})
+	}
+}
+
+// An OPT anywhere but Additional is malformed, and a second OPT hidden in
+// Answer would carry ECS past the cache guard.
+func TestHandleRejectsOPTOutsideExtra(t *testing.T) {
+	cn, cnRequests := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
+	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
+	s := testServer(t, cn, foreign, false)
+
+	req := request(dns.TypeA)
+	clean := new(dns.OPT)
+	clean.Hdr.Name = "."
+	clean.Hdr.Rrtype = dns.TypeOPT
+	clean.SetUDPSize(4096)
+	req.Extra = []dns.RR{clean}
+
+	hidden := new(dns.OPT)
+	hidden.Hdr.Name = "."
+	hidden.Hdr.Rrtype = dns.TypeOPT
+	hidden.SetUDPSize(4096)
+	subnet := new(dns.EDNS0_SUBNET)
+	subnet.Code = dns.EDNS0SUBNET
+	subnet.Family = 1
+	subnet.SourceNetmask = 24
+	subnet.Address = []byte{203, 0, 113, 0}
+	hidden.Option = append(hidden.Option, subnet)
+	req.Answer = []dns.RR{hidden}
+
+	resp := s.Handle(req)
+	if resp.Rcode != dns.RcodeFormatError {
+		t.Fatalf("rcode = %d, want FORMERR for an OPT in the Answer section", resp.Rcode)
+	}
+	if cnRequests.Load() != 0 {
+		t.Fatal("a query with an OPT in Answer was forwarded upstream")
+	}
+}
+
+// Dropping the signature for a rewritten HTTPS RRset must not remove the
+// signature of an untouched HTTPS RRset at another owner: that record is still
+// valid and still needs its signature.
+func TestDropIPv6KeepsRRSIGOfUnmodifiedHTTPS(t *testing.T) {
+	hinted := &dns.HTTPS{SVCB: dns.SVCB{
+		Hdr:   dns.RR_Header{Name: "hinted.test.com.", Rrtype: dns.TypeHTTPS, Class: dns.ClassINET, Ttl: 60},
+		Value: []dns.SVCBKeyValue{&dns.SVCBIPv6Hint{Hint: []net.IP{net.ParseIP("2001:db8::1")}}},
+	}}
+	clean := &dns.HTTPS{SVCB: dns.SVCB{
+		Hdr:   dns.RR_Header{Name: "clean.test.com.", Rrtype: dns.TypeHTTPS, Class: dns.ClassINET, Ttl: 60},
+		Value: []dns.SVCBKeyValue{&dns.SVCBIPv4Hint{Hint: []net.IP{net.ParseIP("1.1.1.1")}}},
+	}}
+	records := []dns.RR{hinted, clean}
+
+	sigFor := func(owner string) *dns.RRSIG {
+		return &dns.RRSIG{
+			Hdr:         dns.RR_Header{Name: owner, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 60},
+			TypeCovered: dns.TypeHTTPS, Algorithm: dns.RSASHA256, Labels: 3, OrigTtl: 60, KeyTag: 1,
+			SignerName: "test.com.", Signature: "AAAA",
+		}
+	}
+	records = append(records, sigFor("hinted.test.com."), sigFor("clean.test.com."))
+
+	filtered, changed := filterIPv6Records(records)
+	if !changed {
+		t.Fatal("no change reported for a record carrying an ipv6hint")
+	}
+	var hintedSig, cleanSig bool
+	for _, rr := range filtered {
+		sig, ok := rr.(*dns.RRSIG)
+		if !ok {
+			continue
+		}
+		switch sig.Hdr.Name {
+		case "hinted.test.com.":
+			hintedSig = true
+		case "clean.test.com.":
+			cleanSig = true
+		}
+	}
+	if hintedSig {
+		t.Error("the signature of the rewritten RRset survived")
+	}
+	if !cleanSig {
+		t.Error("the signature of an untouched RRset was dropped")
 	}
 }

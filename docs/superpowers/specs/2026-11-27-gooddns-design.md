@@ -192,7 +192,7 @@ log-level info
 | `chnroute-refresh <duration>` | 后台刷新间隔，缺省 `24h` |
 | `cache-size <n>` | 缓存条目上限，缺省 `4096`；`0` 禁用缓存 |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限，缺省 `600` |
-| `upstream-timeout <duration>` | 单个上游查询超时，缺省 `2s`，必须为正 |
+| `upstream-timeout <duration>` | 单个上游查询超时，缺省 `2s`，必须 ≥ `2ns`（`1ns` 时 UDP 的 2/3 预算整数除法取整为零，所有查询必然失败） |
 | `max-inflight <n>` | 同时处理的客户端查询上限，缺省 `256`（每个查询会向上游组并发发起查询）；达到上限后新查询直接返回 SERVFAIL |
 | `drop-ipv6 <yes\|no>` | 是否丢弃 AAAA 记录，缺省 `no`（透传）。设为 `yes` 时只返回 A 记录的结果 |
 | `log-level <debug\|info\|warn\|error>` | 日志级别，缺省 `info` |
@@ -314,7 +314,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 **边界情况：**
 
 - 应答含 CNAME 链：A 记录可能出现在 CNAME 之后。只取应答 A 记录区段（Answer 区）中 type=A 的记录，CNAME 不影响判定。
-- 应答含多条 A 记录且部分为 0.0.0.0：视为无效 IP，跳过判定；若跳过导致 A 记录为空，则该应答视为「无可用 A 记录」。
+- 应答含多条 A 记录且部分为 0.0.0.0：视为无效 IP，跳过判定；若跳过导致 A 记录为空，则该应答视为「无可用 A 记录」。`0.0.0.0` 同样**不写入 nft set**：它是「无地址」的标记而非目的地，写入后会让分流与防火墙规则把它当真实地外部地址匹配。判定与写入必须使用同一套过滤规则。
 - TTL 取值：cn 与 foreign 都成功时取 `min`；只有一个成功时取该成功的 TTL。
 
 **`cn` 应答不含 A 记录**（例如只有 CNAME 或空应答）：视为 cn 失败，走 foreign 路径。
@@ -360,6 +360,8 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **TTL**：取自上游应答，受 `cache-max-ttl` 上限约束。`0` 表示不缓存（应答中 TTL=0 的记录不缓存）。
 
+该上限同时作用于**回给客户端的应答**（Answer/Authority/Additional 三段，OPT 除外）：只限缓存寿命而不限应答 TTL 时，未命中缓存的那一次查询会把上游原始 TTL（例如 300 秒）交给客户端，使客户端缓存时间超过本进程允许的时限，命中与未命中看到的 TTL 也会跳变。截断只降不升，低于上限的 TTL 保持原值。`cache-max-ttl 0` 仅关闭缓存，不把应答 TTL 归零。
+
 **淘汰**：条目数超 `cache-size` 时按 LRU 淘汰。`cache-size` 为 0 时禁用缓存。
 
 **体积上限**：单条应答超过 8 KiB（按**未压缩**线格式计算）时**不缓存**（仍正常返回）。`cache-size` 只限制条目数；若攻击者控制权威区返回上千条 A 记录，每条几十 KiB，按条目计数会让默认 4096 条缓存膨胀到数百 MiB，构成远程内存耗尽。超过上限的应答照常应答（必要时按 UDP 上限截断），只是不进入缓存。
@@ -377,6 +379,8 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 **处理流程**（见 2.3 数据流）。
 
 **EDNS0**：**始终**在应答中附带 OPT 记录，UDP 缓冲大小 4096，并回显请求的 DO 位（RFC 3225）。原因见 3.8「UDP 截断」——这不是可选特性，而是避免响应过大时客户端直接收包失败的必要条件。客户端请求里带的 ECS 等子选项原样透传给上游。
+
+**panic 隔离**：`miekg/dns` 调用 `Handler.ServeDNS` 时**不做 recover**，处理函数里任何一处 panic 都会终止整个进程，连同所有监听器与其他在途查询。因此每个请求的处理入口都带 `recover`：捕获后记录 panic 值与堆栈，并向该客户端返回 SERVFAIL，进程继续服务后续请求。发送 SERVFAIL 这一步本身也用 `recover` 包裹——否则一个已经断开的连接会让兜底路径二次 panic，正好绕过防护。一次 panic 只会影响触发它的那一个查询。
 
 **AAAA 查询**：按 qtype 分发到 A / 非 A 两条路径。非 A 路径的行为由 `drop-ipv6` 指令决定：
 
@@ -450,7 +454,7 @@ resp.Truncate(size)               // 置 TC 位并裁剪记录
 
 **实现策略**：
 
-- 始终在应答中附带 OPT，UDP size = 4096（客户端即使不广告也能收下完整应答）
+- 始终在应答中附带 OPT，UDP size = 4096（客户端即使不广告也能收下完整应答）。这是对 RFC 6891 §7「应答方不得对无 OPT 的请求附 OPT」的**有意偏离**：该条款的前提是应答方能按客户端的真实能力作答，而实测表明不附 OPT 时客户端按 512 字节收包，遇到多 A 记录的域名直接失败（见上文实测）。附 OPT 让客户端能收下完整应答，且因为截断预算仍是 `min(客户端广告, 4096)`，并未扩大反射面
 - 截断前**先剥离 OPT**：`resp.IsEdns0()` 取出并从 `resp.Extra` 中移除
 - 对剩余部分调用 `resp.Truncate(size)`
 - 把 OPT 放回 `resp.Extra`

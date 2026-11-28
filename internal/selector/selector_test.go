@@ -218,6 +218,41 @@ func TestMinTTLIgnoresNonAnswerSections(t *testing.T) {
 	}
 }
 
+// A truncated message is an incomplete one: it may be missing the very records
+// the policy has to inspect. Selecting it over a complete answer hands the
+// client TC=1 and a retry when a usable answer was already in hand.
+func TestSelectIgnoresTruncatedAnswer(t *testing.T) {
+	cn := msgWithA("1.1.1.1")
+	cn.Truncated = true
+	foreign := msgWithA("8.8.8.8")
+
+	choice := Select(cn, foreign, testChinaSet(t))
+	if choice.Response == nil {
+		t.Fatal("no response selected")
+	}
+	if choice.Response.Truncated {
+		t.Fatalf("selected the truncated answer (source %s)", choice.Source)
+	}
+}
+
+// When no complete answer exists, TC=1 is the honest reply: the client retries
+// over TCP. Discarding the only answers available would turn a large-but-real
+// answer into SERVFAIL.
+func TestSelectKeepsTruncationWhenNoCompleteAnswerExists(t *testing.T) {
+	cn := msgWithA("1.1.1.1")
+	cn.Truncated = true
+	foreign := msgWithA("8.8.8.8")
+	foreign.Truncated = true
+
+	choice := Select(cn, foreign, testChinaSet(t))
+	if choice.Response == nil {
+		t.Fatal("dropped both truncated answers; the client cannot learn to retry over TCP")
+	}
+	if !choice.Response.Truncated {
+		t.Fatal("selected answer lost its TC bit")
+	}
+}
+
 func TestSelectFallsBackToNegativeAnswers(t *testing.T) {
 	nxdomain := new(dns.Msg)
 	nxdomain.SetQuestion("missing.example.", dns.TypeA)
@@ -261,5 +296,115 @@ func TestARecordsIgnoresNegativeResponse(t *testing.T) {
 	msg.Rcode = dns.RcodeNameError
 	if ips := ARecords(msg); len(ips) != 0 {
 		t.Fatalf("ARecords(NXDOMAIN) = %v, want none", ips)
+	}
+}
+
+// NegativeTTL follows RFC 2308 §5: min(SOA record TTL, SOA MINIMUM), and only
+// for RCODEs that describe the name rather than a transient failure. Caching a
+// SERVFAIL or REFUSED would turn a moment's outage into a lasting one.
+func TestNegativeTTL(t *testing.T) {
+	negative := func(rcode int, soaTTL, minttl uint32) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion("x.example.", dns.TypeA)
+		m.Rcode = rcode
+		m.Ns = []dns.RR{&dns.SOA{
+			Hdr: dns.RR_Header{Name: "example.", Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: soaTTL},
+			Ns:  "ns.example.", Mbox: "h.example.", Serial: 1, Refresh: 2, Retry: 3, Expire: 4, Minttl: minttl,
+		}}
+		return m
+	}
+	tests := []struct {
+		name string
+		msg  *dns.Msg
+		want time.Duration
+	}{
+		{"NXDOMAIN, MINIMUM below record TTL", negative(dns.RcodeNameError, 3600, 60), 60 * time.Second},
+		{"NXDOMAIN, record TTL below MINIMUM", negative(dns.RcodeNameError, 60, 3600), 60 * time.Second},
+		{"NODATA", negative(dns.RcodeSuccess, 300, 300), 300 * time.Second},
+		{"SERVFAIL is not a negative answer", negative(dns.RcodeServerFailure, 300, 300), 0},
+		{"REFUSED is not a negative answer", negative(dns.RcodeRefused, 300, 300), 0},
+		{"MINIMUM zero", negative(dns.RcodeNameError, 300, 0), 0},
+		{"no authority section", func() *dns.Msg {
+			m := new(dns.Msg)
+			m.SetQuestion("x.example.", dns.TypeA)
+			m.Rcode = dns.RcodeNameError
+			return m
+		}(), 0},
+		{"truncated", func() *dns.Msg {
+			m := negative(dns.RcodeNameError, 300, 300)
+			m.Truncated = true
+			return m
+		}(), 0},
+		{"nil", nil, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NegativeTTL(tc.msg); got != tc.want {
+				t.Fatalf("NegativeTTL = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A truncated answer should only lose to a complete one. When the other group
+// failed outright, the truncated answer is all that exists: forwarding TC lets
+// the client retry over TCP, while dropping it turns a resolvable name into
+// SERVFAIL.
+func TestSelectKeepsTruncatedAnswerWhenOtherGroupFailed(t *testing.T) {
+	truncatedWithA := func(ip string) *dns.Msg {
+		m := msgWithA(ip)
+		m.Truncated = true
+		return m
+	}
+
+	choice := Select(truncatedWithA("1.1.1.1"), nil, testChinaSet(t))
+	if choice.Response == nil {
+		t.Fatal("discarded the only available answer because the foreign group failed")
+	}
+	if !choice.Response.Truncated {
+		t.Fatal("kept answer lost its TC bit")
+	}
+
+	choice = Select(nil, truncatedWithA("8.8.8.8"), testChinaSet(t))
+	if choice.Response == nil {
+		t.Fatal("discarded the only available answer because the cn group failed")
+	}
+}
+
+// Demoting a truncated group to nil must leave every subsequent path nil-safe,
+// including the negative-answer fallback and the TTL derivation.
+func TestSelectTruncationIsNilSafe(t *testing.T) {
+	truncated := func(ips ...string) *dns.Msg {
+		m := msgWithA(ips...)
+		m.Truncated = true
+		return m
+	}
+	negative := func() *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion("x.example.", dns.TypeA)
+		m.Rcode = dns.RcodeNameError
+		return m
+	}
+	tests := []struct {
+		name        string
+		cn, foreign *dns.Msg
+	}{
+		{"cn truncated, foreign complete", truncated("1.1.1.1"), msgWithA("8.8.8.8")},
+		{"foreign truncated, cn complete", msgWithA("1.1.1.1"), truncated("8.8.8.8")},
+		{"both truncated", truncated("1.1.1.1"), truncated("8.8.8.8")},
+		{"both nil", nil, nil},
+		{"cn truncated, foreign nil", truncated("1.1.1.1"), nil},
+		{"cn nil, foreign truncated", nil, truncated("8.8.8.8")},
+		{"cn negative, foreign nil", negative(), nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("Select panicked: %v", r)
+				}
+			}()
+			Select(tc.cn, tc.foreign, testChinaSet(t))
+		})
 	}
 }

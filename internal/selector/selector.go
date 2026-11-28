@@ -34,7 +34,24 @@ func ARecords(msg *dns.Msg) []net.IP {
 	return ips
 }
 
+// truncated reports whether msg cannot be trusted for selection. A truncated
+// answer is incomplete: it may be missing records the policy has to inspect, so
+// it is treated like a failed group rather than a candidate.
+func truncated(msg *dns.Msg) bool { return msg != nil && msg.Truncated }
+
 func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
+	// A truncated answer must lose to a complete one. But a complete answer is
+	// the only thing worth losing to: when the other group failed outright, or
+	// is truncated too, forwarding TC=1 is the honest reply — the client
+	// retries over TCP, while dropping the only answer available turns a
+	// resolvable name into SERVFAIL.
+	complete := func(m *dns.Msg) bool { return m != nil && !m.Truncated }
+	switch {
+	case truncated(cn) && complete(foreign):
+		cn = nil
+	case truncated(foreign) && complete(cn):
+		foreign = nil
+	}
 	cnIPs, foreignIPs := ARecords(cn), ARecords(foreign)
 	allChina := len(cnIPs) > 0
 	for _, ip := range cnIPs {
@@ -99,6 +116,32 @@ func responseTTL(cnIPs, foreignIPs []net.IP, cn, foreign *dns.Msg) time.Duration
 	default:
 		return 0
 	}
+}
+
+// NegativeTTL returns how long a negative answer may be cached, following RFC
+// 2308 §5: the TTL of the authority SOA, capped by its MINIMUM field. A message
+// without an SOA yields 0, which the caller reads as "do not cache".
+//
+// Negative caching is not optional for a resolver that caches at all (RFC 2308
+// §8). Without it every NXDOMAIN or NODATA is re-queried against both upstream
+// groups, so a client repeating one missing name multiplies upstream load
+// without bound.
+func NegativeTTL(msg *dns.Msg) time.Duration {
+	if msg == nil || msg.Truncated || msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+		return 0
+	}
+	// Only NOERROR (NODATA) and NXDOMAIN are cacheable negatives. SERVFAIL and
+	// REFUSED describe this moment's failure, not the name's existence, and
+	// caching them would turn a transient outage into a lasting one.
+	for _, rr := range msg.Ns {
+		soa, isSOA := rr.(*dns.SOA)
+		if !isSOA {
+			continue
+		}
+		ttl := min(soa.Hdr.Ttl, soa.Minttl)
+		return time.Duration(ttl) * time.Second
+	}
+	return 0
 }
 
 func minTTL(msg *dns.Msg) time.Duration {

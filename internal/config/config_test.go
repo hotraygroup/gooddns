@@ -197,6 +197,42 @@ func TestValidateRequiresBothGroups(t *testing.T) {
 	}
 }
 
+// upstream-timeout is split into a UDP attempt and a TCP retry, with the UDP
+// attempt getting two thirds of the budget. A timeout below 3ns makes that
+// split round to a zero-length deadline, so every query fails at the UDP step
+// no matter how healthy the upstream is. Such a value can never work, so
+// reject it at parse time instead of letting it silently disable resolution.
+func TestParseRejectsUpstreamTimeoutBelowUDPBudget(t *testing.T) {
+	for _, in := range []string{"upstream-timeout 1ns\n"} {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("Parse(%q) accepted a timeout with no usable UDP budget", strings.TrimSpace(in))
+		}
+	}
+	for _, in := range []string{"upstream-timeout 2ns\n", "upstream-timeout 3ns\n", "upstream-timeout 1ms\n"} {
+		if _, err := Parse(strings.NewReader(in)); err != nil {
+			t.Errorf("Parse(%q) rejected a usable timeout: %v", strings.TrimSpace(in), err)
+		}
+	}
+}
+
+// Validate is a second entry point: main can build a Config without going
+// through Parse, so the same floor has to be enforced there.
+func TestValidateRejectsUpstreamTimeoutBelowUDPBudget(t *testing.T) {
+	c := &Config{
+		Upstreams:       []Upstream{{Addr: "223.5.5.5:53", Group: GroupCN}, {Addr: "8.8.8.8:53", Group: GroupForeign}},
+		UpstreamTimeout: 1 * time.Nanosecond,
+		MaxInflight:     16,
+		ChnrouteRefresh: time.Hour,
+	}
+	if err := c.Validate(); err == nil {
+		t.Error("Validate accepted a timeout with no usable UDP budget")
+	}
+	c.UpstreamTimeout = 2 * time.Nanosecond
+	if err := c.Validate(); err != nil {
+		t.Errorf("Validate rejected a usable timeout: %v", err)
+	}
+}
+
 func TestParseExplicitZeroOverridesDefault(t *testing.T) {
 	c, err := Parse(strings.NewReader("cache-size 0\ncache-max-ttl 0\n"))
 	if err != nil {

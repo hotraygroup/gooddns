@@ -42,16 +42,36 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	ch := make(chan result, len(g.addrs))
 	for _, addr := range g.addrs {
 		go func(a string) {
+			// A panic here must not terminate the process: it runs on a
+			// goroutine no caller can recover. Report it as this upstream's
+			// failure instead. The send must happen on every path — Query
+			// receives len(g.addrs) results, so a goroutine that returns
+			// without sending would hang the caller.
+			//
+			// No test covers the panic branch: the reachable panic sites are
+			// inside dns.Client and crypto/rand, which a test cannot inject.
+			// TestQueryNeverHangsOnCancelledContext covers the send path.
+			var r *dns.Msg
+			var e error
+			defer func() {
+				if panicValue := recover(); panicValue != nil {
+					e = fmt.Errorf("upstream %s panicked: %v", a, panicValue)
+					r = nil
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case ch <- result{msg: r, err: e}:
+				case <-ctx.Done():
+				}
+			}()
 			m := msg.Copy()
 			// Do not forward the client's transaction ID: doing so would leave
 			// only the ephemeral source port to defend against off-path
 			// forged replies. validateResponse checks the random ID.
 			m.Id = dns.Id()
-			r, e := g.queryOne(ctx, a, m)
-			if ctx.Err() != nil {
-				return
-			}
-			ch <- result{msg: r, err: e}
+			r, e = g.queryOne(ctx, a, m)
 		}(addr)
 	}
 	errs := make([]error, 0, len(g.addrs))

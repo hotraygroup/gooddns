@@ -339,3 +339,36 @@ func TestGroupReturnsProtocolErrorWhenAllUpstreamsRefuse(t *testing.T) {
 		t.Fatalf("Rcode = %s, want REFUSED", dns.RcodeToString[resp.Rcode])
 	}
 }
+
+// Query receives exactly len(addrs) results. A worker that returns without
+// sending — whether it panicked or noticed cancellation — must not hang the
+// caller, and an already-cancelled context must not deadlock on the send.
+func TestQueryNeverHangsOnCancelledContext(t *testing.T) {
+	// An address that will never answer, so both workers are inside queryOne
+	// when the context is cancelled.
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(200 * time.Millisecond)
+	})
+	g := NewGroup([]string{addr, addr}, time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = g.Query(ctx, requestFor("slow.test.", dns.TypeA))
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Query hung after cancellation")
+	}
+}
+
+func requestFor(name string, qtype uint16) *dns.Msg {
+	msg := new(dns.Msg)
+	msg.SetQuestion(name, qtype)
+	return msg
+}
