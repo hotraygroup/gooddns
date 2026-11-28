@@ -1657,3 +1657,74 @@ func TestUsableResponseRejectsExtendedErrors(t *testing.T) {
 		}
 	}
 }
+
+// `structurallyValid` decides only whether a reply is well formed: the rcode
+// is `usableResponse`'s job, and both feed different decisions. A legitimate
+// reply of any rcode must pass the structural test, or the ranking would throw
+// away replies it needs to rank.
+func TestStructurallyValidJudgesShapeOnly(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("WWW.Test.COM.", dns.TypeA)
+
+	legitimate := map[string]func() *dns.Msg{
+		"plain A": func() *dns.Msg {
+			m := new(dns.Msg)
+			m.SetReply(req)
+			rr, _ := dns.NewRR("www.test.com. 60 IN A 1.1.1.1")
+			m.Answer = []dns.RR{rr}
+			return m
+		},
+		"empty NOERROR": func() *dns.Msg { m := new(dns.Msg); m.SetReply(req); return m },
+		"NXDOMAIN with SOA": func() *dns.Msg {
+			m := new(dns.Msg)
+			m.SetReply(req)
+			m.Rcode = dns.RcodeNameError
+			soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60")
+			m.Ns = []dns.RR{soa}
+			return m
+		},
+		"CNAME chain": func() *dns.Msg {
+			m := new(dns.Msg)
+			m.SetReply(req)
+			c, _ := dns.NewRR("www.test.com. 60 IN CNAME a.test.")
+			a, _ := dns.NewRR("a.test. 60 IN A 1.1.1.1")
+			m.Answer = []dns.RR{c, a}
+			return m
+		},
+		"truncated": func() *dns.Msg { m := new(dns.Msg); m.SetReply(req); m.Truncated = true; return m },
+		"REFUSED":   func() *dns.Msg { m := new(dns.Msg); m.SetReply(req); m.Rcode = dns.RcodeRefused; return m },
+		"SERVFAIL":  func() *dns.Msg { m := new(dns.Msg); m.SetReply(req); m.Rcode = dns.RcodeServerFailure; return m },
+	}
+	for name, build := range legitimate {
+		if !structurallyValid(build(), req) {
+			t.Errorf("a legitimate %s reply was rejected", name)
+		}
+	}
+
+	malformed := map[string]func() *dns.Msg{
+		"conflicting CNAMEs": func() *dns.Msg {
+			m := new(dns.Msg)
+			m.SetReply(req)
+			for _, target := range []string{"a.test.", "b.test."} {
+				c, _ := dns.NewRR("www.test.com. 60 IN CNAME " + target)
+				m.Answer = append(m.Answer, c)
+			}
+			return m
+		},
+		"CNAME loop": func() *dns.Msg {
+			m := new(dns.Msg)
+			m.SetReply(req)
+			c1, _ := dns.NewRR("www.test.com. 60 IN CNAME loop.test.")
+			c2, _ := dns.NewRR("loop.test. 60 IN CNAME www.test.com.")
+			m.Answer = []dns.RR{c1, c2}
+			return m
+		},
+		"nil":   func() *dns.Msg { return nil },
+		"query": func() *dns.Msg { m := new(dns.Msg); m.SetQuestion("www.test.com.", dns.TypeA); return m },
+	}
+	for name, build := range malformed {
+		if structurallyValid(build(), req) {
+			t.Errorf("a malformed %s reply was accepted", name)
+		}
+	}
+}
