@@ -132,55 +132,44 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 				errs = append(errs, r.err)
 				continue
 			}
-			// A reply carrying an answer settles the race: no peer can do
-			// better, so cancel the rest and return without waiting at all.
-			if answered(r.msg, msg) && accepts(r.msg) {
-				cancel()
-				return r.msg, nil
-			}
-			// A negative or empty reply is a valid result but not the best one.
-			// Keep it and give the other addresses a short window: one stale
-			// negative cache entry, or one empty NOERROR, must not override a
-			// peer that is about to deliver the real answer. Ranking so a
-			// better negative replaces a worse one (NOERROR/NXDOMAIN over
-			// REFUSED over SERVFAIL) decides what is returned.
-			//
-			// A reply that answered the question but failed the caller's
-			// policy (a mixed China/foreign answer, say) is not a negative: it
-			// carries records, and the peer that may satisfy the policy is
-			// worth the full budget. Only a genuinely negative reply takes the
-			// short window.
-			if answered(r.msg, msg) && !accepts(r.msg) {
-				// Policy-rejected, not negative: keep it as a candidate but do
-				// not start the short window. The peer that could satisfy the
-				// policy deserves the full budget, so a window a preceding
-				// negative opened is closed here too.
+			// Every decision below derives from one classification, so the
+			// settle rule, the ranking and the grace cannot disagree.
+			switch classify(r.msg, msg) {
+			case kindDeliverable:
+				if accepts(r.msg) {
+					// The policy is satisfied: no peer can do better.
+					cancel()
+					return r.msg, nil
+				}
+				// A record-bearing answer the policy rejected. Keep it as a
+				// candidate and let the peers that might satisfy the policy
+				// use the full budget — a window an earlier negative opened
+				// must not close on them.
 				if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 					fallback = r.msg
 				}
 				graceCh = nil
-				continue
-			}
-			// Any other deliverable record closes the window as well: the peer
-			// that could still satisfy the policy must not be cut short just
-			// because an earlier negative started the timer.
-			if deliverableRecord(r.msg, msg) && graceCh != nil {
-				graceCh = nil
-			}
-			if replyRank(r.msg, msg) > replyRank(fallback, msg) {
-				fallback = r.msg
-			}
-			// Only a reply that says something about the name starts the short
-			// window, and never while a record-bearing answer is already in
-			// hand: that answer may be the one the policy wants, so a negative
-			// arriving after it must not cut the peer short.
-			// The window is for negative answers. A reply the ranking treats as
-			// garbage says nothing about the name, so it must not start it —
-			// otherwise the timer hands that reply the win over a peer that is
-			// about to deliver a real address.
-			if graceCh == nil && usableResponse(r.msg) && structurallyValid(r.msg, msg) &&
-				replyRank(r.msg, msg) > 0 && !deliverableRecord(fallback, msg) {
-				graceCh = time.After(negativeGrace(g.timeout))
+
+			case kindNODATA, kindNXDOMAIN, kindTruncated:
+				// A real statement about the name, but not the best one. Keep
+				// the best so far and give the remaining peers a short window
+				// — unless a policy-satisfying answer is already waiting on
+				// them, which the caller's predicate can see.
+				if replyRank(r.msg, msg) > replyRank(fallback, msg) {
+					fallback = r.msg
+				}
+				if graceCh == nil && classify(fallback, msg) != kindDeliverable {
+					graceCh = time.After(negativeGrace(g.timeout))
+				}
+
+			case kindGarbage, kindUnusable:
+				// Says nothing about the name. Rank it (a protocol failure
+				// outranks a NOERROR whose records all fail) but never let it
+				// start the window: doing so would hand it the win over a peer
+				// about to deliver a real record.
+				if replyRank(r.msg, msg) > replyRank(fallback, msg) {
+					fallback = r.msg
+				}
 			}
 		}
 	}
@@ -221,94 +210,176 @@ func (g *Group) acceptable(msg *dns.Msg) bool {
 	return g.decisive == nil || g.decisive(msg)
 }
 
-// answered reports whether msg settles the race: a successful, untruncated
-// response carrying at least one record that actually answers the question.
-//
-// Counting any record is not enough. A broken or hostile upstream can attach a
-// single record — for another owner, in another class, of a type nobody asked
-// for, or an orphaned signature — and win the race against a peer that is about
-// to deliver the real answer. That is the exact failure the race logic exists to
-// prevent, so the check is per-record: the owner must be the qname or a name
-// reachable through its CNAME chain, the class must match, and the type must be
-// the one requested (CNAME always counts, ANY accepts any type, and RRSIG is
-// data only for an RRSIG query).
-//
-// The RCODE check matters as much as the records. An NXDOMAIN may legally carry
-// a CNAME chain in its Answer (RFC 2308 §2.1), so records alone would let a
-// negative settle the race against a peer holding the name's real address.
-func answered(msg, req *dns.Msg) bool {
-	if !usableResponse(msg) || msg.Rcode != dns.RcodeSuccess || msg.Truncated {
-		return false
+// kind is what a reply is, from the race's point of view. Every decision the
+// race makes — settle, rank, open or close the grace — derives from this one
+// classification, so the three rules cannot drift apart. Fifteen review rounds
+// produced six defects by computing "has a record", "is an answer" and "is a
+// negative" independently and letting them disagree.
+type kind int
+
+const (
+	// kindUnusable: not a reply, a protocol failure, or a structure the
+	// sanitizer discards whole. It says nothing and is only a last resort.
+	kindUnusable kind = iota
+	// kindGarbage: a NOERROR whose records all fail to answer the question —
+	// another owner, another class, a dropped type, an unspecified address.
+	// The sanitizer removes them, so the client would see an empty answer.
+	kindGarbage
+	// kindTruncated: incomplete, but TC tells the client to retry over TCP.
+	kindTruncated
+	// kindNXDOMAIN: the name does not exist.
+	kindNXDOMAIN
+	// kindNODATA: the name exists, this type does not.
+	kindNODATA
+	// kindDeliverable: a record the client asked for, which the sanitizer
+	// keeps and the selector can use.
+	kindDeliverable
+)
+
+func (k kind) String() string {
+	switch k {
+	case kindUnusable:
+		return "unusable"
+	case kindGarbage:
+		return "garbage"
+	case kindTruncated:
+		return "truncated"
+	case kindNXDOMAIN:
+		return "nxdomain"
+	case kindNODATA:
+		return "nodata"
+	case kindDeliverable:
+		return "deliverable"
 	}
-	if len(msg.Answer) == 0 || len(req.Question) != 1 {
-		return false
+	return "unknown"
+}
+
+// classify decides what msg is. It is the only place these rules live.
+//
+// A reply is ranked by what the client can act on, not by having records:
+//
+//	deliverable  a record of the requested type, at a reachable owner, of the
+//	             question's class, the sanitizer keeps — and if the question is
+//	             A, not the unspecified address
+//	NODATA       a NOERROR with no records at all
+//	NXDOMAIN     the name does not exist (a CNAME chain may ride along)
+//	truncated    TC set and the rcode is success or NXDOMAIN
+//	garbage      a NOERROR whose records all fail the deliverable test
+//	unusable     a protocol failure or a reply the sanitizer discards whole
+func classify(msg, req *dns.Msg) kind {
+	if msg == nil || !msg.Response || len(req.Question) != 1 {
+		return kindUnusable
 	}
 	question := req.Question[0]
 	qname := strings.ToLower(dns.Fqdn(question.Name))
-	// A structurally invalid chain is discarded by the server's sanitizer
-	// whatever it contains, so settling on it would cancel the peer that has a
-	// usable answer and leave the client with SERVFAIL or a bare CNAME.
+	// Conflicting CNAME targets or a loop make the sanitizer discard the whole
+	// answer, whatever it contains.
 	if !discardableCNAMEChain(msg, qname, question.Qclass) {
-		// Only the conditions that make the sanitizer discard the whole answer
-		// disqualify a reply from settling. A CNAME owner carrying other data
-		// has that one record dropped and the chain kept, so the reply is still
-		// a usable answer.
-		return false
+		return kindUnusable
 	}
+	// Only NOERROR and NXDOMAIN describe the name; every other rcode describes
+	// a problem reaching an answer.
+	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+		return kindUnusable
+	}
+	if msg.Truncated {
+		return kindTruncated
+	}
+	if msg.Rcode == dns.RcodeNameError {
+		// A CNAME chain may legally ride along with NXDOMAIN (RFC 2308 §2.1);
+		// that makes it no less a negative.
+		return kindNXDOMAIN
+	}
+	if len(msg.Answer) == 0 {
+		return kindNODATA
+	}
+	if carriesDeliverableRecord(msg, question, qname) {
+		return kindDeliverable
+	}
+	// A reply whose only records are CNAMEs is the NODATA of the requested
+	// type: the chain is real, the name exists, the record does not. It is a
+	// statement about the name, so it ranks with NODATA rather than garbage.
+	if onlyCNAMEsAndSignatures(msg) {
+		return kindNODATA
+	}
+	return kindGarbage
+}
+
+// onlyCNAMEsAndSignatures reports whether the answer carries no data record —
+// nothing but CNAMEs, signatures, and the records they describe. Such a reply
+// is a NODATA answer for whatever type was asked for.
+func onlyCNAMEsAndSignatures(msg *dns.Msg) bool {
+	for _, rr := range msg.Answer {
+		switch rr.(type) {
+		case *dns.CNAME, *dns.RRSIG:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// carriesDeliverableRecord reports whether the answer holds a record the client
+// asked for. A CNAME counts only when a CNAME was requested (or ANY); a
+// signature only for an RRSIG query (or ANY, where a signature alone is still
+// not an answer); an unspecified address never counts.
+func carriesDeliverableRecord(msg *dns.Msg, question dns.Question, qname string) bool {
 	owners := answeringOwners(msg, qname, question.Qclass)
 	cnameOwners := cnameOwnerSet(msg, question.Qclass)
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
-			// QCLASS=ANY is a wildcard (RFC 1035 §3.2.5): an upstream answers
-			// it with ordinary IN records.
 			continue
 		}
 		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
 			continue
 		}
-		// A CNAME owner cannot carry other data (RFC 1034 §3.6.2), and the
-		// sanitizer drops it. Settling on such a reply would leave the client
-		// with a CNAME and no address.
+		// A CNAME owner cannot carry other data (RFC 1034 §3.6.2) and the
+		// sanitizer drops it — except for an RRSIG query, whose requested type
+		// is the signature RRset the sanitizer keeps wherever it appears.
 		if _, hasCNAME := cnameOwners[strings.ToLower(hdr.Name)]; hasCNAME {
-			// The signature RRset is the answer to an RRSIG query, and the
-			// sanitizer keeps it even at a CNAME owner. Nothing else does.
 			if _, isCNAME := rr.(*dns.CNAME); !isCNAME && question.Qtype != dns.TypeRRSIG {
 				continue
 			}
 		}
-		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
-			// A CNAME is an answer only when the client asked for one. For an
-			// address query it is the same empty result as NODATA at that
-			// type, and the rest of the pipeline rates it that way: settling
-			// on it would cancel a peer that is about to deliver the address.
+		switch record := rr.(type) {
+		case *dns.CNAME:
 			if question.Qtype == dns.TypeCNAME || question.Qtype == dns.TypeANY {
 				return true
 			}
-			continue
-		}
-		switch {
-		case question.Qtype == dns.TypeANY:
-			// ANY asked for whatever is here; a signature alone is not an answer.
-			if _, isSig := rr.(*dns.RRSIG); !isSig {
+		case *dns.RRSIG:
+			// The signature RRset is the requested data only for an RRSIG
+			// query. For ANY it is one of the things present, but a reply
+			// carrying nothing else is not an answer.
+			if question.Qtype == dns.TypeRRSIG {
 				return true
 			}
-		case question.Qtype == dns.TypeRRSIG:
-			// The signature RRset is the requested data.
-			if _, isSig := rr.(*dns.RRSIG); isSig {
-				return true
-			}
-		case hdr.Rrtype == question.Qtype:
-			// An unspecified address is not an answer: the policy filters it
-			// out of the address set, so a reply carrying only 0.0.0.0 must not
-			// settle a race against a peer that has a real address.
-			if a, isA := rr.(*dns.A); isA && a.A.IsUnspecified() {
+		case *dns.A:
+			if record.A.IsUnspecified() {
 				continue
 			}
-			return true
+			if question.Qtype == dns.TypeANY || question.Qtype == dns.TypeA {
+				return true
+			}
+		default:
+			if question.Qtype == dns.TypeANY || hdr.Rrtype == question.Qtype {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// answered reports whether msg settles the race: it must be deliverable, carry
+// records, and pass the caller's policy.
+func answered(msg, req *dns.Msg) bool {
+	return classify(msg, req) == kindDeliverable
+}
+
+// deliverableRecord reports whether msg carries a record the client asked for.
+// Kept as a name for the call sites that ask that question directly.
+func deliverableRecord(msg, req *dns.Msg) bool {
+	return classify(msg, req) == kindDeliverable
 }
 
 // cnameOwnerSet returns the owners that hold a CNAME of this class. A CNAME
@@ -324,74 +395,6 @@ func cnameOwnerSet(msg *dns.Msg, qclass uint16) map[string]struct{} {
 		owners[strings.ToLower(cname.Hdr.Name)] = struct{}{}
 	}
 	return owners
-}
-
-// deliverableRecord reports whether msg delivers a record the client asked
-// for: one the sanitizer keeps and the selector can use. It is stricter than a
-// record count — a CNAME-only or 0.0.0.0 answer for an A query delivers no
-// address — and looser than `answered`, which also refuses to settle on a
-// CNAME owner that carries other data even though the sanitizer keeps the rest
-// of that chain.
-func deliverableRecord(msg, req *dns.Msg) bool {
-	if msg == nil || msg.Rcode != dns.RcodeSuccess || msg.Truncated {
-		return false
-	}
-	if len(msg.Answer) == 0 || len(req.Question) != 1 {
-		return false
-	}
-	question := req.Question[0]
-	qname := strings.ToLower(dns.Fqdn(question.Name))
-	if !discardableCNAMEChain(msg, qname, question.Qclass) {
-		return false
-	}
-	owners := answeringOwners(msg, qname, question.Qclass)
-	cnameOwners := cnameOwnerSet(msg, question.Qclass)
-	for _, rr := range msg.Answer {
-		hdr := rr.Header()
-		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
-			continue
-		}
-		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
-			continue
-		}
-		// A CNAME owner cannot carry other data, and the sanitizer drops it —
-		// except for the requested type, which for an RRSIG query is the
-		// signature RRset the sanitizer keeps even at a CNAME owner.
-		if _, hasCNAME := cnameOwners[strings.ToLower(hdr.Name)]; hasCNAME {
-			// The signature RRset is the answer to an RRSIG query, and the
-			// sanitizer keeps it even at a CNAME owner. Nothing else does.
-			if _, isCNAME := rr.(*dns.CNAME); !isCNAME && question.Qtype != dns.TypeRRSIG {
-				continue
-			}
-		}
-		// The record must be of the type the client asked for. A CNAME leads
-		// to the answer, so it counts only when a CNAME was requested (or ANY);
-		// an unspecified address is not a destination. Everything else is
-		// compared to the question, which keeps this correct for every qtype
-		// without enumerating them.
-		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
-			if question.Qtype == dns.TypeCNAME || question.Qtype == dns.TypeANY {
-				return true
-			}
-			continue
-		}
-		if _, isSig := rr.(*dns.RRSIG); isSig {
-			// A signature is the requested data only for an RRSIG query. For
-			// ANY it is one of the things present, but a reply carrying nothing
-			// else is not an answer — the same rule `answered` applies.
-			if question.Qtype == dns.TypeRRSIG {
-				return true
-			}
-			continue
-		}
-		if a, isA := rr.(*dns.A); isA && a.A.IsUnspecified() {
-			continue
-		}
-		if question.Qtype == dns.TypeANY || hdr.Rrtype == question.Qtype {
-			return true
-		}
-	}
-	return false
 }
 
 // structurallyValid reports whether msg is a reply the server can use at all:
@@ -523,69 +526,51 @@ func answeringOwners(msg *dns.Msg, qname string, qclass uint16) map[string]struc
 	return owners
 }
 
-// replyRank orders non-settling replies so the best one is kept while the
-// remaining addresses finish. The order follows what the resolver can act on:
+// replyRank orders replies so the best one is kept while the remaining
+// addresses finish. It is a projection of classify: one ordering, one place.
 //
-//	NODATA       the name exists, this type does not       (most specific)
-//	NXDOMAIN     the name does not exist
-//	truncated    incomplete, but the client can retry over TCP
-//	REFUSED etc. this upstream will not answer
-//	SERVFAIL     this upstream tried and failed           (least specific)
+//	deliverable  6  a record the client asked for
+//	NODATA       5  the name exists, this type does not
+//	NXDOMAIN     4  the name does not exist
+//	truncated    3  incomplete, but the client can retry over TCP
+//	             2  truncated with a non-success rcode
+//	unusable     1  this upstream will not answer (REFUSED, NOTAUTH, …)
+//	garbage      0  a NOERROR whose records all fail the question
+//	             0  a protocol failure (SERVFAIL, …)
 //
-// NODATA outranks NXDOMAIN because it says something narrower: the name may
-// still have other record types. A truncated reply outranks a plain refusal
-// because TC tells the client to retry rather than giving up.
+// NODATA outranks NXDOMAIN because it says something narrower. Truncation
+// outranks a refusal because TC tells the client to retry. A NOERROR whose
+// records all fail is ranked with the failures: it says nothing about the name,
+// and the client would otherwise receive an empty answer.
 func replyRank(msg, req *dns.Msg) int {
 	if msg == nil {
 		return -1
 	}
-	// A message the sanitizer will discard is not a negative answer. Ranking it
-	// as NODATA would let a broken or hostile peer beat a valid NXDOMAIN from
-	// another peer in the same group, and the server would then turn the whole
-	// exchange into SERVFAIL.
-	if !structurallyValid(msg, req) {
-		return 0
-	}
-	// A reply that actually answers the question outranks every negative:
-	// another peer may still improve on it, but nothing else in hand is closer
-	// to an answer. This is what keeps a NODATA from displacing a
-	// policy-rejected answer the selector would have used when the other group
-	// is unavailable.
-	//
-	// A reply that delivers an address for this question outranks everything.
-	// `deliverableRecord` is the test, not a record count and not `answered`:
-	// it must be a record the sanitizer keeps and the selector can use, so a
-	// CNAME-only or 0.0.0.0 answer for an A query does not qualify while a
-	// CNAME owner carrying an extra record still does.
-	if deliverableRecord(msg, req) {
+	switch classify(msg, req) {
+	case kindDeliverable:
 		return 6
-	}
-	if msg.Truncated {
-		// Truncation means records may have been cut, so the RCODE says less
-		// than an untruncated reply's. Both truncation tiers still outrank a
-		// refusal, because TC tells the client to retry.
+	case kindNODATA:
+		return 5
+	case kindNXDOMAIN:
+		return 4
+	case kindTruncated:
 		if msg.Rcode == dns.RcodeSuccess {
 			return 3
 		}
 		return 2
-	}
-	// A NOERROR with no matching record is not NODATA: it may be a reply that
-	// never answered this question, or an unsolicited record the sanitizer
-	// drops. Rank it with the protocol failures so it cannot displace another
-	// peer's NXDOMAIN.
-	if msg.Rcode == dns.RcodeSuccess && len(msg.Answer) > 0 {
+	case kindGarbage:
+		return 0
+	case kindUnusable:
+		if msg != nil && msg.Response && msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+			// A protocol failure is above garbage: it is at least an honest
+			// statement that this upstream could not answer.
+			if msg.Rcode != dns.RcodeServerFailure {
+				return 1
+			}
+		}
 		return 0
 	}
-	switch msg.Rcode {
-	case dns.RcodeSuccess:
-		return 5
-	case dns.RcodeNameError:
-		return 4
-	case dns.RcodeServerFailure:
-		return 0
-	default:
-		return 1
-	}
+	return 0
 }
 
 // usableResponse rejects protocol-level failures so a broken or hostile

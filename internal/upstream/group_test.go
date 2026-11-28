@@ -2041,12 +2041,16 @@ func TestReplyRankReflectsDeliverableRecords(t *testing.T) {
 		t.Fatalf("NXDOMAIN with a CNAME ranked %d, want %d", got, want)
 	}
 
-	// A CNAME-only and a 0.0.0.0 answer deliver nothing for an A query, so
-	// neither may reach the top tier.
-	for _, rr := range []string{"test.com. 60 IN CNAME target.test.", "test.com. 60 IN A 0.0.0.0"} {
-		if got := replyRank(build(dns.RcodeSuccess, rr), req); got != 0 {
-			t.Fatalf("%q ranked %d; it delivers no address", rr, got)
-		}
+	// Neither a CNAME-only nor a 0.0.0.0 answer delivers an address for an A
+	// query, so neither may reach the top tier. A CNAME chain is a real
+	// statement about the name — the NODATA of the requested type — while a
+	// 0.0.0.0 record is the address set's way of saying "blocked", which the
+	// policy and the set writer both skip.
+	if got := replyRank(build(dns.RcodeSuccess, "test.com. 60 IN CNAME target.test."), req); got != 5 {
+		t.Fatalf("a CNAME-only reply ranked %d, want the NODATA tier", got)
+	}
+	if got := replyRank(build(dns.RcodeSuccess, "test.com. 60 IN A 0.0.0.0"), req); got != 0 {
+		t.Fatalf("a 0.0.0.0 reply ranked %d, want the garbage tier", got)
 	}
 }
 
@@ -2250,8 +2254,10 @@ func TestANYSignatureOnlyIsNotDeliverable(t *testing.T) {
 	if deliverableRecord(msg, req) {
 		t.Fatal("a signature-only ANY answer counted as deliverable")
 	}
-	if got := replyRank(msg, req); got >= replyRank(mustNODATA(t, req), req) {
-		t.Fatalf("signature-only ANY ranked %d, above NODATA", got)
+	// A signature alone is not an answer, but it is still a reply about the
+	// name rather than a broken one: it ranks with NODATA, not above it.
+	if got, want := replyRank(msg, req), replyRank(mustNODATA(t, req), req); got != want {
+		t.Fatalf("signature-only ANY ranked %d, want the NODATA tier %d", got, want)
 	}
 }
 
