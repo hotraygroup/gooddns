@@ -1012,7 +1012,7 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 			// AAAA would let ANY and HTTPS/SVCB (ipv6hint) answers bypass the
 			// policy.
 			resp = resp.Copy()
-			filterIPv6Response(resp, question.Name)
+			filterIPv6Response(resp, question.Name, question.Qclass)
 		}
 		return buildResponse(req, resp, limit, s.opts.CacheMaxTTL)
 	}
@@ -1460,7 +1460,7 @@ func requestDO(req *dns.Msg) bool {
 	return opt != nil && opt.Do()
 }
 
-func filterIPv6Response(msg *dns.Msg, qname string) {
+func filterIPv6Response(msg *dns.Msg, qname string, qclass uint16) {
 	originalAnswerLen := len(msg.Answer)
 	answer, removed := filterIPv6Records(msg.Answer)
 	msg.Answer = answer
@@ -1483,7 +1483,7 @@ func filterIPv6Response(msg *dns.Msg, qname string) {
 	// either.
 	if !hasSOA && !msg.Truncated && msg.Rcode == dns.RcodeSuccess &&
 		noUsableAnswer(msg.Answer) && (removed || originalAnswerLen == 0) {
-		authority = append(authority, minimalSOA(qname))
+		authority = append(authority, minimalSOA(qname, qclass))
 	}
 	msg.Ns = authority
 	msg.Extra, _ = filterIPv6Records(msg.Extra)
@@ -1611,8 +1611,15 @@ func withoutIPv6Hints(values []dns.SVCBKeyValue) []dns.SVCBKeyValue {
 	return out
 }
 
-func minimalSOA(qname string) *dns.SOA {
+func minimalSOA(qname string, qclass uint16) *dns.SOA {
 	name := dns.Fqdn(qname)
+	// The synthesized SOA answers in the client's class. QCLASS=ANY gets IN:
+	// a wildcard class has no records of its own, and the query is answered
+	// with ordinary IN data.
+	soaClass := qclass
+	if soaClass == dns.ClassANY {
+		soaClass = dns.ClassINET
+	}
 	mailbox := "hostmaster."
 	if name != "." {
 		// Prepending "hostmaster." to a near-maximum-length name would exceed
@@ -1622,7 +1629,7 @@ func minimalSOA(qname string) *dns.SOA {
 		}
 	}
 	return &dns.SOA{
-		Hdr:     dns.RR_Header{Name: name, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
+		Hdr:     dns.RR_Header{Name: name, Rrtype: dns.TypeSOA, Class: soaClass, Ttl: 60},
 		Ns:      name,
 		Mbox:    mailbox,
 		Minttl:  60,

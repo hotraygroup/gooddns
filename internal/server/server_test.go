@@ -5156,7 +5156,7 @@ func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 
 			predicted := survivesIPv6Filter(msg, msg.Question[0])
 			filtered := msg.Copy()
-			filterIPv6Response(filtered, "t.test.")
+			filterIPv6Response(filtered, "t.test.", dns.ClassINET)
 			// The oracle is the filter's own output, read the way the caller
 			// reads it: an answer holding nothing but orphaned signatures has
 			// no data left, and an answer with any other record does. A CNAME
@@ -6149,4 +6149,58 @@ func TestSanitizeKeepsBothZonesWhenAChainCrossesAndAnSOAIsPresent(t *testing.T) 
 			}
 		}
 	})
+}
+
+// The synthesized NODATA SOA answers in the client's class. Hardcoding IN put an
+// IN record inside a CHAOS response — a class-carrying artifact the round-19
+// class work missed, since it only examined records the upstream sent, not the
+// one this process manufactures. QCLASS=ANY gets IN, because a wildcard class
+// has no records of its own and the query is answered with ordinary IN data.
+func TestSynthesizedSOACarriesTheQuestionClass(t *testing.T) {
+	for _, tc := range []struct {
+		qclass uint16
+		want   uint16
+	}{
+		{dns.ClassINET, dns.ClassINET},
+		{dns.ClassCHAOS, dns.ClassCHAOS},
+		{dns.ClassANY, dns.ClassINET},
+	} {
+		t.Run(dns.ClassToString[tc.qclass], func(t *testing.T) {
+			upstreamAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+				msg := new(dns.Msg)
+				msg.SetReply(req)
+				// An AAAA the filter will remove, leaving an empty answer for the
+				// filter to synthesize an SOA for.
+				rr, err := dns.NewRR("chaos.probe.test. 60 " +
+					dns.ClassToString[tc.qclass] + " AAAA 2001:db8::1")
+				if err != nil {
+					// QCLASS=ANY is not a legal record class; use IN for the record.
+					rr, _ = dns.NewRR("chaos.probe.test. 60 IN AAAA 2001:db8::1")
+				}
+				msg.Answer = []dns.RR{rr}
+				return msg
+			})
+			s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
+				upstream.NewGroup([]string{upstreamAddr}, time.Second),
+				upstream.NewGroup([]string{"127.0.0.1:1"}, time.Second),
+				func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+			req := new(dns.Msg)
+			req.SetQuestion("chaos.probe.test.", dns.TypeAAAA)
+			req.Question[0].Qclass = tc.qclass
+			resp := s.Handle(req)
+			var sawSOA bool
+			for _, rr := range resp.Ns {
+				if rr.Header().Rrtype != dns.TypeSOA {
+					continue
+				}
+				sawSOA = true
+				if rr.Header().Class != tc.want {
+					t.Fatalf("SOA class = %d, want %d", rr.Header().Class, tc.want)
+				}
+			}
+			if !sawSOA {
+				t.Fatalf("no SOA synthesized: %v", resp.Ns)
+			}
+		})
+	}
 }
