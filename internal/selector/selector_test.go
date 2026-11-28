@@ -408,3 +408,39 @@ func TestSelectTruncationIsNilSafe(t *testing.T) {
 		})
 	}
 }
+
+// The stated policy has two parts that can conflict: "use the cn answer iff
+// ALL its IPs are Chinese" and "if one side failed, use the one that
+// succeeded". When cn answers with a foreign IP and foreign failed entirely,
+// the second rule wins — otherwise a name that only cn can resolve would be
+// answered with SERVFAIL because of where its address happens to be.
+func TestSelectPolicyMatchesStatedRules(t *testing.T) {
+	china := testChinaSet(t)
+	cnameOnly := func(owner, target string) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion(owner, dns.TypeA)
+		c, _ := dns.NewRR(owner + " 300 IN CNAME " + target)
+		m.Answer = []dns.RR{c}
+		return m
+	}
+	tests := []struct {
+		name    string
+		cn      *dns.Msg
+		foreign *dns.Msg
+		want    Source
+	}{
+		{"all cn IPs Chinese", msgWithA("1.1.1.1", "223.5.5.5"), msgWithA("8.8.8.8"), SourceCN},
+		{"one cn IP foreign", msgWithA("1.1.1.1", "8.8.8.8"), msgWithA("9.9.9.9"), SourceForeign},
+		{"cn has no A records", new(dns.Msg), msgWithA("8.8.8.8"), SourceForeign},
+		{"cn has only a CNAME", cnameOnly("example.com.", "edge.example.com."), msgWithA("8.8.8.8"), SourceForeign},
+		{"foreign failed", msgWithA("1.1.1.1"), nil, SourceCN},
+		{"foreign failed, cn IP is foreign", msgWithA("8.8.8.8"), nil, SourceCN},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Select(tc.cn, tc.foreign, china); got.Source != tc.want {
+				t.Fatalf("source = %s, want %s", got.Source, tc.want)
+			}
+		})
+	}
+}
