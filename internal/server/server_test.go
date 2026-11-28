@@ -5010,3 +5010,49 @@ func TestSanitizeKeepsDeepWildcardProof(t *testing.T) {
 		t.Fatalf("an out-of-bailiwick proof entered Authority: %v", out.Ns)
 	}
 }
+
+// With drop-ipv6 on, the filter decides what a reply is worth. A deliverable
+// the filter will empty must rank below a reply it keeps — including a bare
+// CNAME chain — or the group discards the surviving peer inside the race and
+// the server never gets the chance to prefer it. The existing test put the two
+// peers in different groups, where the server-level gate could still choose;
+// this puts them in the same group.
+func TestDropIPv6RanksFilteredReplyBelowSurvivingOne(t *testing.T) {
+	aaaaOnly := listenFakeUpstream(t, func(*dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.Question = []dns.Question{{Name: "t.test.", Qtype: dns.TypeAAAA, Qclass: dns.ClassINET}}
+		msg.Response = true
+		rr, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	chain := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(100 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("t.test. 60 IN CNAME edge.test.")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	refused := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeRefused
+		return msg
+	})
+	s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
+		upstream.NewGroup([]string{aaaaOnly, chain}, time.Second),
+		upstream.NewGroup([]string{refused}, time.Second),
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+	resp := s.Handle(requestForName("t.test.", dns.TypeAAAA))
+	var sawCNAME bool
+	for _, rr := range resp.Answer {
+		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
+			sawCNAME = true
+		}
+	}
+	if !sawCNAME {
+		t.Fatalf("the CNAME from the surviving peer was lost inside the race: %v", resp.Answer)
+	}
+}
