@@ -320,6 +320,7 @@ func classify(msg, req *dns.Msg) kind {
 // over those — with nothing else left over.
 func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
 	owners := answeringOwners(msg, qname, question.Qclass)
+	sawCNAME := false
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
@@ -329,12 +330,17 @@ func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
 			return false
 		}
 		switch rr.(type) {
-		case *dns.CNAME, *dns.RRSIG:
+		case *dns.CNAME:
+			sawCNAME = true
+		case *dns.RRSIG:
+			// A signature alone is not an answer: without a CNAME there is no
+			// chain here, and the sanitizer drops a signature whose RRset did
+			// not survive.
 		default:
 			return false
 		}
 	}
-	return len(msg.Answer) > 0
+	return sawCNAME
 }
 
 // carriesDeliverableRecord reports whether the answer holds a record the client
@@ -377,6 +383,13 @@ func carriesDeliverableRecord(msg *dns.Msg, question dns.Question, qname string)
 				continue
 			}
 			if question.Qtype == dns.TypeANY || question.Qtype == dns.TypeA {
+				return true
+			}
+		case *dns.DNAME:
+			// The passthrough sanitizer keeps a DNAME only at the qname itself;
+			// one at a chain target is dropped, so it must not make a reply
+			// look deliverable.
+			if strings.EqualFold(record.Hdr.Name, qname) {
 				return true
 			}
 		default:

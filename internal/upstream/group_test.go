@@ -2254,10 +2254,12 @@ func TestANYSignatureOnlyIsNotDeliverable(t *testing.T) {
 	if deliverableRecord(msg, req) {
 		t.Fatal("a signature-only ANY answer counted as deliverable")
 	}
-	// A signature alone is not an answer, but it is still a reply about the
-	// name rather than a broken one: it ranks with NODATA, not above it.
-	if got, want := replyRank(msg, req), replyRank(mustNODATA(t, req), req); got != want {
-		t.Fatalf("signature-only ANY ranked %d, want the NODATA tier %d", got, want)
+	// A signature alone is not an answer: the sanitizer drops an RRSIG whose
+	// RRset did not survive, so the client would receive nothing. It is
+	// garbage — and must not open the grace, or it beats a peer that is about
+	// to deliver a real record.
+	if got := replyRank(msg, req); got >= replyRank(mustNODATA(t, req), req) {
+		t.Fatalf("signature-only ANY ranked %d, want below the NODATA tier", got)
 	}
 }
 
@@ -2311,6 +2313,11 @@ func TestClassifyContract(t *testing.T) {
 		// A chain for a name the question never reaches is data the sanitizer
 		// drops, not a statement about the name.
 		{"garbage: unrelated CNAME chain", dns.RcodeSuccess, false, []string{"junk.test. 60 IN CNAME elsewhere.test."}, kindGarbage},
+		// A signature alone delivers nothing: the sanitizer drops an RRSIG
+		// whose covered RRset did not survive.
+		{"garbage: signature only", dns.RcodeSuccess, false, []string{
+			"t.test. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 t.test. AAAA",
+		}, kindGarbage},
 		{"NXDOMAIN", dns.RcodeNameError, false, nil, kindNXDOMAIN},
 		{"NXDOMAIN with a CNAME chain", dns.RcodeNameError, false, []string{"t.test. 60 IN CNAME gone.test."}, kindNXDOMAIN},
 		{"NXDOMAIN carrying an A", dns.RcodeNameError, false, []string{"t.test. 60 IN A 1.1.1.1"}, kindNXDOMAIN},
