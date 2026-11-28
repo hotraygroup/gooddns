@@ -41,6 +41,10 @@ func run(args []string, stdout io.Writer) error {
 	configPath := flags.String("c", "/etc/gooddns/gooddns.conf", "configuration file")
 	showVersion := flags.Bool("v", false, "print version and exit")
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			// -h is a successful request for usage, not a failure.
+			return nil
+		}
 		return err
 	}
 	if flags.NArg() != 0 {
@@ -69,10 +73,14 @@ func run(args []string, stdout io.Writer) error {
 	if cfg.ChnrouteRefresh <= 0 {
 		return fmt.Errorf("chnroute-refresh must be positive, got %s", cfg.ChnrouteRefresh)
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.ChnrouteFile), 0o755); err != nil {
-		return fmt.Errorf("create chnroute directory %s: %w", filepath.Dir(cfg.ChnrouteFile), err)
-	}
 	configureLogging(cfg.LogLevel)
+	if err := os.MkdirAll(filepath.Dir(cfg.ChnrouteFile), 0o755); err != nil {
+		// A read-only filesystem or a missing /var/lib must not block startup
+		// when a bundled snapshot is available; persistence is retried on the
+		// next refresh.
+		slog.Warn("could not create chnroute directory",
+			"path", filepath.Dir(cfg.ChnrouteFile), "error", err)
+	}
 
 	china, err := loadChina(cfg)
 	if err != nil {

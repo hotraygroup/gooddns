@@ -1,11 +1,18 @@
 package main
 
 import (
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestRunHelpSucceeds(t *testing.T) {
+	if err := run([]string{"-h"}, io.Discard); err != nil {
+		t.Fatalf("run(-h) = %v, want nil", err)
+	}
+}
 
 func TestLoadFirstChinaFileSkipsUnreadableCandidate(t *testing.T) {
 	dir := t.TempDir()
