@@ -4027,3 +4027,51 @@ func TestPolicyMatrix(t *testing.T) {
 		})
 	}
 }
+
+// EDNS options that constrain what an upstream may return make the answer
+// client-specific. Forwarding them while keying only on DO/CD let a client seed
+// the cache with an answer tailored to its own DAU and hand it to a client that
+// advertised different algorithms — the same class of problem ECS bypasses the
+// cache for.
+func TestHandleDoesNotCacheQueriesWithAnswerChangingOptions(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	withOption := func(build func(*dns.Msg)) *dns.Msg {
+		req := request(dns.TypeA)
+		req.SetEdns0(4096, true)
+		build(req)
+		return req
+	}
+	cases := map[string]func(*dns.Msg){
+		"DAU": func(m *dns.Msg) {
+			m.IsEdns0().Option = append(m.IsEdns0().Option,
+				&dns.EDNS0_DAU{Code: dns.EDNS0DAU, AlgCode: []uint8{dns.RSASHA256}})
+		},
+		"DHU": func(m *dns.Msg) {
+			m.IsEdns0().Option = append(m.IsEdns0().Option,
+				&dns.EDNS0_DHU{Code: dns.EDNS0DHU, AlgCode: []uint8{dns.SHA256}})
+		},
+		"N3U": func(m *dns.Msg) {
+			m.IsEdns0().Option = append(m.IsEdns0().Option,
+				&dns.EDNS0_N3U{Code: dns.EDNS0N3U, AlgCode: []uint8{dns.SHA1}})
+		},
+	}
+	for name, build := range cases {
+		t.Run(name, func(t *testing.T) {
+			s.cache = cache.New(8, time.Minute)
+			s.Handle(withOption(build))
+			if s.cacheLen() != 0 {
+				t.Fatalf("a query with %s was cached", name)
+			}
+		})
+	}
+}

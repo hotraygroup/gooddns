@@ -674,12 +674,14 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	question := req.Question[0]
 	inClass := question.Qclass == dns.ClassINET
 	isA := question.Qtype == dns.TypeA && inClass
-	do, ecs := ednsFlags(req)
+	do, cacheSafe := ednsFlags(req)
 	cd := req.CheckingDisabled
 	// A cached answer must not be replayed for a request whose EDNS inputs
 	// would have produced a different one. ECS is per-client and fine-grained,
-	// so keying on it would let clients flood the cache; bypass it instead.
-	cacheAllowed := isA && !ecs
+	// and DAU/DHU/N3U constrain which DNSSEC algorithms an upstream may use, so
+	// each makes the answer client-specific. Keying on them would let a client
+	// flood the cache with tailored entries; bypass it instead.
+	cacheAllowed := isA && cacheSafe
 	if cacheAllowed {
 		key := cache.Key(question.Name, question.Qtype, question.Qclass, do, cd)
 		if cached, ok := s.cache.Get(key); ok {
@@ -768,18 +770,25 @@ func (s *Server) respond(req, answer *dns.Msg, limit int, maxTTL time.Duration, 
 // carries an EDNS Client Subnet option. Both can change the upstream answer;
 // the DO bit is part of the cache key, while ECS requests bypass the cache so
 // an attacker cannot fill it with arbitrary subnet-specific entries.
-func ednsFlags(req *dns.Msg) (do, ecs bool) {
+// ednsFlags reports the DO bit and whether the request is safe to cache. It is
+// not safe when any EDNS option can change the answer: ECS scopes it to a
+// client subnet, and DAU/DHU/N3U constrain which DNSSEC algorithms, DS hashes
+// and NSEC3 hashes the upstream may use. Each of those makes the reply specific
+// to the client that asked, so caching it under a key that does not include the
+// option would hand one client's answer to another.
+func ednsFlags(req *dns.Msg) (do, cacheSafe bool) {
 	opt := req.IsEdns0()
 	if opt == nil {
-		return false, false
+		return false, true
 	}
-	do = opt.Do()
+	cacheSafe = true
 	for _, option := range opt.Option {
-		if option.Option() == dns.EDNS0SUBNET {
-			return do, true
+		switch option.Option() {
+		case dns.EDNS0SUBNET, dns.EDNS0DAU, dns.EDNS0DHU, dns.EDNS0N3U:
+			cacheSafe = false
 		}
 	}
-	return do, false
+	return opt.Do(), cacheSafe
 }
 
 func (s *Server) acquireInflight() bool {
