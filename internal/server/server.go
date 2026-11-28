@@ -155,6 +155,16 @@ func answerIsAllChina(msg *dns.Msg, china *chnroute.Set) bool {
 	return usable > 0
 }
 
+// hasAAAA reports whether records contains an AAAA record.
+func hasAAAA(records []dns.RR) bool {
+	for _, rr := range records {
+		if _, ok := rr.(*dns.AAAA); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // survivesIPv6Filter reports whether filterIPv6Response will keep anything
 // from this reply. It mirrors what the filter actually does, which is narrower
 // than "contains an AAAA": only AAAA records are removed and only the
@@ -175,9 +185,10 @@ func survivesIPv6Filter(msg *dns.Msg) bool {
 		case *dns.AAAA:
 			// Removed.
 		case *dns.RRSIG:
-			// Dropped only when it covers a removed AAAA; a signature over
-			// anything else survives.
-			if rr.(*dns.RRSIG).TypeCovered != dns.TypeAAAA {
+			// Dropped only when it covers an AAAA RRset that is present here
+			// and removed; a signature whose RRset is not in this message — an
+			// RRSIG query's whole answer, for instance — is left alone.
+			if rr.(*dns.RRSIG).TypeCovered != dns.TypeAAAA || !hasAAAA(msg.Answer) {
 				return true
 			}
 		default:

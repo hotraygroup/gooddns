@@ -348,6 +348,21 @@ func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
 func carriesDeliverableRecord(msg *dns.Msg, question dns.Question, qname string) bool {
 	owners := answeringOwners(msg, qname, question.Qclass)
 	cnameOwners := cnameOwnerSet(msg, question.Qclass)
+	// For a DNAME (or ANY) query the sanitizer also keeps a DNAME at an
+	// ancestor of the qname, which is the normal answer shape for a query
+	// below the DNAME owner. Treat those owners as answering here too.
+	if question.Qtype == dns.TypeDNAME || question.Qtype == dns.TypeANY {
+		for _, rr := range msg.Answer {
+			dname, ok := rr.(*dns.DNAME)
+			if !ok {
+				continue
+			}
+			owner := strings.ToLower(dname.Hdr.Name)
+			if owner == qname || dns.IsSubDomain(owner, qname) {
+				owners[owner] = struct{}{}
+			}
+		}
+	}
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
@@ -384,14 +399,14 @@ func carriesDeliverableRecord(msg *dns.Msg, question dns.Question, qname string)
 				return true
 			}
 		case *dns.DNAME:
-			// A DNAME is the answer only to a DNAME (or ANY) query, and the
-			// passthrough sanitizer keeps it only at the qname itself. Anywhere
-			// else — a chain target, or a different qtype — it is dropped, so
-			// it must not make a reply look deliverable.
+			// A DNAME answers a DNAME (or ANY) query, and the passthrough
+			// sanitizer keeps it when its owner is on the qname's ancestry —
+			// the normal shape for a query below the DNAME owner.
 			if question.Qtype != dns.TypeDNAME && question.Qtype != dns.TypeANY {
 				continue
 			}
-			if strings.EqualFold(record.Hdr.Name, qname) {
+			owner := strings.ToLower(record.Hdr.Name)
+			if owner == qname || dns.IsSubDomain(owner, qname) {
 				return true
 			}
 		default:
@@ -449,14 +464,22 @@ func structurallyValid(msg, req *dns.Msg) bool {
 // still usable and must not be ranked alongside a protocol failure.
 func discardableCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
 	targets := make(map[string]string)
+	// A conflict is only fatal when the walk from the qname reaches that
+	// owner. The server sanitizer keeps a valid answer beside a conflicting
+	// CNAME for an unrelated name, so treating every conflict as fatal would
+	// rank that answer as unusable and let a peer's negative win.
+	conflicts := make(map[string]struct{})
 	for _, rr := range msg.Answer {
 		cname, ok := rr.(*dns.CNAME)
 		if !ok || (cname.Hdr.Class != qclass && qclass != dns.ClassANY) {
 			continue
 		}
 		owner := strings.ToLower(cname.Hdr.Name)
-		if previous, exists := targets[owner]; exists && previous != target2(cname) {
-			return false
+		if previous, exists := targets[owner]; exists {
+			if previous != target2(cname) {
+				conflicts[owner] = struct{}{}
+			}
+			continue
 		}
 		targets[owner] = target2(cname)
 	}
@@ -465,6 +488,9 @@ func discardableCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
 		target, ok := targets[name]
 		if !ok {
 			return true
+		}
+		if _, ambiguous := conflicts[name]; ambiguous {
+			return false
 		}
 		if _, duplicate := seen[target]; duplicate {
 			return false

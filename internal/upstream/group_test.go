@@ -2657,3 +2657,70 @@ func TestClassifyContractAcrossQtypes(t *testing.T) {
 		}
 	}
 }
+
+// The classifier must agree with the server sanitizers on three shapes that
+// only appear outside the plain A path. Each was a predictor mismatch: the
+// sanitizer kept the answer and `classify` called it unusable, so a peer's
+// negative won over a reply the client would have received.
+func TestClassifyAgreesWithSanitizersOnEdgeShapes(t *testing.T) {
+	t.Run("a conflict off the chain does not invalidate the answer", func(t *testing.T) {
+		req := new(dns.Msg)
+		req.SetQuestion("t.test.", dns.TypeA)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"t.test. 60 IN A 1.2.3.4",
+			"x.example.org. 60 IN CNAME a.example.org.",
+			"x.example.org. 60 IN CNAME b.example.org.",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		if got := classify(msg, req); got != kindDeliverable {
+			t.Fatalf("classified %v; the sanitizer keeps the A", got)
+		}
+	})
+
+	t.Run("a conflict on the chain still invalidates it", func(t *testing.T) {
+		req := new(dns.Msg)
+		req.SetQuestion("t.test.", dns.TypeA)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"t.test. 60 IN CNAME a.test.",
+			"t.test. 60 IN CNAME b.test.",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		if got := classify(msg, req); got != kindUnusable {
+			t.Fatalf("classified %v", got)
+		}
+	})
+
+	t.Run("an ancestor DNAME answers a DNAME query", func(t *testing.T) {
+		req := new(dns.Msg)
+		req.SetQuestion("foo.example.com.", dns.TypeDNAME)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"example.com. 60 IN DNAME example.net.",
+			"foo.example.com. 60 IN CNAME foo.example.net.",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		if got := classify(msg, req); got != kindDeliverable {
+			t.Fatalf("classified %v; the sanitizer keeps the DNAME", got)
+		}
+	})
+}
