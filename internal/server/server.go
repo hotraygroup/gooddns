@@ -1,12 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -631,9 +634,11 @@ func requestDO(req *dns.Msg) bool {
 }
 
 func filterIPv6Response(msg *dns.Msg, qname string) {
-	msg.Answer = filterIPv6Records(msg.Answer)
+	originalAnswerLen := len(msg.Answer)
+	answer, removed := filterIPv6Records(msg.Answer)
+	msg.Answer = answer
 
-	filteredAuthority := filterIPv6Records(msg.Ns)
+	filteredAuthority, _ := filterIPv6Records(msg.Ns)
 	authority := make([]dns.RR, 0, len(filteredAuthority)+1)
 	hasSOA := false
 	for _, rr := range filteredAuthority {
@@ -642,14 +647,17 @@ func filterIPv6Response(msg *dns.Msg, qname string) {
 		}
 		authority = append(authority, rr)
 	}
-	// Only a NODATA result gets a synthesized SOA (RFC 2308). A positive
-	// ANY/HTTPS answer that merely lost its IPv6 records must not carry
-	// negative-caching metadata for the whole name.
-	if !hasSOA && noUsableAnswer(msg.Answer) {
+	// Only a NODATA result gets a synthesized SOA (RFC 2308): the answer must
+	// have been emptied or lost IPv6 records, the rcode must be one that can
+	// carry negative data, and the reply must not be truncated. Error replies
+	// and positive CNAME-only answers must not gain fabricated SOA data.
+	negativeRcode := msg.Rcode == dns.RcodeSuccess || msg.Rcode == dns.RcodeNameError
+	if !hasSOA && !msg.Truncated && negativeRcode &&
+		noUsableAnswer(msg.Answer) && (removed || originalAnswerLen == 0) {
 		authority = append(authority, minimalSOA(qname))
 	}
 	msg.Ns = authority
-	msg.Extra = filterIPv6Records(msg.Extra)
+	msg.Extra, _ = filterIPv6Records(msg.Extra)
 }
 
 // noUsableAnswer reports whether filtering left only CNAME/RRSIG records,
@@ -667,25 +675,30 @@ func noUsableAnswer(records []dns.RR) bool {
 
 // filterIPv6Records removes IPv6 endpoints: AAAA records and SVCB/HTTPS
 // ipv6hint values. Signatures covering a modified RRset are removed too, since
-// they no longer validate against the rewritten records.
-func filterIPv6Records(records []dns.RR) []dns.RR {
+// they no longer validate against the rewritten records. The boolean reports
+// whether any answer payload was modified, not whether a signature was dropped.
+func filterIPv6Records(records []dns.RR) ([]dns.RR, bool) {
 	modified := make(map[uint16]bool, 2)
+	changed := false
 	for _, rr := range records {
 		switch record := rr.(type) {
 		case *dns.AAAA:
 			modified[dns.TypeAAAA] = true
+			changed = true
 		case *dns.SVCB:
-			if hasIPv6Hint(record.Value) {
+			if usesIPv6Hint(record.Value) {
 				modified[dns.TypeSVCB] = true
+				changed = true
 			}
 		case *dns.HTTPS:
-			if hasIPv6Hint(record.Value) {
+			if usesIPv6Hint(record.Value) {
 				modified[dns.TypeHTTPS] = true
+				changed = true
 			}
 		}
 	}
 	if len(modified) == 0 {
-		return records
+		return records, false
 	}
 	filtered := make([]dns.RR, 0, len(records))
 	for _, rr := range records {
@@ -703,11 +716,22 @@ func filterIPv6Records(records []dns.RR) []dns.RR {
 		}
 		filtered = append(filtered, rr)
 	}
-	return filtered
+	return filtered, changed
 }
 
-func hasIPv6Hint(values []dns.SVCBKeyValue) bool {
+// usesIPv6Hint reports whether a SVCB/HTTPS value list carries an ipv6hint,
+// either directly or through mandatory. Both are rewritten together so the
+// record stays self-consistent.
+func usesIPv6Hint(values []dns.SVCBKeyValue) bool {
 	for _, value := range values {
+		if mandatory, ok := value.(*dns.SVCBMandatory); ok {
+			for _, code := range mandatory.Code {
+				if code == dns.SVCB_IPV6HINT {
+					return true
+				}
+			}
+			continue
+		}
 		if value.Key() == dns.SVCB_IPV6HINT {
 			return true
 		}
@@ -720,6 +744,9 @@ func hasIPv6Hint(values []dns.SVCBKeyValue) bool {
 // mandatory to be present, so ipv6hint is removed from that list as well; a
 // mandatory value left empty is dropped.
 func withoutIPv6Hints(values []dns.SVCBKeyValue) []dns.SVCBKeyValue {
+	if !usesIPv6Hint(values) {
+		return values
+	}
 	out := values[:0]
 	for _, value := range values {
 		if mandatory, ok := value.(*dns.SVCBMandatory); ok {
@@ -783,6 +810,15 @@ func (s *Server) writeNFT(msg *dns.Msg, china *chnroute.Set) {
 		return
 	}
 	cn, foreign := splitByChina(msg, china)
+	// The claim key must only cover sides that can actually be written,
+	// otherwise a deployment with one configured set grows the map for
+	// answers that will never produce a netlink write.
+	if !s.nft.Configured(true) {
+		cn = nil
+	}
+	if !s.nft.Configured(false) {
+		foreign = nil
+	}
 	key, ok := s.nftWriteClaim(cn, foreign)
 	if !ok {
 		return
@@ -815,6 +851,26 @@ const (
 	nftDedupMaxEntries = 8192
 )
 
+// hashIPs feeds a canonical form of ips into w: record order and duplicates
+// must not change the dedup key, otherwise an upstream rotating the same
+// addresses through permutations defeats the dedup window.
+func hashIPs(w io.Writer, ips []net.IP, marker byte) {
+	addr := make([][]byte, 0, len(ips))
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			addr = append(addr, v4)
+		}
+	}
+	sort.Slice(addr, func(i, j int) bool { return bytes.Compare(addr[i], addr[j]) < 0 })
+	for i, v4 := range addr {
+		if i > 0 && bytes.Equal(addr[i-1], v4) {
+			continue
+		}
+		_, _ = w.Write(v4)
+		_, _ = w.Write([]byte{marker})
+	}
+}
+
 // nftWriteClaim records an attempt to write the given IP set and reports
 // whether the write should proceed. Callers must nftWriteRelease on failure so
 // the next answer retries.
@@ -823,14 +879,8 @@ func (s *Server) nftWriteClaim(cn, foreign []net.IP) ([32]byte, bool) {
 		return [32]byte{}, false
 	}
 	h := sha256.New()
-	for _, ip := range cn {
-		_, _ = h.Write(ip.To4())
-		_, _ = h.Write([]byte{'c'})
-	}
-	for _, ip := range foreign {
-		_, _ = h.Write(ip.To4())
-		_, _ = h.Write([]byte{'f'})
-	}
+	hashIPs(h, cn, 'c')
+	hashIPs(h, foreign, 'f')
 	var key [32]byte
 	copy(key[:], h.Sum(nil))
 

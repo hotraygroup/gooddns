@@ -107,6 +107,17 @@ func TestIP6Skip(t *testing.T) {
 	}
 }
 
+func TestConfiguredTracksIgnoredTargets(t *testing.T) {
+	w := NewWriter(cfg("cn"), nil)
+	if !w.Configured(true) || w.Configured(false) {
+		t.Fatalf("cn-only writer: cn=%v foreign=%v", w.Configured(true), w.Configured(false))
+	}
+	v6 := NewWriter(&config.NftSet{Family: "ip6", Table: "t", Set: "s"}, nil)
+	if v6.Configured(true) {
+		t.Fatal("an ignored ip6 target must not be reported as configured")
+	}
+}
+
 func TestSetIDCachesLookup(t *testing.T) {
 	tg := &target{table: "t", set: "s"}
 	sentinel := &nftables.Set{}

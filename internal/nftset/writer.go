@@ -72,6 +72,15 @@ func newTarget(cfg *config.NftSet) *target {
 
 func (w *Writer) Enabled() bool { return w.cn != nil || w.foreign != nil }
 
+// Configured reports whether the given side (cn or foreign) has a target that
+// can actually be written. An ignored ip6 target is not configured.
+func (w *Writer) Configured(cn bool) bool {
+	if cn {
+		return w.cn != nil
+	}
+	return w.foreign != nil
+}
+
 func (w *Writer) AddIPs(cn, foreign []net.IP) error {
 	var errs []error
 	for _, side := range []struct {

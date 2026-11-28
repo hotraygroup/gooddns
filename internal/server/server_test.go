@@ -528,6 +528,10 @@ func TestDropIPv6LeavesIPv4OnlyAnswersAlone(t *testing.T) {
 	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
 		t.Fatalf("authority was rewritten by drop-ipv6: %v", resp.Ns)
 	}
+	soa, ok := resp.Ns[0].(*dns.SOA)
+	if !ok || soa.Ns != "ns.test.com." {
+		t.Fatalf("authority = %v, want the upstream SOA, not a synthesized one", resp.Ns[0])
+	}
 }
 
 func TestDropIPv6StripsANYAndSVCBHints(t *testing.T) {
@@ -642,6 +646,7 @@ func TestDropIPv6DropsRRSIGForRemovedAAAA(t *testing.T) {
 		msg.SetReply(req)
 		for _, text := range []string{
 			"test.com. 60 IN A 1.1.1.1",
+			"test.com. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 12345 test.com. AAAA",
 			"test.com. 60 IN AAAA 2001:db8::1",
 			"test.com. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 12345 test.com. AAAA",
 		} {
@@ -656,19 +661,111 @@ func TestDropIPv6DropsRRSIGForRemovedAAAA(t *testing.T) {
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
 	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeANY))
-	sawA := false
+	sawA, sawASig := false, false
 	for _, rr := range resp.Answer {
-		switch rr.Header().Rrtype {
-		case dns.TypeAAAA:
+		switch record := rr.(type) {
+		case *dns.AAAA:
 			t.Fatalf("AAAA survived: %v", rr)
-		case dns.TypeRRSIG:
-			t.Fatalf("RRSIG for a stripped RRset survived: %v", rr)
-		case dns.TypeA:
+		case *dns.RRSIG:
+			if record.TypeCovered == dns.TypeAAAA {
+				t.Fatalf("RRSIG for a stripped RRset survived: %v", rr)
+			}
+			if record.TypeCovered == dns.TypeA {
+				sawASig = true
+			}
+		case *dns.A:
 			sawA = true
 		}
 	}
-	if !sawA {
-		t.Fatalf("A record was removed; answer=%v", resp.Answer)
+	if !sawA || !sawASig {
+		t.Fatalf("surviving A RRset lost data: A=%v RRSIG(A)=%v", sawA, sawASig)
+	}
+}
+
+func TestDropIPv6SOAOnlyOnNegativeAnswers(t *testing.T) {
+	tests := []struct {
+		name    string
+		rcode   int
+		answers []string
+		wantSOA bool
+	}{
+		{"refused", dns.RcodeRefused, nil, false},
+		{"servfail", dns.RcodeServerFailure, nil, false},
+		{"empty NODATA", dns.RcodeSuccess, nil, true},
+		{"cname only", dns.RcodeSuccess, []string{"test.com. 60 IN CNAME edge.test.com."}, false},
+		{"cname plus stripped AAAA", dns.RcodeSuccess, []string{
+			"test.com. 60 IN CNAME edge.test.com.",
+			"edge.test.com. 60 IN AAAA 2001:db8::1",
+		}, true},
+		{"nxdomain", dns.RcodeNameError, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := func(req *dns.Msg) *dns.Msg {
+				msg := new(dns.Msg)
+				msg.SetReply(req)
+				msg.Rcode = tt.rcode
+				for _, text := range tt.answers {
+					rr, err := dns.NewRR(text)
+					if err != nil {
+						t.Fatalf("parse %q: %v", text, err)
+					}
+					msg.Answer = append(msg.Answer, rr)
+				}
+				return msg
+			}
+			cn, _ := fakeGroupHandler(t, handler)
+			foreign, _ := fakeGroupHandler(t, handler)
+			resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeAAAA))
+			hasSOA := false
+			for _, rr := range resp.Ns {
+				if rr.Header().Rrtype == dns.TypeSOA {
+					hasSOA = true
+				}
+			}
+			if hasSOA != tt.wantSOA {
+				t.Fatalf("SOA present = %v, want %v (rcode=%s answer=%v, authority=%v)",
+					hasSOA, tt.wantSOA, dns.RcodeToString[resp.Rcode], resp.Answer, resp.Ns)
+			}
+		})
+	}
+}
+
+func TestDropIPv6RewritesHintlessMandatoryConsistently(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"test.com. 60 IN AAAA 2001:db8::1",
+			"test.com. 60 IN HTTPS 1 . mandatory=ipv6hint",
+			"test.com. 60 IN RRSIG HTTPS 8 2 60 20300101000000 20200101000000 12345 test.com. AAAA",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeANY))
+	for _, rr := range resp.Answer {
+		switch record := rr.(type) {
+		case *dns.AAAA:
+			t.Fatalf("AAAA survived: %v", rr)
+		case *dns.HTTPS:
+			for _, value := range record.Value {
+				if _, ok := value.(*dns.SVCBMandatory); ok {
+					t.Fatalf("mandatory kept after its ipv6hint entry would be removed: %v", record)
+				}
+			}
+		case *dns.RRSIG:
+			if record.TypeCovered == dns.TypeHTTPS {
+				t.Fatalf("RRSIG(HTTPS) survived the rewrite: %v", record)
+			}
+		}
 	}
 }
 
@@ -734,6 +831,36 @@ func TestNftWriteClaimDeduplicatesAndReleases(t *testing.T) {
 	}
 	if _, ok := other.nftWriteClaim(nil, one); !ok {
 		t.Fatal("foreign set must not share the cn claim")
+	}
+}
+
+func TestNftWriteClaimCanonicalizesIPOrder(t *testing.T) {
+	s := &Server{}
+	one := net.ParseIP("1.1.1.1")
+	two := net.ParseIP("8.8.8.8")
+	if _, ok := s.nftWriteClaim([]net.IP{one, two}, nil); !ok {
+		t.Fatal("first write")
+	}
+	if _, ok := s.nftWriteClaim([]net.IP{two, one}, nil); ok {
+		t.Fatal("a permuted IP set produced a different dedup key")
+	}
+	if _, ok := s.nftWriteClaim([]net.IP{one, one, two}, nil); ok {
+		t.Fatal("a duplicated IP produced a different dedup key")
+	}
+}
+
+func TestWriteNFTIgnoresUnconfiguredSide(t *testing.T) {
+	writer := nftset.NewWriter(nil, &config.NftSet{Family: "inet", Table: "gooddns_test_absent", Set: "absent"})
+	s := &Server{nft: writer}
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+	msg.Answer = []dns.RR{rr}
+	// 1.1.1.1 is in the China test prefix, so the only non-empty side has no
+	// configured target and must not consume a dedup claim.
+	s.writeNFT(msg, chinaSet(t))
+	if len(s.nftSeen) != 0 {
+		t.Fatal("claimed a write for a side that has no configured nftables set")
 	}
 }
 
