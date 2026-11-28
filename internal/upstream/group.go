@@ -76,6 +76,13 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	}
 	errs := make([]error, 0, len(g.addrs))
 	var fallback *dns.Msg
+	// graceCh bounds how long a negative reply waits for a peer that might
+	// still deliver records. Without it every NXDOMAIN and NODATA would wait
+	// out the whole per-upstream budget; without any wait, a fast negative
+	// would cancel a peer that is a few milliseconds behind. Start the timer
+	// when the first non-settling reply arrives, so a slow group is not given
+	// a budget it never used.
+	var graceCh <-chan time.Time
 	for range g.addrs {
 		select {
 		case <-ctx.Done():
@@ -83,26 +90,35 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 				return fallback, nil
 			}
 			return nil, ctx.Err()
+		case <-graceCh:
+			// The grace period expired: keep the best reply seen so far.
+			return fallback, nil
 		case r := <-ch:
 			if r.err != nil {
 				errs = append(errs, r.err)
 				continue
 			}
 			// A reply carrying an answer settles the race: no peer can do
-			// better, so cancel the rest and return without waiting out the
-			// full budget.
+			// better, so cancel the rest and return without waiting at all.
 			if answered(r.msg) {
 				cancel()
 				return r.msg, nil
 			}
 			// A negative or empty reply is a valid result but not the best one.
-			// Keep it and let the other addresses finish: one stale negative
-			// cache entry, or one empty NOERROR, must not override a peer that
-			// is about to deliver the real answer. Ranking so a better negative
-			// replaces a worse one (NOERROR/NXDOMAIN over REFUSED over
-			// SERVFAIL) decides what is returned if nobody answers.
+			// Keep it and give the other addresses a short window: one stale
+			// negative cache entry, or one empty NOERROR, must not override a
+			// peer that is about to deliver the real answer. Ranking so a
+			// better negative replaces a worse one (NOERROR/NXDOMAIN over
+			// REFUSED over SERVFAIL) decides what is returned.
 			if replyRank(r.msg) > replyRank(fallback) {
 				fallback = r.msg
+			}
+			if graceCh == nil {
+				grace := negativeGrace
+				if g.timeout > 0 && g.timeout < grace {
+					grace = g.timeout
+				}
+				graceCh = time.After(grace)
 			}
 		}
 	}
@@ -111,6 +127,12 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	}
 	return nil, errors.Join(errs...)
 }
+
+// negativeGrace is how long a negative reply waits for a peer that might still
+// deliver records. It is a latency budget, not a correctness one: an NXDOMAIN
+// is usually final, so waiting longer only slows down the common case of a name
+// that does not exist.
+const negativeGrace = 200 * time.Millisecond
 
 // answered reports whether msg settles the race: it is a usable response that
 // actually carries records. A truncated message does not settle it — the

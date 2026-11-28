@@ -384,8 +384,9 @@ func TestGroupNegativeDoesNotCancelAnsweringPeer(t *testing.T) {
 		m.Rcode = dns.RcodeNameError
 		_ = w.WriteMsg(m)
 	})
+	// The peer answers inside the negative grace period: it must win.
 	slowAnswer := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 		m := new(dns.Msg)
 		m.SetReply(r)
 		rr, _ := dns.NewRR("china.test. 60 IN A 1.1.1.1")
@@ -413,7 +414,7 @@ func TestGroupNODATADoesNotCancelAnsweringPeer(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	slowAnswer := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 		m := new(dns.Msg)
 		m.SetReply(r)
 		rr, _ := dns.NewRR("china.test. 60 IN A 1.1.1.1")
@@ -493,5 +494,68 @@ func TestGroupPositiveAnswerLatency(t *testing.T) {
 	}
 	if len(resp.Answer) != 1 {
 		t.Fatalf("answers = %d, want 1", len(resp.Answer))
+	}
+}
+
+// A negative answer must not wait out the whole per-upstream budget when the
+// other addresses are silent. The group still must not let a fast negative
+// cancel a peer that is mid-flight, so the wait is bounded by a short grace
+// period rather than the full timeout.
+func TestGroupNegativeReturnsWithinGracePeriod(t *testing.T) {
+	nx := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		_ = w.WriteMsg(m)
+	})
+	silent := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(1500 * time.Millisecond)
+	})
+	g := NewGroup([]string{nx, silent}, 5*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("missing.test.", dns.TypeA)
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	t.Logf("NXDOMAIN with a silent peer returned in %v (rcode %d)", elapsed, resp.Rcode)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("NXDOMAIN took %v; a negative answer must not wait out the full budget", elapsed)
+	}
+	if resp.Rcode != dns.RcodeNameError {
+		t.Fatalf("rcode = %d, want NXDOMAIN", resp.Rcode)
+	}
+}
+
+// The grace period must still be long enough for a peer that answers quickly
+// with records to win.
+func TestGroupNegativeGraceLetsFastAnswerWin(t *testing.T) {
+	nx := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		_ = w.WriteMsg(m)
+	})
+	answer := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(30 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("x.test. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{nx, answer}, 5*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("x.test.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("answers = %d, want the peer's answer within the grace period", len(resp.Answer))
 	}
 }

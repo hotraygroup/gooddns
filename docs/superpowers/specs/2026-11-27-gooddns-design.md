@@ -315,7 +315,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 - 应答含 CNAME 链：A 记录可能出现在 CNAME 之后。只取应答 A 记录区段（Answer 区）中 type=A 的记录，CNAME 不影响判定。
 - 应答含多条 A 记录且部分为 0.0.0.0：视为无效 IP，跳过判定；若跳过导致 A 记录为空，则该应答视为「无可用 A 记录」。`0.0.0.0` 同样**不写入 nft set**：它是「无地址」的标记而非目的地，写入后会让分流与防火墙规则把它当真实地外部地址匹配。判定与写入必须使用同一套过滤规则。
-- TTL 取值：cn 与 foreign 都成功时取 `min`；只有一个成功时取该成功的 TTL。
+- TTL 取值：**缓存寿命**在 cn 与 foreign 都成功时取两者的 `min`，只有一个成功时取该成功的 TTL（更短的缓存寿命更安全）。回给客户端的 TTL 取**被选中应答自身**的记录 TTL，再受 `cache-max-ttl` 截断——客户端看到的是它实际收到的那份数据，而不是另一次查询的 TTL。
 
 **`cn` 应答不含 A 记录**（例如只有 CNAME 或空应答）：视为 cn 失败，走 foreign 路径。
 
