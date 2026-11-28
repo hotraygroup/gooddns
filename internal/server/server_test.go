@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3357,25 +3358,6 @@ func TestDecisivePredicateIgnoresNonAQueries(t *testing.T) {
 	}
 }
 
-// The predicate's notion of "all Chinese" must match the selector's, including
-// how 0.0.0.0 is filtered.
-func TestDecisivePredicateMatchesSelectorOnZeroIP(t *testing.T) {
-	msg := new(dns.Msg)
-	msg.SetQuestion("test.com.", dns.TypeA)
-	for _, ip := range []string{"1.1.1.1", "0.0.0.0"} {
-		rr, err := dns.NewRR("test.com. 60 IN A " + ip)
-		if err != nil {
-			t.Fatalf("parse: %v", err)
-		}
-		msg.Answer = append(msg.Answer, rr)
-	}
-	china := chinaSet(t)
-	all := selector.ARecords(msg)
-	if len(all) != 1 || !china.IsChina(all[0]) {
-		t.Fatalf("ARecords = %v; the selector and the predicate must agree on filtering 0.0.0.0", all)
-	}
-}
-
 // A 0.0.0.0 blocking answer is a positive answer, not a negative one: the
 // client needs the block, and its own TTL should govern how long it is cached.
 // Treating it as "no A record" made every request for a blocked name re-query
@@ -3536,6 +3518,11 @@ func TestMixedCNAanswerStillWaitsForForeign(t *testing.T) {
 // The nftables sets must be filled from the reply the client actually receives.
 // Truncation happens in buildResponse, so writing from the selected upstream
 // answer would add addresses the client never saw to a permanent routing set.
+//
+// The check has to observe what writeNFT was handed. Looking at the dedup map is
+// not enough: a failed netlink write releases its claim, so an empty map means
+// either "never claimed" or "claimed then failed", and a working nftables host
+// would invert the result.
 func TestNFTWriteUsesTheDeliveredAnswer(t *testing.T) {
 	var answers []string
 	for i := 0; i < 300; i++ {
@@ -3543,7 +3530,16 @@ func TestNFTWriteUsesTheDeliveredAnswer(t *testing.T) {
 	}
 	cn, _ := fakeGroup(t, answers...)
 	foreign, _ := fakeGroup(t, answers...)
+
+	var written []net.IP
+	var mu sync.Mutex
 	writer := nftset.NewWriter(&config.NftSet{Family: "inet", Table: "t", Set: "s"}, nil)
+	writer.SetWriteFuncForTest(func(ips []net.IP) error {
+		mu.Lock()
+		written = append(written, ips...)
+		mu.Unlock()
+		return nil
+	})
 	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute}, cn, foreign,
 		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), writer)
 
@@ -3556,31 +3552,15 @@ func TestNFTWriteUsesTheDeliveredAnswer(t *testing.T) {
 	if delivered == 0 || delivered >= 300 {
 		t.Fatalf("delivered %d addresses", delivered)
 	}
-	// The claim key is derived from the IPs handed to the writer. compare the
-	// claim against one built from the delivered set: if the writer saw all 300,
-	// the keys differ.
-	cnIPs, _ := splitByChina(resp, chinaSet(t))
-	allIPs := make([]net.IP, 0, 300)
-	for _, text := range answers {
-		rr, err := dns.NewRR(text)
-		if err != nil {
-			t.Fatalf("parse %q: %v", text, err)
-		}
-		allIPs = append(allIPs, rr.(*dns.A).A)
+
+	mu.Lock()
+	wrote := len(written)
+	mu.Unlock()
+	if wrote == 0 {
+		t.Fatal("writeNFT was never called")
 	}
-	deliveredKey, ok1 := (&Server{}).nftWriteClaim(cnIPs, nil)
-	if !ok1 {
-		t.Fatalf("could not build a claim for the delivered set")
-	}
-	allKey, ok2 := (&Server{}).nftWriteClaim(allIPs, nil)
-	if !ok2 {
-		t.Fatalf("could not build a claim for the full set")
-	}
-	if deliveredKey == allKey {
-		t.Fatal("the delivered and full sets hash identically; the fixture is useless")
-	}
-	if _, claimed := s.nftWriteClaim(cnIPs, nil); !claimed {
-		t.Fatal("the delivered set was already claimed, so the writer saw something else")
+	if wrote != delivered {
+		t.Fatalf("wrote %d addresses but delivered %d: the sets are filled from the untruncated answer", wrote, delivered)
 	}
 }
 
@@ -3744,5 +3724,92 @@ func TestSanitisableARecordsMatchesSanitizer(t *testing.T) {
 				t.Fatalf("predicted %v, sanitizer kept %v", predicted, kept)
 			}
 		})
+	}
+
+	// A non-success reply contributes no A record either way: the sanitizer
+	// drops them all, so the predicate must agree rather than report addresses
+	// that will never be delivered.
+	for _, rcode := range []int{dns.RcodeNameError, dns.RcodeRefused, dns.RcodeServerFailure} {
+		t.Run("rcode "+dns.RcodeToString[rcode], func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("www.example.com.", dns.TypeA)
+			msg.Response = true
+			msg.Rcode = rcode
+			rr, err := dns.NewRR("www.example.com. 60 IN A 1.1.1.1")
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			msg.Answer = []dns.RR{rr}
+
+			if got := sanitisableARecords(msg, question); len(got) != 0 {
+				t.Fatalf("predicate reported %v for a %s reply", got, dns.RcodeToString[rcode])
+			}
+			if sanitized := sanitizeAResponse(msg.Copy(), question); sanitized != nil {
+				for _, record := range sanitized.Answer {
+					if _, isA := record.(*dns.A); isA {
+						t.Fatalf("sanitizer kept an A record for a %s reply", dns.RcodeToString[rcode])
+					}
+				}
+			}
+		})
+	}
+}
+
+// The group-level decisive predicate and the scheduler's early exit must apply
+// the same China policy. A China address beside 0.0.0.0 is all-China to
+// selector.ARecords, so the group must accept it: rejecting it lets a peer
+// with a foreign address win the race and the client is served the foreign
+// group for a name cn resolved.
+func TestDecisivePredicateAcceptsChinaBesideZeroIP(t *testing.T) {
+	// Peer A: foreign answer, fast.
+	foreignPeer := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 8.8.8.8")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	// Peer B: China plus 0.0.0.0, slightly slower.
+	mixedPeer := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(50 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, ip := range []string{"1.1.1.1", "0.0.0.0"} {
+			rr, _ := dns.NewRR("test.com. 60 IN A " + ip)
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	})
+	foreignGroupAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 9.9.9.9")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+
+	cnGroup := upstream.NewGroup([]string{foreignPeer, mixedPeer}, time.Second)
+	foreignGroup := upstream.NewGroup([]string{foreignGroupAddr}, time.Second)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute}, cnGroup, foreignGroup,
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+	resp := s.Handle(request(dns.TypeA))
+	var ips []string
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			ips = append(ips, a.A.String())
+		}
+	}
+	if len(ips) == 1 && ips[0] == "9.9.9.9" {
+		t.Fatalf("a China-plus-0.0.0.0 cn answer was rejected, so the foreign group won: %v", ips)
+	}
+	var sawChina bool
+	for _, ip := range ips {
+		if ip == "1.1.1.1" {
+			sawChina = true
+		}
+	}
+	if !sawChina {
+		t.Fatalf("addresses = %v, want the cn answer", ips)
 	}
 }

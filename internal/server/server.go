@@ -93,21 +93,7 @@ func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.S
 			if msg.Question[0].Qtype != dns.TypeA || msg.Question[0].Qclass != dns.ClassINET {
 				return true
 			}
-			ips := sanitisableARecords(msg, msg.Question[0])
-			if len(ips) == 0 {
-				// No A record survives sanitizing: not a decisive positive.
-				return false
-			}
-			china := chinaFunc()
-			if china == nil {
-				return false
-			}
-			for _, ip := range ips {
-				if ip.IsUnspecified() || !china.IsChina(ip) {
-					return false
-				}
-			}
-			return true
+			return answerIsAllChina(msg, chinaFunc())
 		})
 	}
 	return &Server{
@@ -129,19 +115,27 @@ type upstreamResult struct {
 // selector.Select, so when it holds the foreign reply cannot change the
 // outcome and the race can end without waiting for it.
 func selectableAsChinaOnly(msg *dns.Msg, china *chnroute.Set) bool {
-	if msg == nil || msg.Truncated || msg.Rcode != dns.RcodeSuccess || china == nil {
+	if msg == nil || msg.Truncated || msg.Rcode != dns.RcodeSuccess {
 		return false
 	}
-	if len(msg.Question) != 1 {
+	return answerIsAllChina(msg, china)
+}
+
+// answerIsAllChina reports whether an A/IN answer carries at least one usable
+// address and every usable address is Chinese. An unspecified address (0.0.0.0)
+// is skipped rather than disqualifying: selector.ARecords filters it out of the
+// policy check, so treating its presence as a veto would make the two disagree
+// - which flips the chosen answer when a China address sits beside it.
+//
+// Both the group's decisive predicate and the race's early-exit check must use
+// this one function; they are the same policy, and keeping two copies is how
+// they drifted apart before.
+func answerIsAllChina(msg *dns.Msg, china *chnroute.Set) bool {
+	if msg == nil || china == nil || len(msg.Question) != 1 {
 		return false
 	}
-	ips := sanitisableARecords(msg, msg.Question[0])
-	// An unspecified address is not a destination: selector.ARecords filters it
-	// out of the policy check, so this predicate must skip it too rather than
-	// treat its presence as disqualifying. Any other non-China address does
-	// disqualify the reply.
 	usable := 0
-	for _, ip := range ips {
+	for _, ip := range sanitisableARecords(msg, msg.Question[0]) {
 		if ip.IsUnspecified() {
 			continue
 		}
@@ -159,6 +153,13 @@ func selectableAsChinaOnly(msg *dns.Msg, china *chnroute.Set) bool {
 // judge exactly this set — judging the raw Answer would let a record the
 // sanitizer is about to drop veto the race and delay a correct answer.
 func sanitisableARecords(msg *dns.Msg, question dns.Question) []net.IP {
+	if msg == nil || msg.Rcode != dns.RcodeSuccess {
+		// sanitizeAResponse drops every A record unless the RCODE is success,
+		// so a non-success reply contributes none. Both callers already gate on
+		// success via answered() or an explicit check; enforcing it here keeps
+		// this function's contract identical to the sanitizer's.
+		return nil
+	}
 	qname := strings.ToLower(dns.Fqdn(question.Name))
 	chain, cnameOwners, ok := cnameChain(msg.Answer, qname, question.Qclass)
 	if !ok {

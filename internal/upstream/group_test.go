@@ -1395,3 +1395,44 @@ func TestGroupCNAMEQuerySettles(t *testing.T) {
 		t.Fatalf("a CNAME query waited %v", elapsed)
 	}
 }
+
+// The decisive predicate is the caller's; this pins that a China address
+// alongside 0.0.0.0 is accepted, which is what the server's predicate must do
+// to agree with the selector.
+func TestDecisivePredicateReceivesUnspecifiedAddress(t *testing.T) {
+	mixed := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, ip := range []string{"1.1.1.1", "0.0.0.0"} {
+			rr, _ := dns.NewRR("test.com. 60 IN A " + ip)
+			m.Answer = append(m.Answer, rr)
+		}
+		_ = w.WriteMsg(m)
+	})
+	slow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+	})
+	g := NewGroup([]string{mixed, slow}, 2*time.Second)
+	var sawUnspecified bool
+	g.SetDecisive(func(m *dns.Msg) bool {
+		for _, rr := range m.Answer {
+			if a, ok := rr.(*dns.A); ok && a.A.IsUnspecified() {
+				sawUnspecified = true
+			}
+		}
+		return true
+	})
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+	start := time.Now()
+	if _, err := g.Query(context.Background(), req); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if !sawUnspecified {
+		t.Fatal("the predicate never saw the 0.0.0.0 record")
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("the race waited %v although the predicate accepted", elapsed)
+	}
+}
