@@ -327,7 +327,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 3. 否则若 foreign 应答存在且有 A 记录 → 采用 foreign
 4. 否则若 cn 有 A 记录，且 foreign **未给出可用应答** → 采用 cn（foreign 不可用的回退）
 5. 否则（cn 有 A 但非全部中国 IP，foreign 给出了应答——含 NXDOMAIN/NODATA）→ 采用 foreign 的应答
-6. 否则 → 按 rcode 负分排序保留最佳负应答（NODATA > NXDOMAIN > 协议失败）；全部失败才 SERVFAIL
+6. 否则 → 只在 NODATA（NOERROR 无 A）与 NXDOMAIN 之间排序取优；协议失败（REFUSED/SERVFAIL/NOTAUTH/FORMERR/NOTIMP 等）**不可选**，因此两组都失败时返回 SERVFAIL
 
 **第 4、5 步的取舍**：「cn 的 IP 必须全部属于中国」这条规则的目的是避免把国外地址写进 foreign 分流集合。若 cn 返回混合地址而 foreign 已经明确作答（哪怕是 NXDOMAIN），采用 cn 的混合应答会让国外地址进入 foreign set——正是规则要防止的。因此只有 foreign **完全没有可用应答**时，cn 的混合应答才作为兜底。
 

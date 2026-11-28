@@ -4507,3 +4507,59 @@ func TestQclassANYIsPassthroughOnly(t *testing.T) {
 		t.Fatalf("a QCLASS=ANY query was cached")
 	}
 }
+
+// When every upstream fails, the client must learn that this resolver could not
+// answer — SERVFAIL — rather than receive an upstream's refusal as if it were a
+// statement about the name. §1.3 says so, and a REFUSED or NOTAUTH from a
+// configured server describes that server, not the domain.
+func TestAllUpstreamsFailingYieldsSERVFAIL(t *testing.T) {
+	for _, rcode := range []int{
+		dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeNotImplemented,
+		dns.RcodeFormatError, dns.RcodeServerFailure,
+	} {
+		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
+			failing := func(req *dns.Msg) *dns.Msg {
+				msg := new(dns.Msg)
+				msg.SetReply(req)
+				msg.Rcode = rcode
+				return msg
+			}
+			cn, _ := fakeGroupHandler(t, failing)
+			foreign, _ := fakeGroupHandler(t, failing)
+			s := testServer(t, cn, foreign, false)
+
+			if resp := s.Handle(request(dns.TypeA)); resp.Rcode != dns.RcodeServerFailure {
+				t.Fatalf("rcode = %d (%s), want SERVFAIL", resp.Rcode, dns.RcodeToString[resp.Rcode])
+			}
+		})
+	}
+}
+
+// A negative answer about the name is still preserved: NXDOMAIN and NODATA are
+// not failures.
+func TestNegativeAnswersSurviveAllFailures(t *testing.T) {
+	nxdomain := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	nodata := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		return msg
+	}
+	for name, respond := range map[string]func(*dns.Msg) *dns.Msg{"NXDOMAIN": nxdomain, "NODATA": nodata} {
+		t.Run(name, func(t *testing.T) {
+			cn, _ := fakeGroupHandler(t, respond)
+			foreign, _ := fakeGroupHandler(t, respond)
+			s := testServer(t, cn, foreign, false)
+			resp := s.Handle(request(dns.TypeA))
+			if resp.Rcode == dns.RcodeServerFailure {
+				t.Fatalf("a %s answer was turned into SERVFAIL", name)
+			}
+		})
+	}
+}

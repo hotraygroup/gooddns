@@ -163,8 +163,12 @@ func hasARecord(msg *dns.Msg) bool {
 	return false
 }
 
-// negativeScore ranks responses that carry no A records. NOERROR (NODATA or a
-// CNAME-only answer) beats NXDOMAIN, and NXDOMAIN beats a protocol failure.
+// negativeScore ranks answers about the name that carry no A records. NOERROR
+// (NODATA or a CNAME-only answer) beats NXDOMAIN. A protocol failure scores
+// below both, and -1 means "not selectable": when every group failed the caller
+// must answer SERVFAIL rather than relay an upstream's refusal as if it were a
+// statement about the domain. A refusal describes the configured server, not
+// the name, and telling the client otherwise is misleading.
 func negativeScore(msg *dns.Msg) int {
 	if msg == nil {
 		return -1
@@ -175,7 +179,7 @@ func negativeScore(msg *dns.Msg) int {
 	case dns.RcodeNameError:
 		return 1
 	default:
-		return 0
+		return -1
 	}
 }
 
