@@ -325,7 +325,9 @@ func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
 		// A record outside the question's class or owners is data the
-		// sanitizer drops; it does not make a real chain unreal.
+		// sanitizer drops; it does not make a real chain unreal. A chain that
+		// switches class never reaches here: discardableCNAMEChain rejects it
+		// before classify calls this, so the records left are all one class.
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
 			continue
 		}
@@ -342,6 +344,47 @@ func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
 	return sawCNAME
 }
 
+// chainClassOf returns the class the CNAME chain from qname lives in, or 0 when
+// the answer carries no followable link. It mirrors the server's rule: the
+// first link fixes the class and the chain is unusable if a later link differs.
+// Callers use it so a record reached through the chain is counted only when the
+// sanitizer would keep it.
+func chainClassOf(msg *dns.Msg, qname string, qclass uint16) uint16 {
+	targets := make(map[string]string)
+	classes := make(map[string]uint16)
+	for _, rr := range msg.Answer {
+		cname, ok := rr.(*dns.CNAME)
+		if !ok || (cname.Hdr.Class != qclass && qclass != dns.ClassANY) {
+			continue
+		}
+		owner := strings.ToLower(cname.Hdr.Name)
+		if _, exists := targets[owner]; !exists {
+			targets[owner] = strings.ToLower(cname.Target)
+			classes[owner] = cname.Hdr.Class
+		}
+	}
+	seen := map[string]struct{}{qname: {}}
+	var chainClass uint16
+	for name := qname; ; {
+		target, ok := targets[name]
+		if !ok {
+			return chainClass
+		}
+		if chainClass == 0 {
+			chainClass = classes[name]
+		} else if classes[name] != chainClass {
+			// The sanitizer discards a chain that switches class, so no record
+			// on it is deliverable.
+			return 0
+		}
+		if _, dup := seen[target]; dup {
+			return chainClass
+		}
+		seen[target] = struct{}{}
+		name = target
+	}
+}
+
 // carriesDeliverableRecord reports whether the answer holds a record the client
 // asked for. A CNAME counts only when a CNAME was requested (or ANY); a
 // signature only for an RRSIG query (or ANY, where a signature alone is still
@@ -349,6 +392,7 @@ func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
 func carriesDeliverableRecord(msg *dns.Msg, question dns.Question, qname string) bool {
 	owners := answeringOwners(msg, qname, question.Qclass)
 	cnameOwners := cnameOwnerSet(msg, question.Qclass)
+	chainClass := chainClassOf(msg, qname, question.Qclass)
 	// For a DNAME (or ANY) query the sanitizer also keeps a DNAME at an
 	// ancestor of the qname, which is the normal answer shape for a query
 	// below the DNAME owner. Treat those owners as answering here too.
@@ -372,6 +416,12 @@ func carriesDeliverableRecord(msg *dns.Msg, question dns.Question, qname string)
 			continue
 		}
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
+			continue
+		}
+		// A record reached through the chain must share its class; the server
+		// sanitizer drops anything else, so counting it here would report a
+		// deliverable answer that arrives at the client as nil.
+		if chainClass != 0 && hdr.Class != chainClass {
 			continue
 		}
 		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {

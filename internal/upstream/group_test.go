@@ -1886,6 +1886,42 @@ func TestDiscardableCNAMEChainMatchesSanitizer(t *testing.T) {
 			"a.test. 60 IN CNAME b.test.",
 		}, dns.ClassANY, true},
 	}
+
+	// carriesDeliverableRecord must agree with the sanitizer for the same
+	// reason: a record reached through the chain in another class is dropped
+	// there, so counting it here reports a deliverable answer that arrives at
+	// the client as nil.
+	deliverable := []struct {
+		name   string
+		answer []string
+		want   bool
+	}{
+		{"same-class chain", []string{
+			"test.com. 60 IN CNAME a.test.",
+			"a.test. 60 IN A 6.6.6.6",
+		}, true},
+		{"address in another class", []string{
+			"test.com. 60 IN CNAME a.test.",
+			"a.test. 60 CH A 6.6.6.6",
+		}, false},
+	}
+	for _, tc := range deliverable {
+		t.Run("deliverable/"+tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			msg.Question[0].Qclass = dns.ClassANY
+			for _, text := range tc.answer {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			if got := carriesDeliverableRecord(msg, msg.Question[0], "test.com."); got != tc.want {
+				t.Fatalf("deliverable = %v, want %v", got, tc.want)
+			}
+		})
+	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			msg := new(dns.Msg)
