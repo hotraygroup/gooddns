@@ -174,8 +174,12 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 			// window, and never while a record-bearing answer is already in
 			// hand: that answer may be the one the policy wants, so a negative
 			// arriving after it must not cut the peer short.
+			// The window is for negative answers. A reply the ranking treats as
+			// garbage says nothing about the name, so it must not start it —
+			// otherwise the timer hands that reply the win over a peer that is
+			// about to deliver a real address.
 			if graceCh == nil && usableResponse(r.msg) && structurallyValid(r.msg, msg) &&
-				!deliverableRecord(fallback, msg) {
+				replyRank(r.msg, msg) > 0 && !deliverableRecord(fallback, msg) {
 				graceCh = time.After(negativeGrace(g.timeout))
 			}
 		}
@@ -267,7 +271,9 @@ func answered(msg, req *dns.Msg) bool {
 		// sanitizer drops it. Settling on such a reply would leave the client
 		// with a CNAME and no address.
 		if _, hasCNAME := cnameOwners[strings.ToLower(hdr.Name)]; hasCNAME {
-			if _, isCNAME := rr.(*dns.CNAME); !isCNAME {
+			// The signature RRset is the answer to an RRSIG query, and the
+			// sanitizer keeps it even at a CNAME owner. Nothing else does.
+			if _, isCNAME := rr.(*dns.CNAME); !isCNAME && question.Qtype != dns.TypeRRSIG {
 				continue
 			}
 		}
@@ -348,10 +354,13 @@ func deliverableRecord(msg, req *dns.Msg) bool {
 		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
 			continue
 		}
-		// A CNAME owner cannot carry other data: the sanitizer drops it, so it
-		// must not make this reply look like an answer.
+		// A CNAME owner cannot carry other data, and the sanitizer drops it —
+		// except for the requested type, which for an RRSIG query is the
+		// signature RRset the sanitizer keeps even at a CNAME owner.
 		if _, hasCNAME := cnameOwners[strings.ToLower(hdr.Name)]; hasCNAME {
-			if _, isCNAME := rr.(*dns.CNAME); !isCNAME {
+			// The signature RRset is the answer to an RRSIG query, and the
+			// sanitizer keeps it even at a CNAME owner. Nothing else does.
+			if _, isCNAME := rr.(*dns.CNAME); !isCNAME && question.Qtype != dns.TypeRRSIG {
 				continue
 			}
 		}
@@ -367,7 +376,10 @@ func deliverableRecord(msg, req *dns.Msg) bool {
 			continue
 		}
 		if _, isSig := rr.(*dns.RRSIG); isSig {
-			if question.Qtype == dns.TypeRRSIG || question.Qtype == dns.TypeANY {
+			// A signature is the requested data only for an RRSIG query. For
+			// ANY it is one of the things present, but a reply carrying nothing
+			// else is not an answer — the same rule `answered` applies.
+			if question.Qtype == dns.TypeRRSIG {
 				return true
 			}
 			continue
@@ -548,13 +560,6 @@ func replyRank(msg, req *dns.Msg) int {
 	if deliverableRecord(msg, req) {
 		return 6
 	}
-	// A NOERROR with no matching record and no CNAME is not the same as NODATA:
-	// it may be a reply that never answered this question, or an unsolicited
-	// record the sanitizer will drop. Rank it with the protocol failures so it
-	// cannot displace another peer's NXDOMAIN.
-	if msg.Rcode == dns.RcodeSuccess && len(msg.Answer) > 0 {
-		return 0
-	}
 	if msg.Truncated {
 		// Truncation means records may have been cut, so the RCODE says less
 		// than an untruncated reply's. Both truncation tiers still outrank a
@@ -563,6 +568,13 @@ func replyRank(msg, req *dns.Msg) int {
 			return 3
 		}
 		return 2
+	}
+	// A NOERROR with no matching record is not NODATA: it may be a reply that
+	// never answered this question, or an unsolicited record the sanitizer
+	// drops. Rank it with the protocol failures so it cannot displace another
+	// peer's NXDOMAIN.
+	if msg.Rcode == dns.RcodeSuccess && len(msg.Answer) > 0 {
+		return 0
 	}
 	switch msg.Rcode {
 	case dns.RcodeSuccess:

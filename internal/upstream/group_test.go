@@ -2092,7 +2092,8 @@ func TestDeliverableRecordCoversEveryQtype(t *testing.T) {
 		})
 	}
 
-	// ANY asks for whatever is here, and a signature is part of that.
+	// §3.3: ANY accepts any non-signature record; a signature alone is not an
+	// answer.
 	any := new(dns.Msg)
 	any.SetQuestion("test.com.", dns.TypeANY)
 	for _, tc := range []struct {
@@ -2100,7 +2101,7 @@ func TestDeliverableRecordCoversEveryQtype(t *testing.T) {
 		want   bool
 	}{
 		{"test.com. 60 IN A 1.1.1.1", true},
-		{"test.com. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 test.com. AAAA", true},
+		{"test.com. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 test.com. AAAA", false},
 	} {
 		msg := new(dns.Msg)
 		msg.SetReply(any)
@@ -2157,5 +2158,132 @@ func TestCNAMEOwnerDataIsNotAnAnswer(t *testing.T) {
 	}
 	if !answered(proper, req) || !deliverableRecord(proper, req) {
 		t.Fatal("a proper CNAME chain was rejected")
+	}
+}
+
+// The negative grace is for negative answers: a reply the ranking treats as
+// garbage (rank 0) must not start it, or the timer hands that reply the win
+// over a peer that is about to deliver a real address.
+func TestGraceDoesNotOpenOnGarbage(t *testing.T) {
+	garbage := map[string]string{
+		"0.0.0.0 only":    "test.com. 60 IN A 0.0.0.0",
+		"unrelated owner": "evil.example. 60 IN A 8.8.8.8",
+		"wrong type":      "test.com. 60 IN TXT \"x\"",
+	}
+	for name, record := range garbage {
+		t.Run(name, func(t *testing.T) {
+			junk := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				rr, err := dns.NewRR(record)
+				if err != nil {
+					t.Errorf("parse %q: %v", record, err)
+					return
+				}
+				m.Answer = []dns.RR{rr}
+				_ = w.WriteMsg(m)
+			})
+			healthy := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				time.Sleep(1200 * time.Millisecond)
+				m := new(dns.Msg)
+				m.SetReply(r)
+				rr, _ := dns.NewRR("test.com. 60 IN A 1.2.3.4")
+				m.Answer = []dns.RR{rr}
+				_ = w.WriteMsg(m)
+			})
+			g := NewGroup([]string{junk, healthy}, 2*time.Second)
+
+			req := new(dns.Msg)
+			req.SetQuestion("test.com.", dns.TypeA)
+			resp, err := g.Query(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			records := ARecordsIn(resp)
+			if len(records) == 0 || records[0].A.IsUnspecified() {
+				t.Fatalf("the junk reply won over a real address: %v", resp.Answer)
+			}
+		})
+	}
+}
+
+// §3.3's order is NODATA > NXDOMAIN > truncated > REFUSED > SERVFAIL. A
+// truncated reply that still carries records must therefore outrank REFUSED —
+// TC tells the client to retry over TCP, a refusal tells it to give up.
+func TestTruncatedOutranksRefused(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+
+	truncated := new(dns.Msg)
+	truncated.SetReply(req)
+	truncated.Truncated = true
+	rr, err := dns.NewRR("test.com. 60 IN A 6.6.6.6")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	truncated.Answer = []dns.RR{rr}
+
+	refused := new(dns.Msg)
+	refused.SetReply(req)
+	refused.Rcode = dns.RcodeRefused
+
+	if replyRank(truncated, req) <= replyRank(refused, req) {
+		t.Fatalf("truncated rank %d, REFUSED rank %d",
+			replyRank(truncated, req), replyRank(refused, req))
+	}
+}
+
+// An ANY query accepts any non-signature record; a signature alone is not an
+// answer, and counting it made an RRSIG-only reply displace a NODATA and hold
+// the grace closed.
+func TestANYSignatureOnlyIsNotDeliverable(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeANY)
+	msg := new(dns.Msg)
+	msg.SetReply(req)
+	rr, err := dns.NewRR("test.com. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 test.com. AAAA")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	msg.Answer = []dns.RR{rr}
+
+	if deliverableRecord(msg, req) {
+		t.Fatal("a signature-only ANY answer counted as deliverable")
+	}
+	if got := replyRank(msg, req); got >= replyRank(mustNODATA(t, req), req) {
+		t.Fatalf("signature-only ANY ranked %d, above NODATA", got)
+	}
+}
+
+func mustNODATA(t *testing.T, req *dns.Msg) *dns.Msg {
+	t.Helper()
+	m := new(dns.Msg)
+	m.SetReply(req)
+	return m
+}
+
+// An RRSIG query whose answer sits at a CNAME owner must be deliverable: the
+// sanitizer keeps that signature for an RRSIG query, so the CNAME-owner rule
+// must not reject it.
+func TestRRSIGAtCNAMEOwnerIsDeliverable(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("www.test.", dns.TypeRRSIG)
+	msg := new(dns.Msg)
+	msg.SetReply(req)
+	for _, text := range []string{
+		"www.test. 60 IN CNAME target.test.",
+		"www.test. 60 IN RRSIG CNAME 8 2 60 20300101000000 20200101000000 1 test. AAAA",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+	}
+	if !deliverableRecord(msg, req) {
+		t.Fatal("an RRSIG at a CNAME owner was judged non-deliverable")
+	}
+	if !answered(msg, req) {
+		t.Fatal("an RRSIG at a CNAME owner could not settle")
 	}
 }
