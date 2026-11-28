@@ -664,3 +664,71 @@ func ARecordsIn(msg *dns.Msg) []*dns.A {
 	}
 	return out
 }
+
+// The grace period is a single window, not one per reply: three staggered
+// negatives must not extend it.
+func TestGroupGraceIsNotRestarted(t *testing.T) {
+	staggered := func(delay time.Duration) string {
+		return fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			time.Sleep(delay)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Rcode = dns.RcodeNameError
+			_ = w.WriteMsg(m)
+		})
+	}
+	g := NewGroup([]string{
+		staggered(0),
+		staggered(150 * time.Millisecond),
+		staggered(300 * time.Millisecond),
+	}, 5*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("x.test.", dns.TypeA)
+	start := time.Now()
+	if _, err := g.Query(context.Background(), req); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("staggered negatives took %v: the grace period is restarting", elapsed)
+	}
+}
+
+// An answer arriving inside the grace window must be picked up even when a
+// third address is slower still.
+func TestGroupGracePicksUpMidWindowAnswer(t *testing.T) {
+	negative := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		_ = w.WriteMsg(m)
+	})
+	inWindow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(100 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("x.test. 60 IN A 2.2.2.2")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	tooLate := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(400 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("x.test. 60 IN A 3.3.3.3")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{negative, inWindow, tooLate}, 5*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("x.test.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(ARecordsIn(resp)) == 0 {
+		t.Fatalf("the answer that arrived inside the window was dropped: rcode=%d %v", resp.Rcode, resp.Answer)
+	}
+}
