@@ -3957,3 +3957,73 @@ func TestPredicateAndSelectionShareOneSnapshot(t *testing.T) {
 		t.Fatalf("addresses = %v, want the cn answer once 1.1.1.1 is Chinese", ips)
 	}
 }
+
+// End-to-end policy matrix: each row states which answer the client must see
+// for a given pair of upstream groups.
+func TestPolicyMatrix(t *testing.T) {
+	answer := func(ips ...string) func(*dns.Msg) *dns.Msg {
+		return func(req *dns.Msg) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			for _, ip := range ips {
+				rr, err := dns.NewRR("t.test. 60 IN A " + ip)
+				if err != nil {
+					t.Errorf("parse: %v", err)
+					return msg
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			return msg
+		}
+	}
+	nxdomain := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test. 60 IN SOA ns.test. hostmaster.test. 1 2 3 4 60")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	dead := func(req *dns.Msg) *dns.Msg {
+		time.Sleep(5 * time.Second)
+		return new(dns.Msg)
+	}
+
+	tests := []struct {
+		name    string
+		cn      func(*dns.Msg) *dns.Msg
+		foreign func(*dns.Msg) *dns.Msg
+		want    string
+	}{
+		{"cn all-China wins", answer("1.1.1.1"), answer("9.9.9.9"), "1.1.1.1"},
+		{"mixed cn loses to a foreign positive", answer("1.1.1.1", "8.8.8.8"), answer("9.9.9.9"), "9.9.9.9"},
+		{"mixed cn is used when foreign failed", answer("1.1.1.1", "8.8.8.8"), dead, "1.1.1.1"},
+		{"China beside 0.0.0.0 still wins", answer("1.1.1.1", "0.0.0.0"), answer("9.9.9.9"), "1.1.1.1"},
+		{"cn NXDOMAIN yields to a foreign positive", nxdomain, answer("9.9.9.9"), "9.9.9.9"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute},
+				upstream.NewGroup([]string{listenFakeUpstream(t, tc.cn)}, time.Second),
+				upstream.NewGroup([]string{listenFakeUpstream(t, tc.foreign)}, time.Second),
+				func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+			resp := s.Handle(requestForName("t.test.", dns.TypeA))
+			var ips []string
+			for _, rr := range resp.Answer {
+				if a, ok := rr.(*dns.A); ok {
+					ips = append(ips, a.A.String())
+				}
+			}
+			var found bool
+			for _, ip := range ips {
+				if ip == tc.want {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("addresses = %v, want %s", ips, tc.want)
+			}
+		})
+	}
+}
