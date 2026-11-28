@@ -22,7 +22,7 @@ func TestEndToEndOverUDP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen for client: %v", err)
 	}
-	dnsServer := &dns.Server{PacketConn: packetConn, Handler: dns.HandlerFunc(s.serve)}
+	dnsServer := newUDPServer(packetConn, dns.HandlerFunc(s.serve))
 	started := make(chan struct{})
 	dnsServer.NotifyStartedFunc = func() { close(started) }
 	go func() { _ = dnsServer.ActivateAndServe() }()
@@ -46,6 +46,54 @@ func TestEndToEndOverUDP(t *testing.T) {
 	}
 	if resp.IsEdns0() == nil {
 		t.Fatal("response must carry OPT")
+	}
+}
+
+// TestEndToEndPaddedQueryOverUDP guards the UDP read buffer: a query larger
+// than the miekg/dns 512-byte default must be read whole instead of being
+// truncated and answered with FORMERR.
+func TestEndToEndPaddedQueryOverUDP(t *testing.T) {
+	cn, _ := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
+	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
+	s := New(Options{UpstreamTimeout: 2 * time.Second, CacheMaxTTL: time.Minute}, cn, foreign,
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(10, time.Minute), nftset.NewWriter(nil, nil))
+
+	packetConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for client: %v", err)
+	}
+	dnsServer := newUDPServer(packetConn, dns.HandlerFunc(s.serve))
+	started := make(chan struct{})
+	dnsServer.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = dnsServer.ActivateAndServe() }()
+	t.Cleanup(func() { _ = dnsServer.Shutdown() })
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("DNS server did not start")
+	}
+
+	req := request(dns.TypeA)
+	req.SetEdns0(4096, false)
+	req.IsEdns0().Option = append(req.IsEdns0().Option, &dns.EDNS0_PADDING{Padding: make([]byte, 800)})
+	packed, err := req.Pack()
+	if err != nil {
+		t.Fatalf("pack padded query: %v", err)
+	}
+	if len(packed) <= dns.MinMsgSize {
+		t.Fatalf("padded query is only %d bytes, not over %d", len(packed), dns.MinMsgSize)
+	}
+
+	client := &dns.Client{Net: "udp", Timeout: 2 * time.Second, UDPSize: 4096}
+	resp, _, err := client.Exchange(req, packetConn.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("DNS exchange: %v", err)
+	}
+	if resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("Rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("answer = %v, want one A record", resp.Answer)
 	}
 }
 

@@ -21,6 +21,15 @@ import (
 const (
 	defaultUpstreamTimeout = 2 * time.Second
 	defaultMaxInflight     = 256
+
+	// ednsUDPSize is both the receive buffer of the UDP listener and the
+	// payload size advertised to clients. Reading less than we advertise
+	// would answer large EDNS0 queries with FORMERR.
+	ednsUDPSize = 4096
+
+	// nftLogInterval rate-limits nftables failure logs so one misconfigured
+	// set cannot emit a warning for every DNS answer.
+	nftLogInterval = 30 * time.Second
 )
 
 type Options struct {
@@ -40,6 +49,9 @@ type Server struct {
 	cache    *cache.Cache
 	nft      *nftset.Writer
 	inflight chan struct{}
+
+	nftLogMu sync.Mutex
+	nftLogAt time.Time
 }
 
 func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.Set, answerCache *cache.Cache, nft *nftset.Writer) *Server {
@@ -281,7 +293,7 @@ func buildResponse(req, upstreamMsg *dns.Msg, limit int) *dns.Msg {
 	// whether the request itself used EDNS0. RFC 3225 requires echoing the
 	// request's DO bit so a DNSSEC-aware client keeps the signatures we pass
 	// through.
-	resp.SetEdns0(4096, requestDO(req))
+	resp.SetEdns0(ednsUDPSize, requestDO(req))
 
 	if limit <= 0 {
 		limit = dns.MinMsgSize
@@ -353,7 +365,7 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	if cacheAllowed {
 		key := cache.Key(question.Name, question.Qtype, question.Qclass, do, cd)
 		if cached, ok := s.cache.Get(key); ok {
-			s.writeNFT(cached)
+			s.writeNFT(cached, s.china())
 			return buildResponse(req, cached, limit)
 		}
 	}
@@ -382,14 +394,18 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	cnResp = sanitizeAResponse(cnResp, question)
 	foreignResp = sanitizeAResponse(foreignResp, question)
 
-	choice := selector.Select(cnResp, foreignResp, s.china())
+	// Load the route table once: selection and the nftables write must classify
+	// the same answer with the same snapshot, even if a refresh lands between
+	// them.
+	china := s.china()
+	choice := selector.Select(cnResp, foreignResp, china)
 	if choice.Response == nil {
 		return errorResponse(req, dns.RcodeServerFailure)
 	}
 	if cacheAllowed && !choice.Response.Truncated {
 		s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do, cd), choice.Response, min(choice.TTL, s.opts.CacheMaxTTL))
 	}
-	s.writeNFT(choice.Response)
+	s.writeNFT(choice.Response, china)
 	return buildResponse(req, choice.Response, limit)
 }
 
@@ -588,7 +604,7 @@ func errorResponse(req *dns.Msg, rcode int) *dns.Msg {
 	}
 	resp.Rcode = rcode
 	resp.RecursionAvailable = true
-	resp.SetEdns0(4096, requestDO(req))
+	resp.SetEdns0(ednsUDPSize, requestDO(req))
 	return resp
 }
 
@@ -658,13 +674,21 @@ func splitByChina(msg *dns.Msg, china *chnroute.Set) (cn, foreign []net.IP) {
 	return cn, foreign
 }
 
-func (s *Server) writeNFT(msg *dns.Msg) {
+func (s *Server) writeNFT(msg *dns.Msg, china *chnroute.Set) {
 	if s.nft == nil {
 		return
 	}
-	cn, foreign := splitByChina(msg, s.china())
+	cn, foreign := splitByChina(msg, china)
 	if err := s.nft.AddIPs(cn, foreign); err != nil {
-		slog.Warn("failed to write nftables DNS address sets", "error", err)
+		s.nftLogMu.Lock()
+		shouldLog := time.Since(s.nftLogAt) >= nftLogInterval
+		if shouldLog {
+			s.nftLogAt = time.Now()
+		}
+		s.nftLogMu.Unlock()
+		if shouldLog {
+			slog.Warn("failed to write nftables DNS address sets", "error", err)
+		}
 	}
 }
 
@@ -691,7 +715,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			closeServers(servers)
 			return fmt.Errorf("listen UDP %s: %w", addr, err)
 		}
-		servers = append(servers, &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(s.serve)})
+		servers = append(servers, newUDPServer(pc, dns.HandlerFunc(s.serve)))
 	}
 	for _, addr := range s.opts.TCPBinds {
 		listener, err := net.Listen("tcp", addr)
@@ -725,6 +749,13 @@ func (s *Server) Serve(ctx context.Context) error {
 		return fmt.Errorf("DNS server stopped: %w", serveErr)
 	}
 	return nil
+}
+
+// newUDPServer sizes the read buffer to the same payload size advertised to
+// clients. The miekg/dns default is 512 bytes, which silently truncates larger
+// EDNS0 queries and answers them with FORMERR.
+func newUDPServer(pc net.PacketConn, handler dns.Handler) *dns.Server {
+	return &dns.Server{PacketConn: pc, Handler: handler, UDPSize: ednsUDPSize}
 }
 
 func closeServers(servers []*dns.Server) {
