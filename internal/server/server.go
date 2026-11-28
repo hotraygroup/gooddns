@@ -689,6 +689,18 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	if len(req.Answer) != 0 || len(req.Ns) != 0 {
 		return errorResponse(req, dns.RcodeFormatError)
 	}
+	// RFC 6891 §6.1.3: an unsupported EDNS version must be answered with
+	// BADVERS. This daemon speaks version 0; answering a version-1 query from
+	// the version-0 cache would tell the client its extension was understood.
+	if opt := req.IsEdns0(); opt != nil && opt.Version() != 0 {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.Rcode = dns.RcodeBadVers
+		resp.RecursionAvailable = true
+		resp.SetEdns0(ednsUDPSize, requestDO(req))
+		resp.IsEdns0().SetVersion(0)
+		return resp
+	}
 	// RFC 6891 §6.1.1: more than one OPT is a format error, and answering it
 	// is mandatory. countOPT is checked on every section so an OPT cannot be
 	// smuggled past by placing it outside Additional.

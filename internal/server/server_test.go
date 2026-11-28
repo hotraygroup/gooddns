@@ -4195,3 +4195,36 @@ func TestSanitizeRejectsUnrelatedProofWithoutSOA(t *testing.T) {
 		t.Fatalf("an unrelated NSEC entered Authority: %v", out.Ns)
 	}
 }
+
+// RFC 6891 §6.1.3: a request with an EDNS version we do not support must be
+// answered with BADVERS, and must not be served from a version-0 cache entry.
+func TestHandleRejectsUnsupportedEDNSVersion(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	// Warm the cache with a version-0 query.
+	v0 := request(dns.TypeA)
+	v0.SetEdns0(4096, false)
+	if resp := s.Handle(v0); resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("version-0 query failed: rcode=%d", resp.Rcode)
+	}
+
+	v1 := request(dns.TypeA)
+	v1.SetEdns0(4096, false)
+	v1.IsEdns0().SetVersion(1)
+	resp := s.Handle(v1)
+	if resp.Rcode != dns.RcodeBadVers {
+		t.Fatalf("version-1 query rcode = %d, want BADVERS (16)", resp.Rcode)
+	}
+	if len(resp.Answer) != 0 {
+		t.Fatalf("a version-1 query received answer data: %v", resp.Answer)
+	}
+}
