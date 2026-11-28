@@ -77,6 +77,35 @@ func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.S
 	if answerCache == nil {
 		answerCache = cache.New(0, 0)
 	}
+	if cn != nil {
+		// The cn group's answer is usable only when every address it carries
+		// is Chinese (and a local forwarding policy will reject a mixed one).
+		// Without this predicate, one cn upstream returning a mixed answer
+		// would settle the intra-group race, cancel the peer holding an
+		// all-China answer, and the selector would then fall through to the
+		// foreign group for a name cn had already resolved correctly.
+		cn.SetDecisive(func(msg *dns.Msg) bool {
+			if len(msg.Question) != 1 || msg.Question[0].Qtype != dns.TypeA {
+				// Only A answers are subject to the China/foreign policy.
+				return true
+			}
+			ips := selector.ARecords(msg)
+			if len(ips) == 0 {
+				// No A record: not a decisive positive answer either way.
+				return false
+			}
+			china := chinaFunc()
+			if china == nil {
+				return false
+			}
+			for _, ip := range ips {
+				if !china.IsChina(ip) {
+					return false
+				}
+			}
+			return true
+		})
+	}
 	return &Server{
 		opts: opts, cn: cn, foreign: foreign, china: chinaFunc, cache: answerCache, nft: nft,
 		inflight: make(chan struct{}, opts.MaxInflight),
@@ -244,7 +273,14 @@ func passthroughScore(msg *dns.Msg, question dns.Question) int {
 	if msg.Truncated {
 		return 1
 	}
-	if msg.Rcode != dns.RcodeSuccess || len(msg.Answer) == 0 {
+	// Only NOERROR and NXDOMAIN are statements about the name. Every other
+	// non-success rcode — NOTAUTH, YXDOMAIN, NOTZONE, BADVERS, the extended
+	// errors — describes a failure, and must not outrank a truncated answer
+	// that at least tells the client to retry.
+	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+		return 0
+	}
+	if msg.Rcode == dns.RcodeNameError || len(msg.Answer) == 0 {
 		return 2
 	}
 	for _, rr := range msg.Answer {

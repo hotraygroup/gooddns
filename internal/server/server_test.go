@@ -3204,3 +3204,110 @@ func TestPassthroughScoreOrdering(t *testing.T) {
 			passthroughScore(truncated, q), passthroughScore(failure, q))
 	}
 }
+
+// The intra-group race must respect the answer-selection policy. One cn
+// upstream returning a mixed answer (some addresses not Chinese) must not
+// settle the race and cancel a peer holding an all-China answer: the selector
+// would then reject the mixed one and fall through to the foreign group for a
+// name the cn group had already resolved correctly.
+func TestMixedCNUpstreamCannotForceForeignAnswer(t *testing.T) {
+	mixedAnswer := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, ip := range []string{"1.1.1.1", "8.8.8.8"} {
+			rr, _ := dns.NewRR("test.com. 60 IN A " + ip)
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	}
+	allChina := func(req *dns.Msg) *dns.Msg {
+		time.Sleep(150 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	foreignAnswer := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 9.9.9.9")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+
+	mixedAddr := listenFakeUpstream(t, mixedAnswer)
+	allChinaAddr := listenFakeUpstream(t, allChina)
+	foreignAddr := listenFakeUpstream(t, foreignAnswer)
+
+	cnGroup := upstream.NewGroup([]string{mixedAddr, allChinaAddr}, 3*time.Second)
+	foreignGroup := upstream.NewGroup([]string{foreignAddr}, 3*time.Second)
+	s := testServer(t, cnGroup, foreignGroup, false)
+
+	resp := s.Handle(request(dns.TypeA))
+	var ips []string
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			ips = append(ips, a.A.String())
+		}
+	}
+	if len(ips) == 1 && ips[0] == "9.9.9.9" {
+		t.Fatalf("one mixed cn upstream forced the foreign answer: %v", ips)
+	}
+	for _, ip := range ips {
+		if ip == "8.8.8.8" {
+			t.Fatalf("the client got the mixed answer: %v", ips)
+		}
+	}
+}
+
+// listenFakeUpstream starts a UDP-only fake upstream and returns its address.
+func listenFakeUpstream(t *testing.T, respond func(*dns.Msg) *dns.Msg) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	mux := dns.NewServeMux()
+	mux.HandleFunc(".", func(w dns.ResponseWriter, r *dns.Msg) {
+		_ = w.WriteMsg(respond(r))
+	})
+	srv := &dns.Server{PacketConn: pc, Handler: mux}
+	go srv.ActivateAndServe()
+	t.Cleanup(func() { srv.Shutdown() })
+	return pc.LocalAddr().String()
+}
+
+// A "complete negative" is a statement about the name: NODATA or NXDOMAIN.
+// Every other non-success rcode describes a failure, and must not outrank a
+// truncated answer that at least tells the client to retry over TCP.
+func TestPassthroughScoreTreatsOnlyRealNegativesAsComplete(t *testing.T) {
+	q := dns.Question{Name: "test.com.", Qtype: dns.TypeAAAA, Qclass: dns.ClassINET}
+	truncated := new(dns.Msg)
+	truncated.SetQuestion("test.com.", dns.TypeAAAA)
+	truncated.Truncated = true
+	rr, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::1")
+	truncated.Answer = []dns.RR{rr}
+	if passthroughScore(truncated, q) == 0 {
+		t.Fatal("a truncated answer must outrank a protocol failure")
+	}
+
+	for _, rcode := range []int{dns.RcodeNotAuth, dns.RcodeYXDomain, dns.RcodeNotZone, dns.RcodeBadVers} {
+		m := new(dns.Msg)
+		m.SetQuestion("test.com.", dns.TypeAAAA)
+		m.Rcode = rcode
+		if got := passthroughScore(m, q); got > 0 {
+			t.Errorf("%s scored %d; only NODATA and NXDOMAIN are complete negatives",
+				dns.RcodeToString[rcode], got)
+		}
+	}
+	// NODATA and NXDOMAIN keep their rank.
+	for _, rcode := range []int{dns.RcodeSuccess, dns.RcodeNameError} {
+		m := new(dns.Msg)
+		m.SetQuestion("test.com.", dns.TypeAAAA)
+		m.Rcode = rcode
+		if got := passthroughScore(m, q); got != 2 {
+			t.Errorf("%s scored %d, want 2", dns.RcodeToString[rcode], got)
+		}
+	}
+}

@@ -15,7 +15,20 @@ type Group struct {
 	addrs    []string
 	timeout  time.Duration
 	udp, tcp dns.Client
+
+	// decisive, when set, must additionally accept a reply before it settles
+	// the intra-group race. The default check knows only DNS structure; a
+	// caller with an answer-selection policy needs more. Without it, one
+	// configured upstream that returns an answer the policy will reject can
+	// cancel a peer holding the answer the policy wants, and the client ends
+	// up with the other group's result.
+	decisive func(*dns.Msg) bool
 }
+
+// SetDecisive installs a predicate that must accept a reply before it ends the
+// intra-group race. A nil or non-accepting verdict only keeps the reply as a
+// candidate; it never discards it.
+func (g *Group) SetDecisive(fn func(*dns.Msg) bool) { g.decisive = fn }
 
 func NewGroup(addrs []string, timeout time.Duration) *Group {
 	normalized := make([]string, len(addrs))
@@ -100,7 +113,7 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 			}
 			// A reply carrying an answer settles the race: no peer can do
 			// better, so cancel the rest and return without waiting at all.
-			if answered(r.msg, msg) {
+			if answered(r.msg, msg) && g.acceptable(r.msg) {
 				cancel()
 				return r.msg, nil
 			}
@@ -148,6 +161,11 @@ func negativeGrace(timeout time.Duration) time.Duration {
 		grace = negativeGraceCeiling
 	}
 	return grace
+}
+
+// acceptable applies the caller's policy predicate when one is installed.
+func (g *Group) acceptable(msg *dns.Msg) bool {
+	return g.decisive == nil || g.decisive(msg)
 }
 
 // answered reports whether msg settles the race: a successful, untruncated
@@ -205,26 +223,37 @@ func answered(msg, req *dns.Msg) bool {
 
 // answeringOwners returns the names whose records answer this question: the
 // qname plus every name reachable from it through CNAMEs in the answer.
+//
+// The CNAMEs are indexed by owner once, then the chain is walked from the qname.
+// Rescanning the answer per discovered name would be quadratic in the number of
+// records — a hostile answer with thousands of CNAMEs would spend milliseconds
+// here for every reply, on a path that runs before the race can be settled.
 func answeringOwners(msg *dns.Msg, qname string, qclass uint16) map[string]struct{} {
-	owners := map[string]struct{}{qname: {}}
-	// Iterate to a fixed point so a chain can be discovered in any order.
-	for changed := true; changed; {
-		changed = false
-		for _, rr := range msg.Answer {
-			cname, ok := rr.(*dns.CNAME)
-			if !ok || cname.Hdr.Class != qclass {
-				continue
-			}
-			owner := strings.ToLower(cname.Hdr.Name)
-			if _, known := owners[owner]; !known {
-				continue
-			}
-			target := strings.ToLower(cname.Target)
-			if _, seen := owners[target]; !seen {
-				owners[target] = struct{}{}
-				changed = true
-			}
+	targets := make(map[string]string, len(msg.Answer))
+	for _, rr := range msg.Answer {
+		cname, ok := rr.(*dns.CNAME)
+		if !ok || cname.Hdr.Class != qclass {
+			continue
 		}
+		owner := strings.ToLower(cname.Hdr.Name)
+		// A conflicting duplicate makes the chain ambiguous; keep the first and
+		// let the answer filter deal with the rest.
+		if _, exists := targets[owner]; !exists {
+			targets[owner] = strings.ToLower(cname.Target)
+		}
+	}
+	owners := map[string]struct{}{qname: {}}
+	for name := qname; ; {
+		target, ok := targets[name]
+		if !ok {
+			break
+		}
+		if _, seen := owners[target]; seen {
+			// A loop: stop rather than walk forever.
+			break
+		}
+		owners[target] = struct{}{}
+		name = target
 	}
 	return owners
 }

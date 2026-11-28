@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/miekg/dns"
 	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -926,5 +927,54 @@ func TestNegativeGraceBoundaries(t *testing.T) {
 		if got := negativeGrace(tc.timeout); got != tc.want {
 			t.Errorf("negativeGrace(%v) = %v, want %v", tc.timeout, got, tc.want)
 		}
+	}
+}
+
+// answeringOwners must stay linear in the number of records. A 64 KiB response
+// holds at most a few thousand minimally-encoded CNAMEs, so a handful of
+// milliseconds is the ceiling; a quadratic walk (the previous implementation)
+// spent far longer and ran on the path before a race could be settled.
+func TestAnsweringOwnersStaysLinear(t *testing.T) {
+	build := func(n int) *dns.Msg {
+		m := new(dns.Msg)
+		for i := 0; i < n; i++ {
+			m.Answer = append(m.Answer, &dns.CNAME{
+				Hdr:    dns.RR_Header{Name: "n" + strconv.Itoa(i) + ".test.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET},
+				Target: "n" + strconv.Itoa(i+1) + ".test.",
+			})
+		}
+		return m
+	}
+	const n = 5000
+	start := time.Now()
+	owners := answeringOwners(build(n), "n0.test.", dns.ClassINET)
+	elapsed := time.Since(start)
+	if len(owners) != n+1 {
+		t.Fatalf("owners = %d, want %d", len(owners), n+1)
+	}
+	if elapsed > 50*time.Millisecond {
+		t.Fatalf("answeringOwners took %v for %d records; the walk is not linear", elapsed, n)
+	}
+}
+
+// A CNAME loop must not make the walk spin.
+func TestAnsweringOwnersStopsAtLoop(t *testing.T) {
+	m := new(dns.Msg)
+	m.Answer = []dns.RR{
+		&dns.CNAME{Hdr: dns.RR_Header{Name: "a.test.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET}, Target: "b.test."},
+		&dns.CNAME{Hdr: dns.RR_Header{Name: "b.test.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET}, Target: "a.test."},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		owners := answeringOwners(m, "a.test.", dns.ClassINET)
+		if len(owners) > 3 {
+			t.Errorf("loop produced %d owners", len(owners))
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("answeringOwners did not terminate on a CNAME loop")
 	}
 }
