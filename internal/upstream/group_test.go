@@ -758,3 +758,39 @@ func TestGroupSingleAddressNegativeIsImmediate(t *testing.T) {
 		t.Fatalf("rcode = %d, want NXDOMAIN", resp.Rcode)
 	}
 }
+
+// Within the grace window a better negative replaces a worse one. These are
+// the replacements replyRank exists for.
+func TestGroupBetterNegativeReplacesWorse(t *testing.T) {
+	mk := func(delay time.Duration, rcode int) string {
+		return fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			time.Sleep(delay)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Rcode = rcode
+			_ = w.WriteMsg(m)
+		})
+	}
+	tests := []struct {
+		name  string
+		first int
+		later int
+	}{
+		{"NXDOMAIN replaces REFUSED", dns.RcodeRefused, dns.RcodeNameError},
+		{"NODATA replaces NXDOMAIN", dns.RcodeNameError, dns.RcodeSuccess},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewGroup([]string{mk(0, tc.first), mk(50*time.Millisecond, tc.later)}, 5*time.Second)
+			req := new(dns.Msg)
+			req.SetQuestion("x.test.", dns.TypeA)
+			resp, err := g.Query(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			if resp.Rcode != tc.later {
+				t.Fatalf("rcode = %d, want %d", resp.Rcode, tc.later)
+			}
+		})
+	}
+}
