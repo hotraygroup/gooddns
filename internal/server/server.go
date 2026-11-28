@@ -136,15 +136,21 @@ func selectableAsChinaOnly(msg *dns.Msg, china *chnroute.Set) bool {
 		return false
 	}
 	ips := sanitisableARecords(msg, msg.Question[0])
-	if len(ips) == 0 {
-		return false
-	}
+	// An unspecified address is not a destination: selector.ARecords filters it
+	// out of the policy check, so this predicate must skip it too rather than
+	// treat its presence as disqualifying. Any other non-China address does
+	// disqualify the reply.
+	usable := 0
 	for _, ip := range ips {
-		if ip.IsUnspecified() || !china.IsChina(ip) {
+		if ip.IsUnspecified() {
+			continue
+		}
+		usable++
+		if !china.IsChina(ip) {
 			return false
 		}
 	}
-	return true
+	return usable > 0
 }
 
 // sanitisableARecords returns the addresses an A/IN answer would deliver after

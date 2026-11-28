@@ -3583,3 +3583,62 @@ func TestNFTWriteUsesTheDeliveredAnswer(t *testing.T) {
 		t.Fatal("the delivered set was already claimed, so the writer saw something else")
 	}
 }
+
+// `selectableAsChinaOnly` drives the early exit, so it must agree exactly with
+// selector.Select's all-China branch. Any divergence either skips the foreign
+// group when its reply would have changed the outcome, or adds latency by
+// waiting for a group that cannot.
+func TestSelectableAsChinaOnlyMatchesSelect(t *testing.T) {
+	china := chinaSet(t)
+	question := dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	// A foreign reply carrying an A record, so cn can only win via allChina.
+	foreignWithA := new(dns.Msg)
+	foreignWithA.SetQuestion("test.com.", dns.TypeA)
+	foreignWithA.Response = true
+	rr, err := dns.NewRR("test.com. 60 IN A 9.9.9.9")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	foreignWithA.Answer = []dns.RR{rr}
+
+	tests := []struct {
+		name   string
+		answer []string
+	}{
+		{"all China", []string{"test.com. 60 IN A 1.1.1.1"}},
+		{"all China, several", []string{"test.com. 60 IN A 1.1.1.1", "test.com. 60 IN A 223.5.5.5"}},
+		{"mixed", []string{"test.com. 60 IN A 1.1.1.1", "test.com. 60 IN A 8.8.8.8"}},
+		{"all foreign", []string{"test.com. 60 IN A 8.8.8.8"}},
+		{"unspecified only", []string{"test.com. 60 IN A 0.0.0.0"}},
+		{"China plus unspecified", []string{"test.com. 60 IN A 1.1.1.1", "test.com. 60 IN A 0.0.0.0"}},
+		{"foreign plus unspecified", []string{"test.com. 60 IN A 8.8.8.8", "test.com. 60 IN A 0.0.0.0"}},
+		{"unrelated owner", []string{"evil.example. 60 IN A 1.1.1.1"}},
+		{"chain to a China address", []string{"test.com. 60 IN CNAME a.test.", "a.test. 60 IN A 1.1.1.1"}},
+		{"chain to a foreign address", []string{"test.com. 60 IN CNAME a.test.", "a.test. 60 IN A 8.8.8.8"}},
+		{"A at a CNAME owner", []string{"test.com. 60 IN CNAME a.test.", "test.com. 60 IN A 1.1.1.1"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("test.com.", dns.TypeA)
+			msg.Response = true
+			for _, text := range tc.answer {
+				record, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, record)
+			}
+
+			predicate := selectableAsChinaOnly(msg, china)
+			sanitized := sanitizeAResponse(msg.Copy(), question)
+			selectsCN := false
+			if sanitized != nil {
+				selectsCN = selector.Select(sanitized, foreignWithA.Copy(), china).Source == selector.SourceCN
+			}
+			if predicate != selectsCN {
+				t.Fatalf("predicate=%v, Select picks cn=%v: the early exit would skip a group that matters", predicate, selectsCN)
+			}
+		})
+	}
+}
