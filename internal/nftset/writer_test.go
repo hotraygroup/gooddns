@@ -6,6 +6,8 @@ import (
 	"net"
 	"strings"
 	"testing"
+
+	"github.com/google/nftables"
 )
 
 func cfg(side string) *config.NftSet {
@@ -98,7 +100,50 @@ func TestIP6Skip(t *testing.T) {
 	w.writeFn = func(*target, []net.IP) error { calls++; return nil }
 	_ = w.AddIPs(ips("1.1.1.1"), nil)
 	if calls != 0 {
-		t.Fatal(calls)
+		t.Fatalf("ip6 target received %d write call(s)", calls)
+	}
+	if w.Enabled() {
+		t.Fatal("Enabled() must be false when the only target is an ignored ip6 set")
+	}
+}
+
+func TestSetIDCachesLookup(t *testing.T) {
+	tg := &target{table: "t", set: "s"}
+	sentinel := &nftables.Set{}
+	calls := 0
+	tg.lookup = func(*target) (*nftables.Set, error) {
+		calls++
+		return sentinel, nil
+	}
+	first, err := tg.setID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := tg.setID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || first != sentinel || second != sentinel {
+		t.Fatalf("lookups=%d first=%p second=%p, want one cached lookup", calls, first, second)
+	}
+}
+
+func TestSetIDBacksOffAfterError(t *testing.T) {
+	tg := &target{table: "t", set: "s"}
+	calls := 0
+	boom := errors.New("boom")
+	tg.lookup = func(*target) (*nftables.Set, error) {
+		calls++
+		return nil, boom
+	}
+	if _, err := tg.setID(); !errors.Is(err, boom) {
+		t.Fatalf("first error = %v, want %v", err, boom)
+	}
+	if _, err := tg.setID(); !errors.Is(err, boom) {
+		t.Fatalf("second error = %v, want the cached %v", err, boom)
+	}
+	if calls != 1 {
+		t.Fatalf("lookups=%d, want 1 while the backoff is active", calls)
 	}
 }
 

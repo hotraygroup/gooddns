@@ -5,16 +5,30 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
+	"time"
 
 	"github.com/google/nftables"
 	"gooddns/internal/config"
 )
 
+// lookupRetryInterval keeps a missing table/set or a permission error from
+// turning every DNS answer into a fresh netlink round trip. The cached error is
+// returned until the interval expires, then the lookup is retried once.
+const lookupRetryInterval = 30 * time.Second
+
 type target struct {
 	family nftables.TableFamily
 	table  string
 	set    string
-	v6     bool
+
+	// lookup resolves the set and is overridable in tests.
+	lookup func(*target) (*nftables.Set, error)
+
+	mu       sync.Mutex
+	resolved *nftables.Set
+	retryAt  time.Time
+	lastErr  error
 }
 
 type Writer struct {
@@ -43,9 +57,11 @@ func newTarget(cfg *config.NftSet) *target {
 	case "ip":
 		t.family = nftables.TableFamilyIPv4
 	case "ip6":
-		t.family, t.v6 = nftables.TableFamilyIPv6, true
+		// gooddns writes IPv4 elements only; an ip6 set can never be used.
+		// Returning nil keeps Enabled() honest.
 		slog.Warn("ignoring IPv6 nftables set: gooddns only writes IPv4 elements",
 			"table", cfg.Table, "set", cfg.Set)
+		return nil
 	default:
 		slog.Warn("ignoring nftables set with unsupported family",
 			"family", cfg.Family, "table", cfg.Table, "set", cfg.Set)
@@ -63,7 +79,7 @@ func (w *Writer) AddIPs(cn, foreign []net.IP) error {
 		target *target
 		ips    []net.IP
 	}{{"cn", w.cn, cn}, {"foreign", w.foreign, foreign}} {
-		if side.target == nil || len(side.ips) == 0 || side.target.v6 {
+		if side.target == nil || len(side.ips) == 0 {
 			continue
 		}
 		if err := w.writeFn(side.target, side.ips); err != nil {
@@ -83,20 +99,68 @@ func writeSet(t *target, ips []net.IP) error {
 	if len(elems) == 0 {
 		return nil
 	}
+	set, err := t.setID()
+	if err != nil {
+		return err
+	}
+	// Only the element add needs a live connection; the table and set were
+	// resolved once and are reused for every answer.
 	conn := &nftables.Conn{}
-	tbl, err := conn.ListTableOfFamily(t.table, t.family)
-	if err != nil {
-		return fmt.Errorf("find table %s: %w", t.table, err)
-	}
-	set, err := conn.GetSetByName(tbl, t.set)
-	if err != nil {
-		return fmt.Errorf("get set %s: %w", t.set, err)
-	}
 	if err := conn.SetAddElements(set, elems); err != nil {
+		t.forgetSet()
 		return fmt.Errorf("add elements to %s/%s: %w", t.table, t.set, err)
 	}
 	if err := conn.Flush(); err != nil {
+		// The set may have been recreated underneath us; resolve it again on
+		// the next write.
+		t.forgetSet()
 		return fmt.Errorf("flush %s/%s: %w", t.table, t.set, err)
 	}
 	return nil
+}
+
+// setID returns the cached nftables set, resolving it on first use. Failed
+// lookups are cached for lookupRetryInterval.
+func (t *target) setID() (*nftables.Set, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.resolved != nil {
+		return t.resolved, nil
+	}
+	if time.Now().Before(t.retryAt) {
+		return nil, t.lastErr
+	}
+	lookup := t.lookup
+	if lookup == nil {
+		lookup = netlinkLookup
+	}
+	set, err := lookup(t)
+	if err != nil {
+		t.retryAt = time.Now().Add(lookupRetryInterval)
+		t.lastErr = err
+		return nil, err
+	}
+	t.resolved = set
+	t.retryAt = time.Time{}
+	t.lastErr = nil
+	return set, nil
+}
+
+func (t *target) forgetSet() {
+	t.mu.Lock()
+	t.resolved = nil
+	t.mu.Unlock()
+}
+
+func netlinkLookup(t *target) (*nftables.Set, error) {
+	conn := &nftables.Conn{}
+	tbl, err := conn.ListTableOfFamily(t.table, t.family)
+	if err != nil {
+		return nil, fmt.Errorf("find table %s: %w", t.table, err)
+	}
+	set, err := conn.GetSetByName(tbl, t.set)
+	if err != nil {
+		return nil, fmt.Errorf("get set %s: %w", t.set, err)
+	}
+	return set, nil
 }
