@@ -31,12 +31,22 @@ func New(size int, maxTTL time.Duration) *Cache {
 	}
 	return c
 }
-func Key(name string, qtype, qclass uint16, do bool) string {
-	dnskey := "0"
-	if do {
-		dnskey = "1"
+
+// Key identifies a cached answer. The DO and CD bits are part of the key
+// because both change what a validating upstream is allowed to return: DO asks
+// for RRSIGs, and CD asks the upstream to hand back data it could not validate.
+func Key(name string, qtype, qclass uint16, do, cd bool) string {
+	return strings.ToLower(name) + "|" +
+		strconv.Itoa(int(qtype)) + "|" +
+		strconv.Itoa(int(qclass)) + "|" +
+		boolDigit(do) + boolDigit(cd)
+}
+
+func boolDigit(v bool) string {
+	if v {
+		return "1"
 	}
-	return strings.ToLower(name) + "|" + strconv.Itoa(int(qtype)) + "|" + strconv.Itoa(int(qclass)) + "|" + dnskey
+	return "0"
 }
 func (c *Cache) Get(key string) (*dns.Msg, bool) {
 	if c.lru == nil {

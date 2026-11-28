@@ -278,8 +278,10 @@ func buildResponse(req, upstreamMsg *dns.Msg, limit int) *dns.Msg {
 		}
 	}
 	// The client-facing OPT advertises a large receive buffer, regardless of
-	// whether the request itself used EDNS0.
-	resp.SetEdns0(4096, false)
+	// whether the request itself used EDNS0. RFC 3225 requires echoing the
+	// request's DO bit so a DNSSEC-aware client keeps the signatures we pass
+	// through.
+	resp.SetEdns0(4096, requestDO(req))
 
 	if limit <= 0 {
 		limit = dns.MinMsgSize
@@ -343,12 +345,13 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	inClass := question.Qclass == dns.ClassINET
 	isA := question.Qtype == dns.TypeA && inClass
 	do, ecs := ednsFlags(req)
+	cd := req.CheckingDisabled
 	// A cached answer must not be replayed for a request whose EDNS inputs
 	// would have produced a different one. ECS is per-client and fine-grained,
 	// so keying on it would let clients flood the cache; bypass it instead.
 	cacheAllowed := isA && !ecs
 	if cacheAllowed {
-		key := cache.Key(question.Name, question.Qtype, question.Qclass, do)
+		key := cache.Key(question.Name, question.Qtype, question.Qclass, do, cd)
 		if cached, ok := s.cache.Get(key); ok {
 			s.writeNFT(cached)
 			return buildResponse(req, cached, limit)
@@ -384,7 +387,7 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 		return errorResponse(req, dns.RcodeServerFailure)
 	}
 	if cacheAllowed && !choice.Response.Truncated {
-		s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do), choice.Response, min(choice.TTL, s.opts.CacheMaxTTL))
+		s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do, cd), choice.Response, min(choice.TTL, s.opts.CacheMaxTTL))
 	}
 	s.writeNFT(choice.Response)
 	return buildResponse(req, choice.Response, limit)
@@ -585,8 +588,16 @@ func errorResponse(req *dns.Msg, rcode int) *dns.Msg {
 	}
 	resp.Rcode = rcode
 	resp.RecursionAvailable = true
-	resp.SetEdns0(4096, false)
+	resp.SetEdns0(4096, requestDO(req))
 	return resp
+}
+
+func requestDO(req *dns.Msg) bool {
+	if req == nil {
+		return false
+	}
+	opt := req.IsEdns0()
+	return opt != nil && opt.Do()
 }
 
 func filterIPv6Response(msg *dns.Msg, qname string) {

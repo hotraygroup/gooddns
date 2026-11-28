@@ -15,25 +15,30 @@ func testMsg(ttl uint32) *dns.Msg {
 	return m
 }
 func TestKeyNormalizesCase(t *testing.T) {
-	if Key("ExAmPlE.com.", dns.TypeA, dns.ClassINET, false) != Key("example.com.", dns.TypeA, dns.ClassINET, false) {
+	if Key("ExAmPlE.com.", dns.TypeA, dns.ClassINET, false, false) != Key("example.com.", dns.TypeA, dns.ClassINET, false, false) {
 		t.Error("keys should be case-insensitive")
 	}
-	if Key("example.com.", dns.TypeA, dns.ClassINET, false) == Key("example.com.", dns.TypeAAAA, dns.ClassINET, false) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false) == Key("example.com.", dns.TypeAAAA, dns.ClassINET, false, false) {
 		t.Error("different qtypes must produce different keys")
 	}
-	if Key("example.com.", dns.TypeA, dns.ClassINET, false) == Key("example.com.", dns.TypeA, dns.ClassCHAOS, false) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false) == Key("example.com.", dns.TypeA, dns.ClassCHAOS, false, false) {
 		t.Error("different qclasses must produce different keys")
 	}
 	// The DO bit changes whether the upstream returns RRSIG records, so a
 	// cached non-DNSSEC answer must not be replayed to a DNSSEC-aware client.
-	if Key("example.com.", dns.TypeA, dns.ClassINET, false) == Key("example.com.", dns.TypeA, dns.ClassINET, true) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false) == Key("example.com.", dns.TypeA, dns.ClassINET, true, false) {
 		t.Error("different DO bits must produce different keys")
+	}
+	// CD asks a validating upstream to return data it could not validate, so
+	// the two modes must not share an entry either.
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false) == Key("example.com.", dns.TypeA, dns.ClassINET, false, true) {
+		t.Error("different CD bits must produce different keys")
 	}
 }
 func TestGetSetHit(t *testing.T) {
 	c := New(10, 600*time.Second)
-	c.Set(Key("a.com.", dns.TypeA, dns.ClassINET, false), testMsg(60), 60*time.Second)
-	got, ok := c.Get(Key("a.com.", dns.TypeA, dns.ClassINET, false))
+	c.Set(Key("a.com.", dns.TypeA, dns.ClassINET, false, false), testMsg(60), 60*time.Second)
+	got, ok := c.Get(Key("a.com.", dns.TypeA, dns.ClassINET, false, false))
 	if !ok || len(got.Answer) != 1 {
 		t.Fatal("expected hit")
 	}

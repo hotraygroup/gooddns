@@ -998,6 +998,79 @@ func TestHandleDoesNotCacheECSQueries(t *testing.T) {
 	}
 }
 
+func TestHandleSeparatesCDCache(t *testing.T) {
+	// A validating upstream may return data for a CD=1 query that it would
+	// withhold for CD=0, so the two must not share a cache entry.
+	cn, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+		ip := "1.1.1.1"
+		if req.CheckingDisabled {
+			ip = "9.9.9.9"
+		}
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, err := dns.NewRR("test.com. 60 IN A " + ip)
+		if err != nil {
+			t.Fatalf("build fake answer: %v", err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+		return msg
+	})
+	foreign := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
+	s := testServer(t, cn, foreign, false)
+
+	cd := request(dns.TypeA)
+	cd.CheckingDisabled = true
+	first := s.Handle(cd)
+	if len(first.Answer) != 1 || first.Answer[0].(*dns.A).A.String() != "9.9.9.9" {
+		t.Fatalf("CD=1 answer = %v, want 9.9.9.9", first.Answer)
+	}
+	second := s.Handle(request(dns.TypeA))
+	if len(second.Answer) != 1 || second.Answer[0].(*dns.A).A.String() != "1.1.1.1" {
+		t.Fatalf("CD=0 answer = %v, want 1.1.1.1", second.Answer)
+	}
+}
+
+func TestHandleEchoesDOBit(t *testing.T) {
+	cn, _ := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
+	foreign := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
+	s := testServer(t, cn, foreign, false)
+
+	doQuery := func() *dns.Msg {
+		req := request(dns.TypeA)
+		req.SetEdns0(4096, true)
+		return req
+	}
+	// First request is a cache miss, the second a cache hit: both must echo DO.
+	for i := range 2 {
+		resp := s.Handle(doQuery())
+		opt := resp.IsEdns0()
+		if opt == nil || !opt.Do() {
+			t.Fatalf("request %d: response OPT = %v, want DO set", i+1, opt)
+		}
+	}
+	plain := s.Handle(request(dns.TypeA))
+	if opt := plain.IsEdns0(); opt == nil || opt.Do() {
+		t.Fatalf("plain response OPT = %v, want DO clear", opt)
+	}
+}
+
+func TestHandleEchoesDOBitOnError(t *testing.T) {
+	cn, _ := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
+	foreign := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
+	s := testServer(t, cn, foreign, false)
+
+	req := request(dns.TypeA)
+	req.SetEdns0(4096, true)
+	req.Question = append(req.Question, req.Question[0]) // two questions -> FORMERR
+	resp := s.Handle(req)
+	if resp.Rcode != dns.RcodeFormatError {
+		t.Fatalf("Rcode = %s, want FORMERR", dns.RcodeToString[resp.Rcode])
+	}
+	if opt := resp.IsEdns0(); opt == nil || !opt.Do() {
+		t.Fatalf("error response OPT = %v, want DO set", opt)
+	}
+}
+
 func TestHandleRetriesOverTCPAfterUDPTimeout(t *testing.T) {
 	mux := dns.NewServeMux()
 	mux.HandleFunc(".", func(w dns.ResponseWriter, req *dns.Msg) {
