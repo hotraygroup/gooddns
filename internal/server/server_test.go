@@ -4666,3 +4666,77 @@ func TestDropIPv6DoesNotLetAnEmptiedReplyWin(t *testing.T) {
 		t.Fatalf("the CNAME chain was lost to a reply the filter erases: %v", resp.Answer)
 	}
 }
+
+// `survivesIPv6Filter` must mirror what the filter actually does. Only AAAA
+// records are removed and only the ipv6hint key is stripped from an SVCB or
+// HTTPS record — the record survives with its other keys. A negative or
+// truncated reply is untouched. Treating any of those as "the filter will
+// empty this" made drop-ipv6 turn valid NXDOMAIN/NODATA answers into SERVFAIL
+// and discard foreign HTTPS records that carried an ipv4hint beside the hint.
+func TestSurvivesIPv6FilterMirrorsTheFilter(t *testing.T) {
+	build := func(texts ...string) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeAAAA)
+		msg.Response = true
+		for _, text := range texts {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	}
+
+	cases := []struct {
+		name string
+		msg  *dns.Msg
+		want bool
+	}{
+		{"an empty answer is a negative the filter leaves alone", build(), true},
+		{"a truncated reply is untouched", func() *dns.Msg {
+			m := build()
+			m.Truncated = true
+			return m
+		}(), true},
+		{"an AAAA is removed", build("t.test. 60 IN AAAA 2001:db8::1"), false},
+		{"an HTTPS record survives with its hint stripped",
+			build(`t.test. 60 IN HTTPS 1 . alpn="h2" ipv6hint="2001:db8::1"`), true},
+		{"a CNAME survives", build("t.test. 60 IN CNAME a.test."), true},
+		{"a signature over a removed AAAA does not count",
+			build("t.test. 60 IN AAAA 2001:db8::1",
+				"t.test. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 1 t.test. AAAA"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := survivesIPv6Filter(tc.msg); got != tc.want {
+				t.Fatalf("survives = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// And end to end: a foreign NXDOMAIN must still reach the client when the
+	// cn group refuses.
+	nxdomain := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test. 60 IN SOA ns.test. hostmaster.test. 1 2 3 4 60")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	})
+	refused := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeRefused
+		return msg
+	})
+	s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
+		upstream.NewGroup([]string{refused}, time.Second),
+		upstream.NewGroup([]string{nxdomain}, time.Second),
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+	if resp := s.Handle(requestForName("t.test.", dns.TypeAAAA)); resp.Rcode != dns.RcodeNameError {
+		t.Fatalf("drop-ipv6 turned a foreign NXDOMAIN into rcode %d (%s)",
+			resp.Rcode, dns.RcodeToString[resp.Rcode])
+	}
+}

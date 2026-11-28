@@ -155,30 +155,34 @@ func answerIsAllChina(msg *dns.Msg, china *chnroute.Set) bool {
 	return usable > 0
 }
 
-// survivesIPv6Filter reports whether msg carries at least one record that
-// filterIPv6Response will keep. Without it a reply of nothing but AAAA records
-// — or an HTTPS/SVCB record whose only value is ipv6hint — settles the race,
-// the filter then strips it, and the client receives an empty answer while a
-// peer whose answer would have survived was cancelled.
+// survivesIPv6Filter reports whether filterIPv6Response will keep anything
+// from this reply. It mirrors what the filter actually does, which is narrower
+// than "contains an AAAA": only AAAA records are removed and only the
+// ipv6hint key is stripped from an SVCB/HTTPS record — the record itself
+// survives with its other keys. A reply with no answers, a negative, or a
+// truncated message is untouched by the filter and therefore survives.
 func survivesIPv6Filter(msg *dns.Msg) bool {
 	if msg == nil {
 		return false
 	}
+	// The filter only rewrites a positive answer; a negative or truncated
+	// reply passes through unchanged.
+	if msg.Rcode != dns.RcodeSuccess || msg.Truncated || len(msg.Answer) == 0 {
+		return true
+	}
 	for _, rr := range msg.Answer {
-		switch record := rr.(type) {
-		case *dns.AAAA, *dns.RRSIG:
-			// Removed by the filter, or covering a record it removed.
-		case *dns.SVCB:
-			if !usesIPv6Hint(record.Value) {
-				return true
-			}
-		case *dns.HTTPS:
-			if !usesIPv6Hint(record.Value) {
+		switch rr.(type) {
+		case *dns.AAAA:
+			// Removed.
+		case *dns.RRSIG:
+			// Dropped only when it covers a removed AAAA; a signature over
+			// anything else survives.
+			if rr.(*dns.RRSIG).TypeCovered != dns.TypeAAAA {
 				return true
 			}
 		default:
-			// A and CNAME survive; a CNAME alone still tells the client where
-			// to look next, and an SOA describes the zone.
+			// A, CNAME, and every SVCB/HTTPS record survive — the filter
+			// rewrites the latter's value list, it does not drop the record.
 			return true
 		}
 	}
@@ -377,7 +381,9 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 				// the name, so it cannot become the answer even as a fallback.
 				continue
 			}
-			filteredOut := decisive != nil && !decisive(result.msg)
+			// Judge the sanitized reply: a record the sanitizer drops must not
+			// make a stripped answer look survivable.
+			filteredOut := decisive != nil && !decisive(msg)
 			if filteredOut {
 				// The filter will empty this reply, so it delivers nothing.
 				// Rank it below every reply the filter keeps — including one
