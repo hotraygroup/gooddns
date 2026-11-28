@@ -323,30 +323,27 @@ func deliverableRecord(msg, req *dns.Msg) bool {
 		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
 			continue
 		}
-		switch record := rr.(type) {
-		case *dns.CNAME:
-			// A CNAME is the answer only when it was requested.
+		// The record must be of the type the client asked for. A CNAME leads
+		// to the answer, so it counts only when a CNAME was requested (or ANY);
+		// an unspecified address is not a destination. Everything else is
+		// compared to the question, which keeps this correct for every qtype
+		// without enumerating them.
+		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
 			if question.Qtype == dns.TypeCNAME || question.Qtype == dns.TypeANY {
 				return true
 			}
-		case *dns.A:
-			// 0.0.0.0 is not a destination.
-			if record.A.IsUnspecified() {
-				continue
-			}
-			if question.Qtype == dns.TypeANY || question.Qtype == dns.TypeA {
-				return true
-			}
-		case *dns.RRSIG:
-			if question.Qtype == dns.TypeRRSIG {
-				return true
-			}
-		default:
-			if question.Qtype == dns.TypeANY {
-				return true
-			}
+			continue
 		}
-		if question.Qtype == dns.TypeANY && hdr.Rrtype != dns.TypeRRSIG {
+		if _, isSig := rr.(*dns.RRSIG); isSig {
+			if question.Qtype == dns.TypeRRSIG || question.Qtype == dns.TypeANY {
+				return true
+			}
+			continue
+		}
+		if a, isA := rr.(*dns.A); isA && a.A.IsUnspecified() {
+			continue
+		}
+		if question.Qtype == dns.TypeANY || hdr.Rrtype == question.Qtype {
 			return true
 		}
 	}

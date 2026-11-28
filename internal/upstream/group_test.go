@@ -2049,3 +2049,68 @@ func TestReplyRankReflectsDeliverableRecords(t *testing.T) {
 		}
 	}
 }
+
+// `deliverableRecord` decides which replies rank as an answer, so it must be
+// correct for every qtype. An earlier version enumerated record types in a
+// switch and quietly rejected every type it did not list — AAAA, MX, TXT, NS
+// and HTTPS answers could not settle a race at all.
+func TestDeliverableRecordCoversEveryQtype(t *testing.T) {
+	tests := []struct {
+		qtype  uint16
+		name   string
+		answer string
+		want   bool
+	}{
+		{dns.TypeA, "A answered by A", "test.com. 60 IN A 1.1.1.1", true},
+		{dns.TypeA, "A answered by a CNAME alone", "test.com. 60 IN CNAME t.test.", false},
+		{dns.TypeA, "A answered by 0.0.0.0", "test.com. 60 IN A 0.0.0.0", false},
+		{dns.TypeA, "A answered by TXT", `test.com. 60 IN TXT "x"`, false},
+		{dns.TypeAAAA, "AAAA answered by AAAA", "test.com. 60 IN AAAA 2001:db8::1", true},
+		{dns.TypeAAAA, "AAAA answered by A", "test.com. 60 IN A 1.1.1.1", false},
+		{dns.TypeMX, "MX answered by MX", "test.com. 60 IN MX 10 mail.test.com.", true},
+		{dns.TypeTXT, "TXT answered by TXT", `test.com. 60 IN TXT "hello"`, true},
+		{dns.TypeNS, "NS answered by NS", "test.com. 60 IN NS ns.test.com.", true},
+		{dns.TypeSOA, "SOA answered by SOA", "test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60", true},
+		{dns.TypeCNAME, "CNAME answered by CNAME", "test.com. 60 IN CNAME t.test.", true},
+		{dns.TypeHTTPS, "HTTPS answered by HTTPS", `test.com. 60 IN HTTPS 1 . alpn="h2"`, true},
+		{dns.TypeRRSIG, "RRSIG answered by RRSIG", "test.com. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 test.com. AAAA", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := new(dns.Msg)
+			req.SetQuestion("test.com.", tc.qtype)
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			rr, err := dns.NewRR(tc.answer)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.answer, err)
+			}
+			msg.Answer = []dns.RR{rr}
+			if got := deliverableRecord(msg, req); got != tc.want {
+				t.Fatalf("deliverable = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// ANY asks for whatever is here, and a signature is part of that.
+	any := new(dns.Msg)
+	any.SetQuestion("test.com.", dns.TypeANY)
+	for _, tc := range []struct {
+		record string
+		want   bool
+	}{
+		{"test.com. 60 IN A 1.1.1.1", true},
+		{"test.com. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 test.com. AAAA", true},
+	} {
+		msg := new(dns.Msg)
+		msg.SetReply(any)
+		rr, err := dns.NewRR(tc.record)
+		if err != nil {
+			t.Fatalf("parse %q: %v", tc.record, err)
+		}
+		msg.Answer = []dns.RR{rr}
+		if got := deliverableRecord(msg, any); got != tc.want {
+			t.Fatalf("ANY with %q: deliverable = %v, want %v", tc.record, got, tc.want)
+		}
+	}
+}
