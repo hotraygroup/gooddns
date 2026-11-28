@@ -4821,6 +4821,43 @@ func TestSurvivesIPv6FilterMirrorsTheFilter(t *testing.T) {
 		t.Fatalf("drop-ipv6 turned a foreign NXDOMAIN into rcode %d (%s)",
 			resp.Rcode, dns.RcodeToString[resp.Rcode])
 	}
+
+	// And the converse: a reply whose only address records the filter removes
+	// must not win the race. Its signature survives the rewrite of nothing, but
+	// signatures are not an answer, so the peer carrying a real A record wins
+	// instead of the client receiving a reply the filter had already emptied.
+	signatures := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		sig, _ := dns.NewRR("t.test. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 1 t.test. AAAA")
+		aaaa, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
+		msg.Answer = []dns.RR{sig, aaaa}
+		return msg
+	})
+	withCNAME := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		cname, _ := dns.NewRR("t.test. 60 IN CNAME edge.t.test.")
+		msg.Answer = []dns.RR{cname}
+		return msg
+	})
+	raced := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
+		upstream.NewGroup([]string{signatures}, time.Second),
+		upstream.NewGroup([]string{withCNAME}, time.Second),
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+	resp := raced.Handle(requestForName("t.test.", dns.TypeAAAA))
+	var gotCNAME bool
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype == dns.TypeCNAME {
+			gotCNAME = true
+		}
+		if rr.Header().Rrtype == dns.TypeAAAA {
+			t.Fatalf("drop-ipv6 leaked an AAAA record: %v", resp.Answer)
+		}
+	}
+	if !gotCNAME {
+		t.Fatalf("a reply the filter empties beat one it keeps: %v", resp.Answer)
+	}
 }
 
 // A CNAME conflict only invalidates the answer when the question reaches that
