@@ -5809,3 +5809,79 @@ func TestTheSanitizersAgreeOnAddressQuestions(t *testing.T) {
 		}
 	}
 }
+
+// An SOA in Authority is not evidence of which zone answered. Any ancestor may
+// put one there, and once the zone set admitted everything under it, `com. SOA`
+// beside an answer signed by `test.com.` admitted a proof for `evil.com.` — a
+// name with no relationship to the question. That was a regression introduced
+// while making the zone a set so a cross-zone CNAME chain could keep its
+// terminal proof.
+//
+// The signed case anchors on the Answer's signer. The unsigned cases still use
+// the SOA, since an unsigned reply has no better anchor.
+func TestSanitizeDoesNotWidenTheZoneFromAnAncestorSOA(t *testing.T) {
+	build := func(rcode int) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion("foo.test.com.", dns.TypeA)
+		msg.Response = true
+		msg.Rcode = rcode
+		return msg
+	}
+	mustRR := func(text string) dns.RR {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		return rr
+	}
+
+	t.Run("a signed answer ignores a sibling proof under an ancestor SOA", func(t *testing.T) {
+		msg := build(dns.RcodeSuccess)
+		msg.Answer = []dns.RR{
+			mustRR("foo.test.com. 60 IN A 1.2.3.4"),
+			mustRR("foo.test.com. 60 IN RRSIG A 8 3 60 20300101000000 20200101000000 1 test.com. AAAA"),
+		}
+		msg.Ns = []dns.RR{
+			mustRR("com. 60 IN SOA ns.com. hm.com. 1 2 3 4 60"),
+			mustRR("evil.com. 60 IN NSEC zzz.evil.com. A"),
+			mustRR("evil.com. 60 IN RRSIG NSEC 8 2 60 20300101000000 20200101000000 1 evil.com. AAAA"),
+		}
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		for _, rr := range out.Ns {
+			if rr.Header().Name == "evil.com." {
+				t.Fatalf("a sibling zone's proof entered authority: %v", out.Ns)
+			}
+		}
+	})
+
+	t.Run("an unsigned NXDOMAIN keeps its zone's SOA", func(t *testing.T) {
+		msg := build(dns.RcodeNameError)
+		msg.Ns = []dns.RR{mustRR("test.com. 60 IN SOA ns.test.com. hm.test.com. 1 2 3 4 60")}
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		if len(out.Ns) != 1 || out.Ns[0].Header().Rrtype != dns.TypeSOA {
+			t.Fatalf("authority = %v, want the zone's SOA", out.Ns)
+		}
+	})
+
+	t.Run("a signed cross-zone answer still keeps its terminal proof", func(t *testing.T) {
+		// The round-19 case this rework exists for, re-asserted so a future
+		// tightening cannot silently drop it again.
+		msg := new(dns.Msg)
+		msg.SetQuestion("www.verylongzonename.example.", dns.TypeA)
+		msg.Response = true
+		msg.Answer = []dns.RR{
+			mustRR("www.verylongzonename.example. 60 IN CNAME target.short."),
+			mustRR("target.short. 60 IN A 1.2.3.4"),
+			mustRR("www.verylongzonename.example. 60 IN RRSIG CNAME 8 3 60 20300101000000 20200101000000 1 verylongzonename.example. AAAA"),
+			mustRR("target.short. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 short. AAAA"),
+		}
+		msg.Ns = []dns.RR{
+			mustRR("*.short. 60 IN NSEC x.short. A"),
+			mustRR("*.short. 60 IN RRSIG NSEC 8 2 60 20300101000000 20200101000000 1 short. AAAA"),
+		}
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		if len(out.Ns) != 2 {
+			t.Fatalf("authority = %v, want the proof and its signature", out.Ns)
+		}
+	})
+}

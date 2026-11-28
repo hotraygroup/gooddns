@@ -1206,29 +1206,34 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 		}
 	}
 
-	// A wildcard-expanded positive answer carries its proof (NSEC/NSEC3) in
-	// Authority but normally has no SOA, so no zone was derived above. The most
-	// reliable anchor is the SignerName of an RRSIG in the Answer: it names the
-	// zone that actually signed the data, and RFC 4035 puts the proof inside
-	// that zone. A deep wildcard expansion (`a.b.example.com` under
-	// `*.example.com`) has its proof at the wildcard owner, which is not under
-	// the qname's direct parent, so a parent-based guess cannot express the
-	// RFC's own shape.
+	// The signer of an Answer signature names the zone that actually answered,
+	// and RFC 4035 puts the proof inside that zone. A deep wildcard expansion
+	// (`a.b.example.com` under `*.example.com`) has its proof at the wildcard
+	// owner, which is not under the qname's direct parent, so a parent-based
+	// guess cannot express the RFC's own shape.
 	//
-	// Fall back to the proof owner's parent only when no signature came with
-	// the answer — bounded by `ancestors`, so an unrelated proof still cannot
-	// enter.
-	if len(zones) == 0 {
-		for _, rr := range msg.Answer {
-			sig, isSig := rr.(*dns.RRSIG)
-			if !isSig || !classMatches(sig.Hdr.Class, qclass) {
-				continue
-			}
-			signer := strings.ToLower(dns.Fqdn(sig.SignerName))
-			if withinAncestors(ancestors, signer) {
-				zones[zoneKey{signer, sig.Hdr.Class}] = struct{}{}
-			}
+	// These are the only zones a proof may live in when the answer is signed.
+	// An SOA in Authority is not a substitute: any ancestor may put one there,
+	// and accepting it as a zone would let `com. SOA` admit a proof for
+	// `evil.com.` beside an answer from `test.com.` — a name with no
+	// relationship to the question at all.
+	//
+	// When the answer carries no signature, fall back to the SOA zones derived
+	// above: an unsigned reply has no better anchor, and the SOA at least names
+	// a zone the qname sits in.
+	signerZones := make(map[zoneKey]struct{}, 1)
+	for _, rr := range msg.Answer {
+		sig, isSig := rr.(*dns.RRSIG)
+		if !isSig || !classMatches(sig.Hdr.Class, qclass) {
+			continue
 		}
+		signer := strings.ToLower(dns.Fqdn(sig.SignerName))
+		if withinAncestors(ancestors, signer) {
+			signerZones[zoneKey{signer, sig.Hdr.Class}] = struct{}{}
+		}
+	}
+	if len(signerZones) > 0 {
+		zones = signerZones
 	}
 	if len(zones) == 0 {
 		if parent, ok := directParent(qname); ok && parent != "." {
@@ -1257,8 +1262,14 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 		key := zoneKey{owner, hdr.Class}
 		switch hdr.Rrtype {
 		case dns.TypeSOA:
-			// A SOA names a zone apex, so it must sit exactly at one.
+			// A SOA names a zone apex, so it must sit exactly at one — and at
+			// one of the zones this answer came from, not merely anywhere in the
+			// qname's ancestry. `com. SOA` beside an answer signed by `test.com.`
+			// is the negative SOA of a different zone.
 			if _, ok := soaZones[key]; !ok {
+				continue
+			}
+			if _, ok := zones[key]; !ok {
 				continue
 			}
 		case dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
