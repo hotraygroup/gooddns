@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -79,10 +79,19 @@ func (s *Set) WriteFile(path string) error {
 	return AtomicUpdate(path, s.WritePrefixes)
 }
 func AtomicUpdate(path string, write func(io.Writer) error) error {
-	tmp := path + ".tmp"
+	// Resolve a symlinked chnroute-file (and a symlinked parent directory)
+	// before renaming, otherwise the atomic replace would swap the link for a
+	// regular file and leave its target stale.
+	target := resolveTarget(path)
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(target); err == nil {
+		// Preserve the mode external consumers already rely on.
+		mode = info.Mode().Perm()
+	}
+	tmp := target + ".tmp"
 	// O_NOFOLLOW prevents a pre-created symlink at the temporary path from
 	// redirecting a refresh (often run as root) to an attacker-chosen file.
-	f, e := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	f, e := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
 	if e != nil {
 		return e
 	}
@@ -101,16 +110,29 @@ func AtomicUpdate(path string, write func(io.Writer) error) error {
 		cleanup()
 		return e
 	}
-	if e = os.Rename(tmp, path); e != nil {
+	if e = os.Rename(tmp, target); e != nil {
 		cleanup()
 		return e
 	}
-	d, e := os.Open(filepath.Dir(path))
+	d, e := os.Open(filepath.Dir(target))
 	if e == nil {
 		if e = d.Sync(); e != nil {
-			log.Printf("sync directory %s: %v", filepath.Dir(path), e)
+			slog.Warn("sync chnroute directory", "path", filepath.Dir(target), "error", e)
 		}
 		d.Close()
 	}
 	return nil
+}
+
+// resolveTarget follows symlinks on the parent directory and on the file
+// itself (when it exists), returning a real path for the atomic rename.
+func resolveTarget(path string) string {
+	dir, base := filepath.Split(path)
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		path = filepath.Join(resolved, base)
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	return path
 }

@@ -55,6 +55,55 @@ func TestAtomicUpdateWritesTmpThenRenames(t *testing.T) {
 		t.Fatal("tmp remains")
 	}
 }
+func TestAtomicUpdateFollowsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real")
+	linkPath := filepath.Join(dir, "link")
+	if err := os.WriteFile(realPath, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := AtomicUpdate(linkPath, func(w io.Writer) error {
+		_, e := io.WriteString(w, "new")
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("link was replaced by a regular file: info=%v err=%v", info, err)
+	}
+	b, _ := os.ReadFile(realPath)
+	if string(b) != "new" {
+		t.Fatalf("symlink target = %q, want new", b)
+	}
+}
+
+func TestAtomicUpdatePreservesMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x")
+	if err := os.WriteFile(path, []byte("old"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := AtomicUpdate(path, func(w io.Writer) error {
+		_, e := io.WriteString(w, "new")
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o640 {
+		t.Fatalf("mode = %o, want 640", got)
+	}
+}
+
 func TestAtomicUpdateKeepsOldFileOnFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x")
 	os.WriteFile(path, []byte("old"), 0600)
