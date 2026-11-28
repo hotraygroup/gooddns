@@ -36,11 +36,11 @@ go build -o gooddns ./cmd/gooddns
 | `nftset cn #4:<family>#<table>#<set>` | 中国 IP 的 nftables 目标；可省略 |
 | `nftset foreign #4:<family>#<table>#<set>` | 非中国 IP 的 nftables 目标；可省略 |
 | `chnroute-file <path>` | 中国 IP 前缀本地文件；默认 `/var/lib/gooddns/china_ip.txt`。若使用符号链接，请直接配置真实文件：刷新会替换链接本身而非写入其目标 |
-| `chnroute-refresh <duration>` | APNIC 刷新周期；默认 `24h` |
-| `cache-size <n>` | 缓存条目上限；默认 `4096`，`0` 禁用缓存。单条应答超过 8 KiB 时不缓存（仍正常返回） |
+| `chnroute-refresh <duration>` | APNIC 刷新周期；默认 `24h`，最小 `1s`（更短的周期会退化成对 APNIC 的连续轮询） |
+| `cache-size <n>` | 缓存条目上限；默认 `4096`，`0` 禁用缓存，最大 `1048576`。单条应答超过 8 KiB 时不缓存（仍正常返回） |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限；默认 `600` 秒，`0` 禁用缓存。同时作为返回给客户端的 TTL 上限，避免客户端缓存时间超过本进程允许的时限 |
 | `upstream-timeout <duration>` | 单个上游的总预算（含 UDP 尝试与 TCP 重试）；默认 `2s`，最小 `2ns` |
-| `max-inflight <n>` | 同时处理的客户端查询上限；默认 `256`，每个查询会向上游组并发发起查询，超过上限后新查询直接返回 SERVFAIL |
+| `max-inflight <n>` | 同时向**上游**发起的查询上限；默认 `256`，最大 `1048576`。命中缓存的查询不占用配额；达到上限后新的上游查询直接返回 SERVFAIL |
 | `drop-ipv6 <yes\|no>` | 是否移除 IPv6 端点；默认 `no`。启用后对 ANY 应答的 AAAA 和 HTTPS/SVCB 的 `ipv6hint` 同样生效 |
 | `log-level <debug\|info\|warn\|error>` | 日志级别；默认 `info` |
 

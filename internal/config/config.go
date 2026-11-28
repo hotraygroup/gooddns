@@ -70,6 +70,19 @@ const (
 	defaultMaxInflight     = 256
 	defaultLogLevel        = "info"
 
+	// minChnrouteRefresh keeps the APNIC refresh ticker meaningful. A ticker
+	// with a sub-second period fires again immediately after each fetch, so a
+	// misconfigured interval becomes a continuous polling loop against APNIC.
+	minChnrouteRefresh = time.Second
+
+	// maxLimit bounds cache-size and max-inflight. Neither value can be used
+	// as given when it is absurd: make(chan struct{}, MaxInt) succeeds because
+	// the element is zero-sized, so the in-flight limit silently stops
+	// existing, and the LRU accepts any size and then grows until the process
+	// is killed. The bound is generous enough that no real deployment meets
+	// it, and low enough to catch a typo before it becomes an outage.
+	maxLimit = 1 << 20
+
 	// minUpstreamTimeout is the smallest budget the upstream layer can split
 	// into a positive UDP attempt (two thirds) and a TCP retry. Integer
 	// division makes 1ns round to a zero deadline, which fails every query
@@ -205,8 +218,8 @@ func (p *parser) parseLine(line string) error {
 		if err != nil {
 			return fmt.Errorf("chnroute-refresh: invalid duration %q: %w", fields[1], err)
 		}
-		if d <= 0 {
-			return fmt.Errorf("chnroute-refresh: must be positive, got %s", d)
+		if d < minChnrouteRefresh {
+			return fmt.Errorf("chnroute-refresh: must be at least %s, got %s", minChnrouteRefresh, d)
 		}
 		p.cfg.ChnrouteRefresh = d
 		p.chnrouteRefreshSet = true
@@ -221,6 +234,9 @@ func (p *parser) parseLine(line string) error {
 		}
 		if n < 0 {
 			return fmt.Errorf("cache-size: must not be negative, got %d", n)
+		}
+		if n > maxLimit {
+			return fmt.Errorf("cache-size: must be at most %d, got %d", maxLimit, n)
 		}
 		p.cfg.CacheSize = n
 		p.cacheSizeSet = true
@@ -272,6 +288,9 @@ func (p *parser) parseLine(line string) error {
 		}
 		if n <= 0 {
 			return fmt.Errorf("max-inflight: must be positive, got %d", n)
+		}
+		if n > maxLimit {
+			return fmt.Errorf("max-inflight: must be at most %d, got %d", maxLimit, n)
 		}
 		p.cfg.MaxInflight = n
 		p.maxInflightSet = true
@@ -473,8 +492,14 @@ func (c *Config) Validate() error {
 	if c.MaxInflight <= 0 {
 		return fmt.Errorf("config: max-inflight must be positive, got %d", c.MaxInflight)
 	}
-	if c.ChnrouteRefresh <= 0 {
-		return fmt.Errorf("config: chnroute-refresh must be positive, got %s", c.ChnrouteRefresh)
+	if c.MaxInflight > maxLimit {
+		return fmt.Errorf("config: max-inflight must be at most %d, got %d", maxLimit, c.MaxInflight)
+	}
+	if c.CacheSize < 0 || c.CacheSize > maxLimit {
+		return fmt.Errorf("config: cache-size must be between 0 and %d, got %d", maxLimit, c.CacheSize)
+	}
+	if c.ChnrouteRefresh < minChnrouteRefresh {
+		return fmt.Errorf("config: chnroute-refresh must be at least %s, got %s", minChnrouteRefresh, c.ChnrouteRefresh)
 	}
 	return nil
 }

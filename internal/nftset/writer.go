@@ -155,9 +155,15 @@ func (t *target) setID() (*nftables.Set, error) {
 	return set, nil
 }
 
+// forgetSet forgets the resolved set after a write failed, so the next write
+// resolves it again. The failure backoff is cleared with it: that backoff
+// belongs to the previous lookup attempt, and keeping it would leave the set
+// unusable for the whole retry interval even though it has just been recreated.
 func (t *target) forgetSet() {
 	t.mu.Lock()
 	t.resolved = nil
+	t.retryAt = time.Time{}
+	t.lastErr = nil
 	t.mu.Unlock()
 }
 

@@ -308,3 +308,38 @@ func TestParseNftSetRemembersV6Marker(t *testing.T) {
 		t.Fatalf("NftSetCN = %+v, want V6 marker preserved", c.NftSetCN)
 	}
 }
+
+// max-inflight and cache-size become a channel capacity and an LRU size. An
+// absurd value does not fail fast: make(chan struct{}, MaxInt) succeeds
+// because the element is zero-sized, so the limit silently stops existing, and
+// the LRU accepts the size and grows until the process is killed. Reject values
+// above what a resolver can plausibly serve.
+func TestParseRejectsAbsurdLimits(t *testing.T) {
+	for _, in := range []string{
+		"max-inflight 9223372036854775807\n",
+		"max-inflight 100000000\n",
+		"cache-size 9223372036854775807\n",
+	} {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("Parse(%q) accepted an unserviceable limit", strings.TrimSpace(in))
+		}
+	}
+	// Values a real deployment uses must still parse.
+	for _, in := range []string{"max-inflight 1\n", "max-inflight 65535\n", "cache-size 1048576\n"} {
+		if _, err := Parse(strings.NewReader(in)); err != nil {
+			t.Errorf("Parse(%q) rejected a usable value: %v", strings.TrimSpace(in), err)
+		}
+	}
+}
+
+// A tiny refresh interval makes the ticker fire continuously: each fetch or
+// failure is followed immediately by another tick. Minimum is one second —
+// below that, refreshing is indistinguishable from a tight polling loop.
+func TestParseRejectsSubSecondRefreshInterval(t *testing.T) {
+	if _, err := Parse(strings.NewReader("chnroute-refresh 1ms\n")); err == nil {
+		t.Error("Parse accepted a 1ms APNIC refresh interval")
+	}
+	if _, err := Parse(strings.NewReader("chnroute-refresh 1s\n")); err != nil {
+		t.Errorf("Parse rejected a 1s refresh interval: %v", err)
+	}
+}

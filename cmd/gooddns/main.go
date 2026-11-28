@@ -222,6 +222,15 @@ func fetchAPNIC(ctx context.Context) (*chnroute.Set, error) {
 }
 
 func refreshChina(ctx context.Context, cfg *config.Config, chinaPtr *atomic.Pointer[chnroute.Set]) {
+	// run() rejects a non-positive interval before reaching here, but
+	// time.NewTicker panics on one and this function is a plausible target for
+	// a future caller. Refreshing is an optimisation, never a requirement: a
+	// bad interval means "do not refresh", not "crash the daemon".
+	if cfg.ChnrouteRefresh <= 0 {
+		slog.Warn("chnroute-refresh is not positive; periodic refresh disabled",
+			"interval", cfg.ChnrouteRefresh)
+		return
+	}
 	ticker := time.NewTicker(cfg.ChnrouteRefresh)
 	defer ticker.Stop()
 	for {

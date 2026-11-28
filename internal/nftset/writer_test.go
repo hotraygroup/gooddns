@@ -167,3 +167,30 @@ func TestV6MarkerSkipsIPv4FamilySet(t *testing.T) {
 		t.Fatalf("IPv6-marked set received %d write call(s)", calls)
 	}
 }
+
+// forgetSet is called when the set may have been recreated underneath us. It
+// must clear the failure backoff too, otherwise a lookup error recorded before
+// the recreation keeps every write failing for the full retry interval even
+// though the set is now resolvable.
+func TestForgetSetClearsFailureBackoff(t *testing.T) {
+	tg := &target{table: "t", set: "s"}
+	calls := 0
+	tg.lookup = func(*target) (*nftables.Set, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("table briefly missing")
+		}
+		return &nftables.Set{Name: "s"}, nil
+	}
+	if _, err := tg.setID(); err == nil {
+		t.Fatal("first lookup should fail")
+	}
+	// The set is recreated; the next write notices and calls forgetSet.
+	tg.forgetSet()
+	if _, err := tg.setID(); err != nil {
+		t.Fatalf("set is resolvable again but setID kept the backoff: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("lookups = %d, want 2 (one failure, one after forgetSet)", calls)
+	}
+}

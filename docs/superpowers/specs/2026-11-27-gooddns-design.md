@@ -190,10 +190,10 @@ log-level info
 | `nftset <cn\|foreign> #4:<family>#<table>#<set>` | 目标 nft set，**cn 与 foreign 各自独立可选**。未配置的一侧完全不写入，也不做任何 netlink 操作 |
 | `chnroute-file <path>` | 中国网段本地缓存文件路径，缺省 `/var/lib/gooddns/china_ip.txt`。父目录自动创建 |
 | `chnroute-refresh <duration>` | 后台刷新间隔，缺省 `24h` |
-| `cache-size <n>` | 缓存条目上限，缺省 `4096`；`0` 禁用缓存 |
+| `cache-size <n>` | 缓存条目上限，缺省 `4096`，上限 `1048576`；`0` 禁用缓存 |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限，缺省 `600` |
 | `upstream-timeout <duration>` | 单个上游查询超时，缺省 `2s`，必须 ≥ `2ns`（`1ns` 时 UDP 的 2/3 预算整数除法取整为零，所有查询必然失败） |
-| `max-inflight <n>` | 同时处理的客户端查询上限，缺省 `256`（每个查询会向上游组并发发起查询）；达到上限后新查询直接返回 SERVFAIL |
+| `max-inflight <n>` | 同时向**上游**发起的查询上限，缺省 `256`，上限 `1048576`；每个未命中缓存的查询会向上游组并发发起查询，达到上限后新查询直接返回 SERVFAIL。命中缓存的查询不占用配额 |
 | `drop-ipv6 <yes\|no>` | 是否丢弃 AAAA 记录，缺省 `no`（透传）。设为 `yes` 时只返回 A 记录的结果 |
 | `log-level <debug\|info\|warn\|error>` | 日志级别，缺省 `info` |
 

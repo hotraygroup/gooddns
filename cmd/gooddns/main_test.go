@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"gooddns/internal/chnroute"
+	"gooddns/internal/config"
 )
 
 func TestRunHelpSucceeds(t *testing.T) {
@@ -87,5 +93,25 @@ func TestLoadFirstChinaFileSkipsEmptyCandidate(t *testing.T) {
 	}
 	if set.Len() == 0 || !set.IsChina(net.ParseIP("1.2.3.4")) {
 		t.Fatal("loaded set is not usable")
+	}
+}
+
+// refreshChina must treat a non-positive interval as "no periodic refresh"
+// rather than letting time.NewTicker panic. Refreshing is an optimisation; the
+// daemon serves from the loaded table either way.
+func TestRefreshChinaToleratesNonPositiveInterval(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("refreshChina panicked on a non-positive interval: %v", r)
+		}
+	}()
+	var ptr atomic.Pointer[chnroute.Set]
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, interval := range []time.Duration{0, -time.Second} {
+		refreshChina(ctx, &config.Config{
+			ChnrouteFile:    filepath.Join(t.TempDir(), "china.txt"),
+			ChnrouteRefresh: interval,
+		}, &ptr)
 	}
 }
