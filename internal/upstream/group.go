@@ -508,52 +508,6 @@ func discardableCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
 
 func target2(cname *dns.CNAME) string { return strings.ToLower(cname.Target) }
 
-// validCNAMEChain reports whether the answer's CNAME structure is one the
-// server's sanitizer would keep: no owner claims two different targets, no
-// loop, and no other record at a CNAME owner (RFC 1034 §3.6.2 — a CNAME owner
-// cannot carry other data). The sanitizer drops an entire answer on a
-// conflicting or looping chain, so a peer settling on one would win the race
-// only to have its answer discarded.
-func validCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
-	targets := make(map[string]string)
-	hasData := make(map[string]bool)
-	for _, rr := range msg.Answer {
-		hdr := rr.Header()
-		if hdr.Class != qclass && qclass != dns.ClassANY {
-			continue
-		}
-		owner := strings.ToLower(hdr.Name)
-		if cname, isCNAME := rr.(*dns.CNAME); isCNAME {
-			target := strings.ToLower(cname.Target)
-			if previous, exists := targets[owner]; exists && previous != target {
-				return false // conflicting targets for one owner
-			}
-			targets[owner] = target
-			continue
-		}
-		if _, isSig := rr.(*dns.RRSIG); !isSig {
-			hasData[owner] = true
-		}
-	}
-	// Walk the chain from the qname: a loop or a name that carries both a
-	// CNAME and other data is malformed.
-	seen := map[string]struct{}{qname: {}}
-	for name := qname; ; {
-		target, ok := targets[name]
-		if !ok {
-			return true
-		}
-		if hasData[name] {
-			return false // CNAME owner carrying other data
-		}
-		if _, duplicate := seen[target]; duplicate {
-			return false // loop
-		}
-		seen[target] = struct{}{}
-		name = target
-	}
-}
-
 // answeringOwners returns the names whose records answer this question: the
 // qname plus every name reachable from it through CNAMEs in the answer.
 //
