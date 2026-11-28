@@ -115,6 +115,46 @@ func TestGroupTCFallsBackToTCP(t *testing.T) {
 	}
 }
 
+func TestGroupUDPTimeoutStillRetriesOverTCP(t *testing.T) {
+	mux := dns.NewServeMux()
+	mux.HandleFunc(".", func(w dns.ResponseWriter, r *dns.Msg) {
+		if _, tcp := w.RemoteAddr().(*net.TCPAddr); !tcp {
+			// Drop UDP so only the TCP retry can produce an answer.
+			return
+		}
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("slow.test. 60 IN A 10.0.0.1")
+		m.Answer = append(m.Answer, rr)
+		_ = w.WriteMsg(m)
+	})
+	pc, ln := listenTestUDPAndTCP(t)
+	addr := ln.Addr().String()
+	u := &dns.Server{PacketConn: pc, Handler: mux}
+	s := &dns.Server{Listener: ln, Handler: mux}
+	go u.ActivateAndServe()
+	go s.ActivateAndServe()
+	defer u.Shutdown()
+	defer s.Shutdown()
+
+	const timeout = 200 * time.Millisecond
+	g := NewGroup([]string{addr}, timeout)
+	// The caller's deadline is the same as the per-upstream timeout; the UDP
+	// attempt must not consume all of it before the TCP retry starts.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	m := new(dns.Msg)
+	m.SetQuestion("slow.test.", dns.TypeA)
+	resp, e := g.Query(ctx, m)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(resp.Answer) != 1 || resp.Answer[0].(*dns.A).A.String() != "10.0.0.1" {
+		t.Fatalf("answer = %v, want the TCP answer", resp.Answer)
+	}
+}
+
 func TestGroupRejectsResponseWithMismatchedQuestion(t *testing.T) {
 	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)

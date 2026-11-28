@@ -137,7 +137,16 @@ func validateResponse(req, resp *dns.Msg) error {
 	return nil
 }
 func (g *Group) queryOne(ctx context.Context, addr string, msg *dns.Msg) (*dns.Msg, error) {
-	r, _, e := g.udp.ExchangeContext(ctx, msg, addr)
+	// Reserve the last third of the per-upstream budget for the TCP retry.
+	// Letting the UDP attempt consume the whole budget means the caller's
+	// deadline expires exactly when the retry starts, so an upstream that is
+	// reachable over TCP alone would be reported as failed.
+	udpCtx, cancel := ctx, context.CancelFunc(func() {})
+	if g.timeout > 0 {
+		udpCtx, cancel = context.WithTimeout(ctx, g.timeout*2/3)
+	}
+	r, _, e := g.udp.ExchangeContext(udpCtx, msg, addr)
+	cancel()
 	if e != nil {
 		return g.tcpQuery(ctx, msg, addr, e)
 	}
