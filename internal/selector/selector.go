@@ -86,15 +86,17 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 		choice.Source = SourceForeign
 	case len(cnIPs) > 0 && responded(foreign):
 		// The cn group answered, but not with Chinese-only addresses, and the
-		// foreign group answered too (positively, NXDOMAIN or NODATA). Its
-		// reply is the more specific statement about this name; adopting cn's
-		// mixed answer would hand the client foreign addresses and write them
-		// into the foreign nftables set, which the all-China rule exists to
-		// prevent. Prefer the foreign reply.
+		// foreign group answered too (positively, NXDOMAIN or NODATA). Between
+		// a mixed answer — part of which the policy exists to keep out of the
+		// foreign routing path — and the foreign group's own statement about
+		// this name, take the latter.
 		choice.Response = foreign
 		choice.Source = SourceForeign
 	case len(cnIPs) > 0:
-		// Foreign produced nothing usable. Some answer beats none.
+		// Foreign produced nothing usable: no answer at all, or a protocol
+		// failure. A mixed answer beats none here even though it carries a
+		// non-China address, and that address is then classified on its own
+		// merits by splitByChina rather than being assumed Chinese.
 		choice.Response = cn
 		choice.Source = SourceCN
 	default:
@@ -119,33 +121,46 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 	return choice
 }
 
-// chosenTTL derives the cache lifetime from the selected response. A positive
-// answer uses the min-TTL rule across the groups that carry A records; a
-// negative uses the authority SOA instead (RFC 2308), which the server applies
-// when TTL is 0.
+// chosenTTL derives the cache lifetime from the selected response.
+//
+// The lifetime belongs to the answer being served: a group the policy rejected
+// must not shorten or extend it. Three shapes are distinguished:
+//
+//   - the chosen response carries A records → its own records' min TTL. This
+//     includes an answer whose only records are 0.0.0.0: that is a blocking
+//     answer the client needs, not a negative one, and its TTL governs.
+//   - the chosen response carries no A record → 0, so the server reads the
+//     authority SOA through NegativeTTL (RFC 2308).
+//   - no response at all → 0.
 func chosenTTL(choice Choice, cnIPs, foreignIPs []net.IP, cn, foreign *dns.Msg) time.Duration {
 	if choice.Response == nil {
 		return 0
 	}
-	if len(ARecords(choice.Response)) == 0 {
-		// A negative answer's lifetime comes from its SOA, which the server
-		// reads through NegativeTTL when this returns 0.
+	if !hasARecord(choice.Response) {
 		return 0
 	}
-	// A short TTL is the safer cache lifetime, but only across groups whose
-	// answer is actually in play. Once the policy has rejected a group, its
-	// TTL must not shorten (or extend) the answer being served.
 	switch choice.Source {
 	case SourceCN:
-		if len(cnIPs) > 0 {
-			return minTTL(cn)
-		}
+		return minTTL(cn)
 	case SourceForeign:
-		if len(foreignIPs) > 0 {
-			return minTTL(foreign)
-		}
+		return minTTL(foreign)
 	}
 	return min(minTTL(cn), minTTL(foreign))
+}
+
+// hasARecord reports whether msg carries any A record, including the
+// unspecified address. ARecords filters 0.0.0.0 out because it is useless for
+// routing, but for cacheability the record still exists and still has a TTL.
+func hasARecord(msg *dns.Msg) bool {
+	if msg == nil {
+		return false
+	}
+	for _, rr := range msg.Answer {
+		if _, ok := rr.(*dns.A); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // negativeScore ranks responses that carry no A records. NOERROR (NODATA or a
@@ -159,21 +174,6 @@ func negativeScore(msg *dns.Msg) int {
 		return 2
 	case dns.RcodeNameError:
 		return 1
-	default:
-		return 0
-	}
-}
-
-// responseTTL implements the spec's TTL rule: when both groups return usable A
-// records, use the smaller TTL; when only one does, use that group's TTL.
-func responseTTL(cnIPs, foreignIPs []net.IP, cn, foreign *dns.Msg) time.Duration {
-	switch {
-	case len(cnIPs) > 0 && len(foreignIPs) > 0:
-		return min(minTTL(cn), minTTL(foreign))
-	case len(cnIPs) > 0:
-		return minTTL(cn)
-	case len(foreignIPs) > 0:
-		return minTTL(foreign)
 	default:
 		return 0
 	}

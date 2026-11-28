@@ -978,3 +978,76 @@ func TestAnsweringOwnersStopsAtLoop(t *testing.T) {
 		t.Fatal("answeringOwners did not terminate on a CNAME loop")
 	}
 }
+
+// A reply settles the race only if its answer would survive sanitizing. The
+// server's sanitizer drops an answer whose CNAMEs conflict, and drops a record
+// that sits at a CNAME owner; settling on either cancels the peer holding the
+// real answer and leaves the client with SERVFAIL or a bare CNAME.
+func TestGroupStructurallyInvalidAnswerDoesNotSettle(t *testing.T) {
+	shapes := []struct {
+		name   string
+		answer []string
+	}{
+		{
+			name: "conflicting CNAMEs for one owner",
+			answer: []string{
+				"test.com. 60 IN CNAME a.test.",
+				"test.com. 60 IN CNAME b.test.",
+				"test.com. 60 IN A 1.2.3.4",
+			},
+		},
+		{
+			name: "A record at a CNAME owner",
+			answer: []string{
+				"test.com. 60 IN CNAME target.test.",
+				"test.com. 60 IN A 1.2.3.4",
+			},
+		},
+		{
+			name:   "CNAME loop",
+			answer: []string{"test.com. 60 IN CNAME loop.test.", "loop.test. 60 IN CNAME test.com."},
+		},
+	}
+	for _, sh := range shapes {
+		t.Run(sh.name, func(t *testing.T) {
+			junk := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				for _, text := range sh.answer {
+					rr, err := dns.NewRR(text)
+					if err != nil {
+						t.Errorf("parse %q: %v", text, err)
+						return
+					}
+					m.Answer = append(m.Answer, rr)
+				}
+				_ = w.WriteMsg(m)
+			})
+			real := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				time.Sleep(300 * time.Millisecond)
+				m := new(dns.Msg)
+				m.SetReply(r)
+				rr, _ := dns.NewRR("test.com. 60 IN A 1.2.3.4")
+				m.Answer = []dns.RR{rr}
+				_ = w.WriteMsg(m)
+			})
+			g := NewGroup([]string{junk, real}, 3*time.Second)
+
+			req := new(dns.Msg)
+			req.SetQuestion("test.com.", dns.TypeA)
+			resp, err := g.Query(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			var gotReal bool
+			for _, rr := range resp.Answer {
+				if a, ok := rr.(*dns.A); ok && a.Hdr.Name == "test.com." && a.A.String() == "1.2.3.4" {
+					gotReal = true
+				}
+			}
+			if !gotReal || resp.Rcode != dns.RcodeSuccess {
+				t.Fatalf("the peer with the real answer was cancelled: rcode=%d %v", resp.Rcode, resp.Answer)
+			}
+		})
+	}
+}

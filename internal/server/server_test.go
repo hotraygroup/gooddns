@@ -3369,3 +3369,34 @@ func TestDecisivePredicateMatchesSelectorOnZeroIP(t *testing.T) {
 		t.Fatalf("ARecords = %v; the selector and the predicate must agree on filtering 0.0.0.0", all)
 	}
 }
+
+// A 0.0.0.0 blocking answer is a positive answer, not a negative one: the
+// client needs the block, and its own TTL should govern how long it is cached.
+// Treating it as "no A record" made every request for a blocked name re-query
+// both groups.
+func TestZeroIPOnlyAnswerIsCachedWithItsOwnTTL(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, err := dns.NewRR("test.com. 300 IN A 0.0.0.0")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	cn, cnRequests := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+	s.opts.CacheMaxTTL = 600 * time.Second
+
+	first := s.Handle(request(dns.TypeA))
+	if first.Rcode != dns.RcodeSuccess || len(first.Answer) != 1 {
+		t.Fatalf("first response: rcode=%d answers=%v", first.Rcode, first.Answer)
+	}
+	before := cnRequests.Load()
+	s.Handle(request(dns.TypeA))
+	if got := cnRequests.Load(); got != before {
+		t.Fatal("a 0.0.0.0 blocking answer was not cached, so every request re-queries both groups")
+	}
+}
