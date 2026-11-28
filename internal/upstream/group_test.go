@@ -1944,3 +1944,51 @@ func TestDiscardableCNAMEChainMatchesSanitizer(t *testing.T) {
 		})
 	}
 }
+
+// A NOERROR carrying only a record the sanitizer will drop is not an answer.
+// Ranking it above a valid NXDOMAIN, or letting it hold the grace closed, made
+// the client receive an empty NOERROR instead of the name's real status.
+func TestGroupUnrelatedRecordDoesNotOutrankNegative(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+
+	junk := new(dns.Msg)
+	junk.SetReply(req)
+	txt, err := dns.NewRR(`test.com. 60 IN TXT "junk"`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	junk.Answer = []dns.RR{txt}
+
+	nxdomain := new(dns.Msg)
+	nxdomain.SetReply(req)
+	nxdomain.Rcode = dns.RcodeNameError
+
+	nodata := new(dns.Msg)
+	nodata.SetReply(req)
+
+	answer := new(dns.Msg)
+	answer.SetReply(req)
+	a, err := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	answer.Answer = []dns.RR{a}
+
+	ranking := []struct {
+		name string
+		msg  *dns.Msg
+	}{
+		{"valid A", answer},
+		{"NODATA", nodata},
+		{"NXDOMAIN", nxdomain},
+		{"unrelated TXT", junk},
+	}
+	for i := 1; i < len(ranking); i++ {
+		hi, lo := ranking[i-1], ranking[i]
+		if replyRank(hi.msg, req) <= replyRank(lo.msg, req) {
+			t.Fatalf("%s (rank %d) must outrank %s (rank %d)",
+				hi.name, replyRank(hi.msg, req), lo.name, replyRank(lo.msg, req))
+		}
+	}
+}

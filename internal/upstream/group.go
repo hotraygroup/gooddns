@@ -171,7 +171,7 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 			// hand: that answer may be the one the policy wants, so a negative
 			// arriving after it must not cut the peer short.
 			if graceCh == nil && usableResponse(r.msg) && structurallyValid(r.msg, msg) &&
-				!answerHasRecords(fallback) {
+				!answerHasRecords(fallback, msg) {
 				graceCh = time.After(negativeGrace(g.timeout))
 			}
 		}
@@ -288,12 +288,39 @@ func answered(msg, req *dns.Msg) bool {
 	return false
 }
 
-// answerHasRecords reports whether msg carries at least one record in its
-// answer section. Such a reply is closer to an answer than any empty one,
-// whatever its rcode, and the two decisions that depend on that — how to rank
-// it and whether a negative may start the short window — both need it.
-func answerHasRecords(msg *dns.Msg) bool {
-	return msg != nil && len(msg.Answer) > 0
+// answerHasRecords reports whether msg carries a record the sanitizer will
+// deliver for this question. It is looser than `answered`: a CNAME owner
+// carrying other data disqualifies a reply from settling the race, but
+// sanitizeAResponse drops only that record and keeps the chain, so the reply is
+// still closer to an answer than any negative. A NOERROR holding only an
+// unrelated record is not: the sanitizer removes it and the client is left with
+// an empty answer.
+func answerHasRecords(msg, req *dns.Msg) bool {
+	if msg == nil || len(msg.Answer) == 0 || len(req.Question) != 1 {
+		return false
+	}
+	question := req.Question[0]
+	qname := strings.ToLower(dns.Fqdn(question.Name))
+	if !discardableCNAMEChain(msg, qname, question.Qclass) {
+		return false
+	}
+	owners := answeringOwners(msg, qname, question.Qclass)
+	for _, rr := range msg.Answer {
+		hdr := rr.Header()
+		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
+			continue
+		}
+		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
+			continue
+		}
+		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
+			return true
+		}
+		if question.Qtype == dns.TypeANY || hdr.Rrtype == question.Qtype {
+			return true
+		}
+	}
+	return false
 }
 
 // structurallyValid reports whether msg is a reply the server can use at all:
@@ -448,12 +475,26 @@ func replyRank(msg, req *dns.Msg) int {
 	if !structurallyValid(msg, req) {
 		return 0
 	}
-	// A reply that carries records outranks every negative: another peer may
-	// still improve on it, but nothing else in hand is closer to an answer.
-	// This is what keeps a NODATA from displacing a policy-rejected answer the
-	// selector would have used when the other group is unavailable.
-	if answerHasRecords(msg) {
+	// A reply that actually answers the question outranks every negative:
+	// another peer may still improve on it, but nothing else in hand is closer
+	// to an answer. This is what keeps a NODATA from displacing a
+	// policy-rejected answer the selector would have used when the other group
+	// is unavailable.
+	//
+	// The test is `answerHasRecords`, not `answered`: a CNAME owner carrying
+	// other data cannot settle the race, but the sanitizer keeps the chain, so
+	// that reply is still closer to an answer than any negative. A NOERROR
+	// holding only an unrelated record is not, which is what keeps a junk reply
+	// from outranking a valid NXDOMAIN.
+	if answerHasRecords(msg, req) {
 		return 6
+	}
+	// A NOERROR with no matching record and no CNAME is not the same as NODATA:
+	// it may be a reply that never answered this question, or an unsolicited
+	// record the sanitizer will drop. Rank it with the protocol failures so it
+	// cannot displace another peer's NXDOMAIN.
+	if msg.Rcode == dns.RcodeSuccess && len(msg.Answer) > 0 {
+		return 0
 	}
 	if msg.Truncated {
 		// Truncation means records may have been cut, so the RCODE says less
