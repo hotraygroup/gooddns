@@ -4848,3 +4848,90 @@ func TestSanitizeDropsOPTFromAnswerSection(t *testing.T) {
 		}
 	}
 }
+
+// Two helpers predict what another function will do: `sanitisableARecords`
+// models `sanitizeAResponse`'s address output, `survivesIPv6Filter` models
+// `filterIPv6Response`. Six defects across rounds 16–17 came from those
+// predictions drifting from the code they describe, so each is checked here
+// against the real function rather than against a hand-written expectation.
+func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
+	t.Run("sanitisableARecords equals what sanitizeAResponse delivers", func(t *testing.T) {
+		q := dns.Question{Name: "t.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+		shapes := map[string][]string{
+			"plain":                              {"t.test. 60 IN A 1.1.1.1"},
+			"multiple":                           {"t.test. 60 IN A 1.1.1.1", "t.test. 60 IN A 2.2.2.2"},
+			"duplicate":                          {"t.test. 60 IN A 1.1.1.1", "t.test. 60 IN A 1.1.1.1"},
+			"zero":                               {"t.test. 60 IN A 0.0.0.0"},
+			"chain":                              {"t.test. 60 IN CNAME a.test.", "a.test. 60 IN A 1.1.1.1"},
+			"chain with an A at the CNAME owner": {"t.test. 60 IN CNAME a.test.", "t.test. 60 IN A 8.8.8.8", "a.test. 60 IN A 1.1.1.1"},
+			"unrelated owner":                    {"evil.test. 60 IN A 8.8.8.8"},
+		}
+		for name, answers := range shapes {
+			msg := new(dns.Msg)
+			msg.SetQuestion("t.test.", dns.TypeA)
+			msg.Response = true
+			for _, text := range answers {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("%s: parse %q: %v", name, text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+
+			var predicted []string
+			for _, ip := range sanitisableARecords(msg, q) {
+				predicted = append(predicted, ip.String())
+			}
+			var delivered []string
+			if sanitized := sanitizeAResponse(msg.Copy(), q); sanitized != nil {
+				for _, rr := range sanitized.Answer {
+					if a, ok := rr.(*dns.A); ok {
+						delivered = append(delivered, a.A.String())
+					}
+				}
+			}
+			if strings.Join(predicted, ",") != strings.Join(delivered, ",") {
+				t.Fatalf("%s: predicted %v, sanitizer delivered %v", name, predicted, delivered)
+			}
+		}
+	})
+
+	t.Run("survivesIPv6Filter equals what filterIPv6Response keeps", func(t *testing.T) {
+		shapes := map[string][]string{
+			"AAAA only":  {"t.test. 60 IN AAAA 2001:db8::1"},
+			"A only":     {"t.test. 60 IN A 1.1.1.1"},
+			"CNAME+AAAA": {"t.test. 60 IN CNAME a.test.", "a.test. 60 IN AAAA 2001:db8::1"},
+			"HTTPS hint": {`t.test. 60 IN HTTPS 1 . ipv6hint="2001:db8::1"`},
+			"HTTPS alpn": {`t.test. 60 IN HTTPS 1 . alpn="h2"`},
+			"HTTPS both": {`t.test. 60 IN HTTPS 1 . alpn="h2" ipv6hint="2001:db8::1"`},
+			"mixed":      {"t.test. 60 IN A 1.1.1.1", "t.test. 60 IN AAAA 2001:db8::1"},
+			"SOA only":   {"t.test. 60 IN SOA ns.test. hostmaster.test. 1 2 3 4 60"},
+		}
+		for name, answers := range shapes {
+			msg := new(dns.Msg)
+			msg.SetQuestion("t.test.", dns.TypeAAAA)
+			msg.Response = true
+			for _, text := range answers {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("%s: parse %q: %v", name, text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+
+			predicted := survivesIPv6Filter(msg)
+			filtered := msg.Copy()
+			filterIPv6Response(filtered, "t.test.")
+			var kept bool
+			for _, rr := range filtered.Answer {
+				if _, isSig := rr.(*dns.RRSIG); !isSig {
+					kept = true
+				}
+			}
+			if predicted != kept {
+				t.Fatalf("%s: predicted %v, filter kept something=%v (%v -> %v)",
+					name, predicted, kept, msg.Answer, filtered.Answer)
+			}
+		}
+	})
+}
