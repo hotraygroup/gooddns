@@ -559,3 +559,39 @@ func TestGroupNegativeGraceLetsFastAnswerWin(t *testing.T) {
 		t.Fatalf("answers = %d, want the peer's answer within the grace period", len(resp.Answer))
 	}
 }
+
+// replyRank decides which non-settling reply survives while peers finish. It
+// must distinguish the cases the resolver can act on: a definite statement
+// about the name (NODATA, NXDOMAIN) beats a problem reaching the upstream
+// (REFUSED, SERVFAIL), and a truncated answer beats a plain refusal because it
+// still tells the client to retry over TCP.
+func TestReplyRankOrdering(t *testing.T) {
+	mk := func(rcode int, truncated bool) *dns.Msg {
+		m := new(dns.Msg)
+		m.Response = true
+		m.Rcode = rcode
+		m.Truncated = truncated
+		return m
+	}
+	// A truncated reply is ranked on its own tier: truncation means records may
+	// have been cut, so its RCODE says less than an untruncated one. Within the
+	// truncated tier NODATA and NXDOMAIN still order the same way.
+	ordered := []struct {
+		name string
+		msg  *dns.Msg
+	}{
+		{"NODATA", mk(dns.RcodeSuccess, false)},
+		{"NXDOMAIN", mk(dns.RcodeNameError, false)},
+		{"truncated NODATA", mk(dns.RcodeSuccess, true)},
+		{"truncated NXDOMAIN", mk(dns.RcodeNameError, true)},
+		{"REFUSED", mk(dns.RcodeRefused, false)},
+		{"SERVFAIL", mk(dns.RcodeServerFailure, false)},
+	}
+	for i := 1; i < len(ordered); i++ {
+		hi, lo := ordered[i-1], ordered[i]
+		if replyRank(hi.msg) <= replyRank(lo.msg) {
+			t.Errorf("%s (rank %d) must outrank %s (rank %d)",
+				hi.name, replyRank(hi.msg), lo.name, replyRank(lo.msg))
+		}
+	}
+}

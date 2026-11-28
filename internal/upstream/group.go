@@ -142,19 +142,35 @@ func answered(msg *dns.Msg) bool {
 }
 
 // replyRank orders non-settling replies so the best one is kept while the
-// remaining addresses finish. A successful negative (NXDOMAIN or NODATA) beats
-// a truncated message, which beats a protocol failure: each is a more specific
-// statement about the name than the one below it.
+// remaining addresses finish. The order follows what the resolver can act on:
+//
+//	NODATA       the name exists, this type does not       (most specific)
+//	NXDOMAIN     the name does not exist
+//	truncated    incomplete, but the client can retry over TCP
+//	REFUSED etc. this upstream will not answer
+//	SERVFAIL     this upstream tried and failed           (least specific)
+//
+// NODATA outranks NXDOMAIN because it says something narrower: the name may
+// still have other record types. A truncated reply outranks a plain refusal
+// because TC tells the client to retry rather than giving up.
 func replyRank(msg *dns.Msg) int {
 	if msg == nil {
 		return -1
 	}
-	switch msg.Rcode {
-	case dns.RcodeSuccess, dns.RcodeNameError:
-		if msg.Truncated {
-			return 1
+	if msg.Truncated {
+		// Truncation means records may have been cut, so the RCODE says less
+		// than an untruncated reply's. Both truncation tiers still outrank a
+		// refusal, because TC tells the client to retry.
+		if msg.Rcode == dns.RcodeSuccess {
+			return 3
 		}
 		return 2
+	}
+	switch msg.Rcode {
+	case dns.RcodeSuccess:
+		return 5
+	case dns.RcodeNameError:
+		return 4
 	case dns.RcodeServerFailure:
 		return 0
 	default:
