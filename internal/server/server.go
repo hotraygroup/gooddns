@@ -440,6 +440,46 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 	}
 	var best *dns.Msg
 	bestRank := -1
+	// consider folds one result into the running best and reports the rank it
+	// was given, or -1 when it is not selectable. Both select arms below use it:
+	// they must judge a reply identically, and the previous version carried two
+	// copies of this logic that differed — the deadline arm had no tie-break and
+	// no sanitized-away test.
+	consider := func(result upstreamResult) int {
+		// The sanitizer rewrites its argument in place, so the raw answer
+		// length has to be captured first.
+		rawAnswerLen := 0
+		if result.msg != nil {
+			rawAnswerLen = len(result.msg.Answer)
+		}
+		// Sanitize before ranking so unrelated records can neither win the
+		// race nor reach the client.
+		msg := sanitizePassthroughAnswer(result.msg, question)
+		if msg == nil {
+			return -1
+		}
+		score := passthroughScore(msg, question)
+		if score < 0 {
+			// Not selectable: a protocol failure is not a statement about the
+			// name, so it cannot become the answer even as a fallback.
+			return -1
+		}
+		filterEmptied := decisive != nil && msg.Rcode == dns.RcodeSuccess && !decisive(msg)
+		// A NOERROR the sanitizer emptied of records it never asked for is not
+		// a NODATA: the upstream answered with junk. Scoring it as one let a
+		// hostile cn upstream turn a peer's genuine NXDOMAIN into a "name
+		// exists, no data" and strip the SOA with it.
+		sanitizedAway := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && rawAnswerLen > 0
+		r := rank(msg, score, filterEmptied, sanitizedAway)
+		switch {
+		case r > bestRank:
+			best, bestRank = msg, r
+		case r == bestRank && result.group == 0:
+			// Equal statements: the cn group keeps its tie advantage.
+			best = msg
+		}
+		return r
+	}
 	for range 2 {
 		select {
 		case <-ctx.Done():
@@ -449,62 +489,16 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 			// Without this, a reply ready at the deadline lost to SERVFAIL.
 			select {
 			case result := <-ch:
-				rawAnswerLen := 0
-				if result.msg != nil {
-					rawAnswerLen = len(result.msg.Answer)
-				}
-				if msg := sanitizePassthroughAnswer(result.msg, question); msg != nil {
-					if score := passthroughScore(msg, question); score >= 0 {
-						filterEmptied := decisive != nil &&
-							msg.Rcode == dns.RcodeSuccess && !decisive(msg)
-						sanitizedAway := msg.Rcode == dns.RcodeSuccess &&
-							len(msg.Answer) == 0 && rawAnswerLen > 0
-						if r := rank(msg, score, filterEmptied, sanitizedAway); r > bestRank {
-							best = msg
-						}
-					}
-				}
+				consider(result)
 			default:
 			}
 			return best
 		case result := <-ch:
-			// The sanitizer rewrites its argument in place, so the raw answer
-			// length has to be captured first.
-			rawAnswerLen := 0
-			if result.msg != nil {
-				rawAnswerLen = len(result.msg.Answer)
-			}
-			// Sanitize before ranking so unrelated records can neither win
-			// the race nor reach the client.
-			msg := sanitizePassthroughAnswer(result.msg, question)
-			if msg == nil {
-				continue
-			}
-			score := passthroughScore(msg, question)
-			if score < 0 {
-				// Not selectable: a protocol failure is not a statement about
-				// the name, so it cannot become the answer even as a fallback.
-				continue
-			}
-			filterEmptied := decisive != nil && msg.Rcode == dns.RcodeSuccess && !decisive(msg)
-			// A NOERROR the sanitizer emptied of records it never asked for is
-			// not a NODATA: the upstream answered with junk. Scoring it as one
-			// let a hostile cn upstream turn a peer's genuine NXDOMAIN into a
-			// "name exists, no data" and strip the SOA with it.
-			sanitizedAway := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && rawAnswerLen > 0
-			r := rank(msg, score, filterEmptied, sanitizedAway)
-			switch {
-			case r > bestRank:
-				best, bestRank = msg, r
-			case r == bestRank && result.group == 0:
-				// Equal statements: the cn group keeps its tie advantage.
-				best = msg
-			}
 			// Only a complete answer the client can actually use ends the race
 			// early; a negative, a truncated reply, or one the filter empties
 			// still lets the other group finish.
-			if r == 6 {
-				return msg
+			if consider(result) == 6 {
+				return best
 			}
 		}
 	}
