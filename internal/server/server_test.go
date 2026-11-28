@@ -3034,3 +3034,35 @@ func TestSanitizeRRSIGQueryCannotBeUsedToInject(t *testing.T) {
 		}
 	})
 }
+
+// Outbound queries force RD=1 (gooddns is a recursive forwarder), but the
+// response must still echo the client's own RD bit: RFC 1035 copies RD from
+// the query into the reply, and a stub checks it to know whether recursion was
+// requested.
+func TestResponseEchoesClientRD(t *testing.T) {
+	answer := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{a}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, answer)
+	foreign, _ := fakeGroupHandler(t, answer)
+	s := testServer(t, cn, foreign, false)
+
+	for _, clientRD := range []bool{true, false} {
+		req := request(dns.TypeA)
+		req.RecursionDesired = clientRD
+		if got := s.Handle(req).RecursionDesired; got != clientRD {
+			t.Fatalf("client RD=%v, response RD=%v", clientRD, got)
+		}
+	}
+	// The error path goes through errorResponse, which also uses SetReply.
+	bad := request(dns.TypeA)
+	bad.RecursionDesired = false
+	bad.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "x.", Rrtype: dns.TypeA, Class: dns.ClassINET}}}
+	if resp := s.Handle(bad); resp.RecursionDesired {
+		t.Fatal("a FORMERR reply turned the client's RD off into RD=1")
+	}
+}
