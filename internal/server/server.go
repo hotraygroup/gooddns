@@ -479,16 +479,30 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 	// name in any downstream cache, so DNAME is answered only when it is the
 	// record the client asked for.
 	keepDNAME := question.Qtype == dns.TypeDNAME || question.Qtype == dns.TypeANY
+	// For a DNAME or ANY query the client asked for the DNAME itself, so the
+	// ancestor that synthesised the CNAME is the requested record rather than
+	// an unverifiable redirect. Keep it when it sits on the qname's ancestry.
+	answerDNAME := make(map[string]struct{})
+	if keepDNAME {
+		for _, name := range ancestorOf(qname) {
+			answerDNAME[name] = struct{}{}
+		}
+	}
 
 	filtered := make([]dns.RR, 0, len(msg.Answer))
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
+		if hdr.Rrtype == dns.TypeOPT {
+			// An OPT belongs in Additional. In Answer it would reach the client
+			// as a second OPT, which RFC 6891 forbids.
+			continue
+		}
 		if !classMatches(hdr.Class, question.Qclass) {
 			continue
 		}
 		owner := strings.ToLower(hdr.Name)
 		if _, isDNAME := rr.(*dns.DNAME); isDNAME {
-			if keepDNAME && owner == qname {
+			if _, ok := answerDNAME[owner]; ok {
 				filtered = append(filtered, rr)
 			}
 			continue

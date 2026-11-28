@@ -4793,3 +4793,58 @@ func TestSanitizeIgnoresConflictsOutsideTheChain(t *testing.T) {
 		}
 	})
 }
+
+// A DNAME query below the owner expects the ancestor DNAME that synthesised
+// the CNAME — that record is the answer, not an unverifiable redirect. The
+// prohibition stays for address queries, where the ancestor cannot be checked.
+func TestSanitizeKeepsAncestorDNAMEForDNAMEQuery(t *testing.T) {
+	q := dns.Question{Name: "foo.example.com.", Qtype: dns.TypeDNAME, Qclass: dns.ClassINET}
+	msg := new(dns.Msg)
+	msg.SetQuestion(q.Name, q.Qtype)
+	msg.Response = true
+	for _, text := range []string{
+		"example.com. 60 IN DNAME example.net.",
+		"foo.example.com. 60 IN CNAME foo.example.net.",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+	}
+
+	out := sanitizePassthroughAnswer(msg, q)
+	var sawDNAME bool
+	for _, rr := range out.Answer {
+		if _, isDNAME := rr.(*dns.DNAME); isDNAME {
+			sawDNAME = true
+		}
+	}
+	if !sawDNAME {
+		t.Fatalf("the requested DNAME was dropped: %v", out.Answer)
+	}
+}
+
+// An OPT record is never answer data: in Answer it would reach the client as a
+// second OPT, which RFC 6891 forbids.
+func TestSanitizeDropsOPTFromAnswerSection(t *testing.T) {
+	for _, qclass := range []uint16{dns.ClassINET, dns.ClassANY} {
+		req := new(dns.Msg)
+		req.SetQuestion(".", dns.TypeANY)
+		req.Question[0].Qclass = qclass
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		opt := new(dns.OPT)
+		opt.Hdr.Name = "."
+		opt.Hdr.Rrtype = dns.TypeOPT
+		opt.SetUDPSize(4096)
+		msg.Answer = []dns.RR{opt}
+
+		out := sanitizePassthroughAnswer(msg, req.Question[0])
+		for _, rr := range out.Answer {
+			if rr.Header().Rrtype == dns.TypeOPT {
+				t.Fatalf("class %d: an OPT survived in the Answer section", qclass)
+			}
+		}
+	}
+}
