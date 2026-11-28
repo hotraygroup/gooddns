@@ -32,3 +32,6 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Review-agent probe files (never part of the suite)
+zz_*_test.go
