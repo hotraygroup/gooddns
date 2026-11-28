@@ -83,6 +83,10 @@ func AtomicUpdate(path string, write func(io.Writer) error) error {
 	// refresh often runs as root, and following a link planted in a writable
 	// directory could overwrite an unrelated file. Point chnroute-file at the
 	// real file if symlinks are in use.
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		slog.Warn("replacing a symlink at the chnroute file path; point the setting at the real file",
+			"path", path)
+	}
 	mode := os.FileMode(0o644)
 	if info, err := os.Stat(path); err == nil {
 		// Preserve the mode external consumers already rely on.
