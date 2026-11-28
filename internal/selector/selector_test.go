@@ -550,3 +550,48 @@ func TestSelectFailureDoesNotDemoteTruncated(t *testing.T) {
 		}
 	}
 }
+
+// chosenTTL's three shapes: an answer whose only record is 0.0.0.0 still has a
+// TTL and must cache; a foreign choice uses the foreign group's TTL; a negative
+// choice yields 0 so the server reads the SOA rather than the rejected group's
+// A TTL.
+func TestChosenTTLShapes(t *testing.T) {
+	china := testChinaSet(t)
+	withTTL := func(m *dns.Msg, ttl uint32) *dns.Msg {
+		for _, rr := range m.Answer {
+			rr.Header().Ttl = ttl
+		}
+		return m
+	}
+
+	t.Run("0.0.0.0-only answer uses its own TTL", func(t *testing.T) {
+		m := new(dns.Msg)
+		m.SetQuestion("x.example.", dns.TypeA)
+		rr, err := dns.NewRR("x.example. 300 IN A 0.0.0.0")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		m.Answer = []dns.RR{rr}
+		if got := Select(m, nil, china); got.TTL != 300*time.Second {
+			t.Fatalf("TTL = %v, want 300s", got.TTL)
+		}
+	})
+
+	t.Run("foreign choice uses the foreign group's TTL", func(t *testing.T) {
+		foreign := withTTL(msgWithA("9.9.9.9"), 60)
+		if got := Select(nil, foreign, china); got.TTL != 60*time.Second {
+			t.Fatalf("TTL = %v, want 60s", got.TTL)
+		}
+	})
+
+	t.Run("negative choice yields 0 for the SOA path", func(t *testing.T) {
+		mixed := withTTL(msgWithA("1.1.1.1", "8.8.8.8"), 600)
+		nxdomain := new(dns.Msg)
+		nxdomain.SetQuestion("x.example.", dns.TypeA)
+		nxdomain.Rcode = dns.RcodeNameError
+		got := Select(mixed, nxdomain, china)
+		if got.Source != SourceForeign || got.TTL != 0 {
+			t.Fatalf("source=%s TTL=%v, want foreign with TTL 0", got.Source, got.TTL)
+		}
+	})
+}
