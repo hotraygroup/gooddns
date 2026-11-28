@@ -12,6 +12,10 @@ RestartSec=5
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 NoNewPrivileges=true
+# Each idle TCP connection holds an fd. The default soft limit on many hosts is
+# 1024, which a few hundred idle sockets can exhaust; the listener caps accepted
+# connections, and this raises the ceiling well above that cap so the two agree.
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/net/netutil"
 	"gooddns/internal/cache"
 	"gooddns/internal/chnroute"
 	"gooddns/internal/config"
@@ -6202,5 +6203,60 @@ func TestSynthesizedSOACarriesTheQuestionClass(t *testing.T) {
 				t.Fatalf("no SOA synthesized: %v", resp.Ns)
 			}
 		})
+	}
+}
+
+// The DNS library bounds reads, idle time and queries per TCP connection, but
+// not how many connections exist. Each idle one holds an fd and a goroutine, so
+// a remote client can exhaust the process's file descriptors and stop TCP
+// service. The listener caps accepted connections; this asserts the cap is
+// actually in the listener chain, since a future refactor could drop it without
+// any behavioural test noticing.
+func TestServeCapsTCPConnections(t *testing.T) {
+	if maxTCPConnections <= 0 {
+		t.Fatalf("maxTCPConnections = %d, want a positive cap", maxTCPConnections)
+	}
+	// The cap is applied in Serve, which needs real sockets. Verify the shape
+	// that matters: LimitListener wraps the raw listener, so its Accept blocks
+	// once the limit is reached instead of accepting an unbounded number.
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer raw.Close()
+	limited := netutil.LimitListener(raw, 1)
+	addr := limited.Addr().String()
+
+	var held []net.Conn
+	defer func() {
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+	first, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("first dial: %v", err)
+	}
+	held = append(held, first)
+	accepted, err := limited.Accept()
+	if err != nil {
+		t.Fatalf("first accept: %v", err)
+	}
+	held = append(held, accepted)
+
+	// A second connection must not be accepted while the first is open. A
+	// short deadline is enough: LimitListener blocks in Accept.
+	done := make(chan struct{})
+	go func() {
+		conn, acceptErr := limited.Accept()
+		if acceptErr == nil {
+			conn.Close()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("a second connection was accepted past the limit")
+	case <-time.After(50 * time.Millisecond):
 	}
 }

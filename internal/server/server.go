@@ -17,10 +17,12 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/net/netutil"
 	"gooddns/internal/cache"
 	"gooddns/internal/chnroute"
 	"gooddns/internal/nftset"
 	"gooddns/internal/selector"
+
 	"gooddns/internal/upstream"
 )
 
@@ -36,6 +38,14 @@ const (
 	// nftLogInterval rate-limits nftables failure logs so one misconfigured
 	// set cannot emit a warning for every DNS answer.
 	nftLogInterval = 30 * time.Second
+
+	// maxTCPConnections bounds accepted TCP connections per listener. The DNS
+	// library already bounds reads, idle time and queries per connection, but
+	// not how many connections exist; without this a remote client can hold
+	// enough idle sockets to exhaust the process's file descriptors and stop
+	// TCP service. The cap is generous — a resolver needs far fewer — and a
+	// connection past it waits in the accept backlog rather than failing.
+	maxTCPConnections = 1024
 )
 
 type Options struct {
@@ -404,6 +414,14 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 		// Judge the reply the way the client will receive it: a record the
 		// sanitizer drops (an A at an unrelated owner, an OPT, a DNAME for an
 		// address query) must not make an erased answer look survivable.
+		//
+		// An AAAA query is the case this costs the most: no reply can carry an
+		// AAAA the filter keeps, so a fast AAAA-only answer never settles and
+		// every such query waits out upstream-timeout. Accepting the first
+		// complete AAAA reply instead would be wrong in the other direction — a
+		// peer's CNAME chain is a strictly better answer, and settling early
+		// loses it. The wait is the price of not knowing which reply is coming;
+		// see docs/superpowers/specs §3.10, which records it as deliberate.
 		decisive = func(msg *dns.Msg) bool {
 			return survivesIPv6Filter(sanitizePassthroughAnswer(msg, question), question)
 		}
@@ -1855,7 +1873,15 @@ func (s *Server) Serve(ctx context.Context) error {
 			closeServers(servers)
 			return fmt.Errorf("listen TCP %s: %w", addr, err)
 		}
-		servers = append(servers, &dns.Server{Listener: listener, Handler: dns.HandlerFunc(s.serve)})
+		// Cap concurrent TCP connections. The library bounds reads, idle time
+		// and queries per connection, but not how many connections exist: each
+		// idle one holds an fd and a goroutine until it times out, so a remote
+		// client can exhaust the fd limit and stop TCP service entirely. A
+		// listener that blocks in Accept past the cap sheds the excess instead.
+		servers = append(servers, &dns.Server{
+			Listener: netutil.LimitListener(listener, maxTCPConnections),
+			Handler:  dns.HandlerFunc(s.serve),
+		})
 	}
 
 	errCh := make(chan error, len(servers))
