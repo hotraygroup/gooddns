@@ -1893,3 +1893,54 @@ func TestGroupGraceStaysClosedAfterRecords(t *testing.T) {
 		}
 	})
 }
+
+// `discardableCNAMEChain` must agree with the sanitizer: true exactly when
+// sanitizeAResponse keeps any part of the answer. A CNAME owner carrying other
+// data is salvaged record-by-record, so it must pass; conflicting targets and
+// loops make the sanitizer discard the whole answer, so they must not.
+func TestDiscardableCNAMEChainMatchesSanitizer(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+
+	tests := []struct {
+		name   string
+		answer []string
+		want   bool
+	}{
+		{"plain A", []string{"test.com. 60 IN A 1.1.1.1"}, true},
+		{"simple chain", []string{
+			"test.com. 60 IN CNAME a.test.",
+			"a.test. 60 IN A 1.1.1.1",
+		}, true},
+		{"CNAME owner carrying an A", []string{
+			"test.com. 60 IN CNAME target.test.",
+			"test.com. 60 IN A 8.8.8.8",
+			"target.test. 60 IN A 1.1.1.1",
+		}, true},
+		{"conflicting targets", []string{
+			"test.com. 60 IN CNAME a.test.",
+			"test.com. 60 IN CNAME b.test.",
+		}, false},
+		{"loop", []string{
+			"test.com. 60 IN CNAME loop.test.",
+			"loop.test. 60 IN CNAME test.com.",
+		}, false},
+		{"self reference", []string{"test.com. 60 IN CNAME test.com."}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			for _, text := range tc.answer {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			if got := discardableCNAMEChain(msg, "test.com.", dns.ClassINET); got != tc.want {
+				t.Fatalf("discardable = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
