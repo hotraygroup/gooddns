@@ -922,6 +922,25 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 		}
 	}
 
+	// A wildcard-expanded positive answer carries its proof (NSEC/NSEC3) in
+	// Authority but normally has no SOA, so the zone derived above is empty.
+	// Fall back to the deepest ancestor of the qname that owns such a proof:
+	// that is the zone that answered, and it is still bounded by `ancestors`,
+	// so a proof for an unrelated name cannot enter.
+	if zone == "" {
+		for _, rr := range msg.Ns {
+			hdr := rr.Header()
+			if hdr.Class != qclass || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
+				continue
+			}
+			for _, candidate := range ancestorOf(strings.ToLower(hdr.Name)) {
+				if _, ok := ancestors[candidate]; ok && len(candidate) > len(zone) {
+					zone = candidate
+				}
+			}
+		}
+	}
+
 	selected := make([]dns.RR, 0, len(msg.Ns))
 	present := make(map[rrKey]struct{}, len(msg.Ns))
 	for _, rr := range msg.Ns {
@@ -960,6 +979,22 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	// A recursive answer needs nothing from Additional; buildResponse adds
 	// its own OPT record.
 	msg.Extra = nil
+}
+
+// ancestorOf returns name and every suffix of it, ending at the root. dns.Split
+// is escape-aware, so an escaped dot inside a label is not a separator.
+func ancestorOf(name string) []string {
+	current := strings.ToLower(dns.Fqdn(name))
+	out := []string{current}
+	for current != "." {
+		offsets := dns.Split(current)
+		if len(offsets) < 2 {
+			break
+		}
+		current = strings.ToLower(current[offsets[1]:])
+		out = append(out, current)
+	}
+	return out
 }
 
 func ancestorNames(names []string) map[string]struct{} {

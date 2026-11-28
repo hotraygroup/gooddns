@@ -4129,3 +4129,69 @@ func TestCacheDoesNotSurviveRouteTableRefresh(t *testing.T) {
 		t.Fatalf("after refresh = %s, want the newly-correct selection", got)
 	}
 }
+
+// A wildcard-expanded positive answer carries its NSEC/NSEC3 proof in Authority
+// but normally has no SOA, so deriving the answering zone from an SOA alone
+// dropped the proof and a validating client could not authenticate the answer.
+// The fallback still admits only proofs inside the qname's own ancestry.
+func TestSanitizeKeepsWildcardProofWithoutSOA(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("foo.test.com.", dns.TypeA)
+	msg.Response = true
+	for _, text := range []string{
+		"foo.test.com. 300 IN A 1.1.1.1",
+		"foo.test.com. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 1 test.com. AAAA",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+	}
+	for _, text := range []string{
+		"zzz.test.com. 300 IN NSEC test.com. A RRSIG NSEC",
+		"zzz.test.com. 300 IN RRSIG NSEC 8 2 300 20300101000000 20200101000000 1 test.com. AAAA",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		msg.Ns = append(msg.Ns, rr)
+	}
+
+	out := sanitizeAResponse(msg, dns.Question{Name: "foo.test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+	var sawNSEC, sawSig bool
+	for _, rr := range out.Ns {
+		switch rr.Header().Rrtype {
+		case dns.TypeNSEC:
+			sawNSEC = true
+		case dns.TypeRRSIG:
+			sawSig = true
+		}
+	}
+	if !sawNSEC || !sawSig {
+		t.Fatalf("NSEC=%v RRSIG=%v, want the wildcard proof kept: %v", sawNSEC, sawSig, out.Ns)
+	}
+}
+
+// The proof fallback must not open Authority to names outside the qname.
+func TestSanitizeRejectsUnrelatedProofWithoutSOA(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("foo.test.com.", dns.TypeA)
+	msg.Response = true
+	a, err := dns.NewRR("foo.test.com. 300 IN A 1.1.1.1")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	msg.Answer = []dns.RR{a}
+	unrelated, err := dns.NewRR("zzz.evil.example. 300 IN NSEC yyy.evil.example. A")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	msg.Ns = []dns.RR{unrelated}
+
+	out := sanitizeAResponse(msg, dns.Question{Name: "foo.test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+	if len(out.Ns) != 0 {
+		t.Fatalf("an unrelated NSEC entered Authority: %v", out.Ns)
+	}
+}
