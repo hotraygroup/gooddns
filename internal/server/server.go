@@ -336,6 +336,11 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 				continue
 			}
 			score := passthroughScore(msg, question)
+			if score < 0 {
+				// Not selectable: a protocol failure is not a statement about
+				// the name, so it cannot become the answer even as a fallback.
+				continue
+			}
 			if score > bestScore || (score == bestScore && result.group == 0) {
 				best, bestScore = msg, score
 			}
@@ -364,19 +369,18 @@ func passthroughScore(msg *dns.Msg, question dns.Question) int {
 	if msg == nil {
 		return -1
 	}
+	// Only NOERROR and NXDOMAIN are statements about the name. Any other rcode
+	// describes a problem reaching an answer, so it is not selectable: when
+	// every upstream fails the client must see SERVFAIL, not an upstream's
+	// refusal presented as the name's status.
 	switch msg.Rcode {
-	case dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeNotImplemented, dns.RcodeFormatError:
-		return 0
+	case dns.RcodeSuccess, dns.RcodeNameError:
+		// handled below
+	default:
+		return -1
 	}
 	if msg.Truncated {
 		return 1
-	}
-	// Only NOERROR and NXDOMAIN are statements about the name. Every other
-	// non-success rcode — NOTAUTH, YXDOMAIN, NOTZONE, BADVERS, the extended
-	// errors — describes a failure, and must not outrank a truncated answer
-	// that at least tells the client to retry.
-	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
-		return 0
 	}
 	if msg.Rcode == dns.RcodeNameError || len(msg.Answer) == 0 {
 		return 2
@@ -1126,11 +1130,13 @@ func filterIPv6Response(msg *dns.Msg, qname string) {
 		authority = append(authority, rr)
 	}
 	// Only a NODATA result gets a synthesized SOA (RFC 2308): the answer must
-	// have been emptied or lost IPv6 records, the rcode must be one that can
-	// carry negative data, and the reply must not be truncated. Error replies
-	// and positive CNAME-only answers must not gain fabricated SOA data.
-	negativeRcode := msg.Rcode == dns.RcodeSuccess || msg.Rcode == dns.RcodeNameError
-	if !hasSOA && !msg.Truncated && negativeRcode &&
+	// have been emptied or lost IPv6 records, and the reply must not be
+	// truncated. An NXDOMAIN is excluded even when its answer is empty: RFC 2308
+	// puts the negative SOA at a zone apex, and fabricating one owned by the
+	// qname would assert that a name that does not exist is a zone. Error
+	// replies and positive CNAME-only answers must not gain fabricated SOA data
+	// either.
+	if !hasSOA && !msg.Truncated && msg.Rcode == dns.RcodeSuccess &&
 		noUsableAnswer(msg.Answer) && (removed || originalAnswerLen == 0) {
 		authority = append(authority, minimalSOA(qname))
 	}

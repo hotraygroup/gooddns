@@ -157,17 +157,21 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 				if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 					fallback = r.msg
 				}
+				// A record-bearing answer is in hand now: whatever window a
+				// preceding negative opened must not close on the peer that
+				// could still satisfy the policy.
+				graceCh = nil
 				continue
 			}
 			if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 				fallback = r.msg
 			}
 			// Only a reply that says something about the name starts the short
-			// window. A protocol failure (SERVFAIL, REFUSED, FORMERR) says
-			// nothing about the name and is not a negative: cutting the race
-			// short on one cancels a peer that can still answer inside the
-			// budget. Keep it as a fallback and wait.
-			if graceCh == nil && usableResponse(r.msg) && structurallyValid(r.msg, msg) {
+			// window, and never while a record-bearing answer is already in
+			// hand: that answer may be the one the policy wants, so a negative
+			// arriving after it must not cut the peer short.
+			if graceCh == nil && usableResponse(r.msg) && structurallyValid(r.msg, msg) &&
+				!answerHasRecords(fallback) {
 				graceCh = time.After(negativeGrace(g.timeout))
 			}
 		}
@@ -284,6 +288,14 @@ func answered(msg, req *dns.Msg) bool {
 	return false
 }
 
+// answerHasRecords reports whether msg carries at least one record in its
+// answer section. Such a reply is closer to an answer than any empty one,
+// whatever its rcode, and the two decisions that depend on that — how to rank
+// it and whether a negative may start the short window — both need it.
+func answerHasRecords(msg *dns.Msg) bool {
+	return msg != nil && len(msg.Answer) > 0
+}
+
 // structurallyValid reports whether msg is a reply the server can use at all:
 // it must be a response to this question whose CNAME structure survives
 // sanitizing. This is the same test `answered` applies before letting a reply
@@ -293,8 +305,42 @@ func structurallyValid(msg, req *dns.Msg) bool {
 		return false
 	}
 	question := req.Question[0]
-	return validCNAMEChain(msg, strings.ToLower(dns.Fqdn(question.Name)), question.Qclass)
+	return discardableCNAMEChain(msg, strings.ToLower(dns.Fqdn(question.Name)), question.Qclass)
 }
+
+// discardableCNAMEChain reports only the conditions under which the server
+// throws the whole answer away: an owner claiming two targets, or a loop. The
+// stricter rule — a CNAME owner carrying other data — makes sanitizeAResponse
+// drop that one record and keep the rest of the chain, so a reply like that is
+// still usable and must not be ranked alongside a protocol failure.
+func discardableCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
+	targets := make(map[string]string)
+	for _, rr := range msg.Answer {
+		cname, ok := rr.(*dns.CNAME)
+		if !ok || (cname.Hdr.Class != qclass && qclass != dns.ClassANY) {
+			continue
+		}
+		owner := strings.ToLower(cname.Hdr.Name)
+		if previous, exists := targets[owner]; exists && previous != target2(cname) {
+			return false
+		}
+		targets[owner] = target2(cname)
+	}
+	seen := map[string]struct{}{qname: {}}
+	for name := qname; ; {
+		target, ok := targets[name]
+		if !ok {
+			return true
+		}
+		if _, duplicate := seen[target]; duplicate {
+			return false
+		}
+		seen[target] = struct{}{}
+		name = target
+	}
+}
+
+func target2(cname *dns.CNAME) string { return strings.ToLower(cname.Target) }
 
 // validCNAMEChain reports whether the answer's CNAME structure is one the
 // server's sanitizer would keep: no owner claims two different targets, no
@@ -401,6 +447,13 @@ func replyRank(msg, req *dns.Msg) int {
 	// exchange into SERVFAIL.
 	if !structurallyValid(msg, req) {
 		return 0
+	}
+	// A reply that carries records outranks every negative: another peer may
+	// still improve on it, but nothing else in hand is closer to an answer.
+	// This is what keeps a NODATA from displacing a policy-rejected answer the
+	// selector would have used when the other group is unavailable.
+	if answerHasRecords(msg) {
+		return 6
 	}
 	if msg.Truncated {
 		// Truncation means records may have been cut, so the RCODE says less

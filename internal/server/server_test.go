@@ -1275,7 +1275,10 @@ func TestDropIPv6SOAOnlyOnNegativeAnswers(t *testing.T) {
 			"test.com. 60 IN CNAME edge.test.com.",
 			"edge.test.com. 60 IN AAAA 2001:db8::1",
 		}, true},
-		{"nxdomain", dns.RcodeNameError, nil, true},
+		// An NXDOMAIN is not a NODATA result: RFC 2308 puts the negative SOA
+		// at a zone apex, and one owned by the qname would assert that a name
+		// which does not exist is a zone.
+		{"nxdomain", dns.RcodeNameError, nil, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -4559,6 +4562,61 @@ func TestNegativeAnswersSurviveAllFailures(t *testing.T) {
 			resp := s.Handle(request(dns.TypeA))
 			if resp.Rcode == dns.RcodeServerFailure {
 				t.Fatalf("a %s answer was turned into SERVFAIL", name)
+			}
+		})
+	}
+}
+
+// A failure from every upstream is a failure of this resolver, whichever query
+// type asked. The A path already answers SERVFAIL; the passthrough path relayed
+// the upstream's REFUSED/NOTAUTH/NOTIMP/FORMERR verbatim, telling the client the
+// name was unavailable when the resolver simply could not get an answer.
+func TestPassthroughAllFailuresYieldSERVFAIL(t *testing.T) {
+	for _, qtype := range []uint16{dns.TypeAAAA, dns.TypeMX, dns.TypeTXT} {
+		for _, rcode := range []int{dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeNotImplemented, dns.RcodeFormatError} {
+			t.Run(dns.TypeToString[qtype]+"/"+dns.RcodeToString[rcode], func(t *testing.T) {
+				failing := func(req *dns.Msg) *dns.Msg {
+					msg := new(dns.Msg)
+					msg.SetReply(req)
+					msg.Rcode = rcode
+					return msg
+				}
+				cn, _ := fakeGroupHandler(t, failing)
+				foreign, _ := fakeGroupHandler(t, failing)
+				s := testServer(t, cn, foreign, false)
+
+				resp := s.Handle(request(qtype))
+				if resp.Rcode != dns.RcodeServerFailure {
+					t.Fatalf("rcode = %d (%s), want SERVFAIL", resp.Rcode, dns.RcodeToString[resp.Rcode])
+				}
+			})
+		}
+	}
+}
+
+// A real negative is still forwarded: NXDOMAIN and NODATA describe the name.
+func TestPassthroughKeepsNegatives(t *testing.T) {
+	for name, respond := range map[string]func(*dns.Msg) *dns.Msg{
+		"NXDOMAIN": func(req *dns.Msg) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			msg.Rcode = dns.RcodeNameError
+			soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60")
+			msg.Ns = []dns.RR{soa}
+			return msg
+		},
+		"NODATA": func(req *dns.Msg) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			return msg
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cn, _ := fakeGroupHandler(t, respond)
+			foreign, _ := fakeGroupHandler(t, respond)
+			s := testServer(t, cn, foreign, false)
+			if resp := s.Handle(request(dns.TypeAAAA)); resp.Rcode == dns.RcodeServerFailure {
+				t.Fatalf("a %s answer became SERVFAIL", name)
 			}
 		})
 	}

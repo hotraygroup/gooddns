@@ -1728,3 +1728,89 @@ func TestStructurallyValidJudgesShapeOnly(t *testing.T) {
 		}
 	}
 }
+
+// A record-bearing answer outranks every negative, and a negative that arrived
+// earlier must not cut short the peer that could still satisfy the policy.
+// Without both, a NXDOMAIN arriving first started the grace, the mixed answer
+// arriving second kept the window open, and the all-China peer — 1.5 s away
+// inside a 3 s budget — was cancelled: the client received the mixed answer
+// and its foreign address went into the foreign set.
+func TestGroupRecordBearingAnswerSurvivesEarlierNegative(t *testing.T) {
+	negative := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		_ = w.WriteMsg(m)
+	})
+	mixed := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(50 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, ip := range []string{"1.1.1.1", "8.8.8.8"} {
+			rr, _ := dns.NewRR("test.com. 60 IN A " + ip)
+			m.Answer = append(m.Answer, rr)
+		}
+		_ = w.WriteMsg(m)
+	})
+	allChina := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(1500 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{negative, mixed, allChina}, 3*time.Second)
+	g.SetDecisive(func(m *dns.Msg) bool {
+		for _, rr := range m.Answer {
+			if a, ok := rr.(*dns.A); ok && a.A.String() != "1.1.1.1" {
+				return false
+			}
+		}
+		return len(m.Answer) > 0
+	})
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("the mixed answer was returned instead of waiting for the policy one: %v", resp.Answer)
+	}
+}
+
+// A reply the sanitizer salvages is not a failure. A CNAME owner carrying an A
+// record is illegal, but sanitizeAResponse drops that one record and keeps the
+// chain, so ranking the whole reply as SERVFAIL-tier let a fast failure beat a
+// usable answer.
+func TestGroupSalvageableAnswerOutranksFailure(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+
+	salvageable := new(dns.Msg)
+	salvageable.SetReply(req)
+	for _, text := range []string{
+		"test.com. 60 IN CNAME target.test.",
+		"test.com. 60 IN A 8.8.8.8",
+		"target.test. 60 IN A 1.1.1.1",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		salvageable.Answer = append(salvageable.Answer, rr)
+	}
+	failure := new(dns.Msg)
+	failure.SetReply(req)
+	failure.Rcode = dns.RcodeServerFailure
+
+	if !structurallyValid(salvageable, req) {
+		t.Fatal("an answer the sanitizer keeps was judged structurally invalid")
+	}
+	if replyRank(salvageable, req) <= replyRank(failure, req) {
+		t.Fatalf("salvageable rank %d, failure rank %d",
+			replyRank(salvageable, req), replyRank(failure, req))
+	}
+}
