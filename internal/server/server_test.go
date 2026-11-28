@@ -5521,3 +5521,57 @@ func TestDropIPv6AnswersNODATAForFilteredReplies(t *testing.T) {
 		})
 	}
 }
+
+// A CNAME chain may cross zones — a company name aliased into a shorter CDN
+// zone is the everyday case — and the wildcard proof then belongs to the
+// terminal zone, whose name is shorter than the source zone's. Keeping only the
+// longest signer dropped that proof, and a validating client resolved a
+// legitimate answer as bogus.
+func TestSanitizeKeepsProofOfTheTerminalZone(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("www.verylongzonename.example.", dns.TypeA)
+	msg.Response = true
+	for _, text := range []string{
+		"www.verylongzonename.example. 60 IN CNAME target.short.",
+		"target.short. 60 IN A 1.2.3.4",
+		"www.verylongzonename.example. 60 IN RRSIG CNAME 8 3 60 20300101000000 20200101000000 1 verylongzonename.example. AAAA",
+		"target.short. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 short. AAAA",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+	}
+	for _, text := range []string{
+		"*.short. 60 IN NSEC x.short. A",
+		"*.short. 60 IN RRSIG NSEC 8 2 60 20300101000000 20200101000000 1 short. AAAA",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		msg.Ns = append(msg.Ns, rr)
+	}
+
+	out := sanitizePassthroughAnswer(msg, msg.Question[0])
+	var keptNSEC, keptSig bool
+	for _, rr := range out.Ns {
+		switch rr.Header().Rrtype {
+		case dns.TypeNSEC:
+			keptNSEC = true
+		case dns.TypeRRSIG:
+			keptSig = true
+		}
+	}
+	if !keptNSEC {
+		t.Fatalf("the terminal zone's wildcard proof was dropped: %v", out.Ns)
+	}
+	if !keptSig {
+		t.Fatalf("the proof lost its signature: %v", out.Ns)
+	}
+	// The answer itself must be untouched.
+	if len(out.Answer) != 4 {
+		t.Fatalf("answer = %v, want the chain, the address and both signatures", out.Answer)
+	}
+}

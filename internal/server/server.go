@@ -1158,60 +1158,71 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	// QCLASS=ANY an IN SOA at t.test. would otherwise vouch for a CHAOS NSEC at
 	// zz.t.test., admitting a proof from a different class into the answer.
 	// That is the same defect the RRSIG pairing had, in the same section.
-	zone := rrKey{rrtype: dns.TypeSOA}
+	//
+	// The zone is a set, not one name. A CNAME chain may cross zones — a long
+	// corporate name aliased into a shorter CDN zone is the everyday case — and
+	// the wildcard proof then belongs to the *terminal* zone, whose name is
+	// shorter than the source zone's. Keeping only the longest signer dropped
+	// the proof and a validating client resolved a legitimate answer as bogus.
+	//
+	// Each candidate is still bounded by `ancestors`: a zone must be the qname's
+	// ancestor or one the Answer's own signatures name.
+	type zoneKey struct {
+		name  string
+		class uint16
+	}
+	zones := make(map[zoneKey]struct{}, 2)
+	// soaZones are the zones that proved themselves by owning an SOA; a SOA in
+	// Authority must sit exactly at one of them.
+	soaZones := make(map[zoneKey]struct{}, 1)
 	for _, rr := range msg.Ns {
 		hdr := rr.Header()
 		if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeSOA {
 			continue
 		}
-		owner := strings.ToLower(hdr.Name)
-		if _, ok := ancestors[owner]; ok && len(owner) > len(zone.owner) {
-			zone = rrKey{owner: owner, rrclass: hdr.Class, rrtype: dns.TypeSOA}
+		if owner := strings.ToLower(hdr.Name); withinAncestors(ancestors, owner) {
+			key := zoneKey{owner, hdr.Class}
+			zones[key] = struct{}{}
+			soaZones[key] = struct{}{}
 		}
 	}
 
 	// A wildcard-expanded positive answer carries its proof (NSEC/NSEC3) in
-	// Authority but normally has no SOA, so the zone derived above is empty.
-	// Fall back to the deepest ancestor of the qname that owns such a proof:
-	// that is the zone that answered, and it is still bounded by `ancestors`,
-	// so a proof for an unrelated name cannot enter.
-	if zone.owner == "" {
-		// A wildcard-expanded positive answer carries its proof (NSEC/NSEC3)
-		// in Authority but normally has no SOA, so the zone derived above is
-		// empty. The most reliable anchor is the SignerName of an RRSIG in the
-		// Answer: it names the zone that actually signed the data, and RFC 4035
-		// puts the proof inside that zone. A deep wildcard expansion
-		// (`a.b.example.com` under `*.example.com`) has its proof at the
-		// wildcard owner, which is not under the qname's direct parent, so a
-		// parent-based guess cannot express the RFC's own shape.
-		//
-		// Fall back to the proof owner's parent only when no signature came
-		// with the answer — bounded by `ancestors`, so an unrelated proof
-		// still cannot enter.
+	// Authority but normally has no SOA, so no zone was derived above. The most
+	// reliable anchor is the SignerName of an RRSIG in the Answer: it names the
+	// zone that actually signed the data, and RFC 4035 puts the proof inside
+	// that zone. A deep wildcard expansion (`a.b.example.com` under
+	// `*.example.com`) has its proof at the wildcard owner, which is not under
+	// the qname's direct parent, so a parent-based guess cannot express the
+	// RFC's own shape.
+	//
+	// Fall back to the proof owner's parent only when no signature came with
+	// the answer — bounded by `ancestors`, so an unrelated proof still cannot
+	// enter.
+	if len(zones) == 0 {
 		for _, rr := range msg.Answer {
 			sig, isSig := rr.(*dns.RRSIG)
 			if !isSig || !classMatches(sig.Hdr.Class, qclass) {
 				continue
 			}
 			signer := strings.ToLower(dns.Fqdn(sig.SignerName))
-			if _, ok := ancestors[signer]; ok && len(signer) > len(zone.owner) {
-				zone = rrKey{owner: signer, rrclass: sig.Hdr.Class, rrtype: dns.TypeSOA}
+			if withinAncestors(ancestors, signer) {
+				zones[zoneKey{signer, sig.Hdr.Class}] = struct{}{}
 			}
 		}
-		if zone.owner == "" {
-			if parent, ok := directParent(qname); ok && parent != "." {
-				for _, rr := range msg.Ns {
-					hdr := rr.Header()
-					if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
-						continue
-					}
-					owner := strings.ToLower(hdr.Name)
-					if owner == qname || !withinZone(owner, parent) {
-						continue
-					}
-					zone = rrKey{owner: parent, rrclass: hdr.Class, rrtype: dns.TypeSOA}
-					break
+	}
+	if len(zones) == 0 {
+		if parent, ok := directParent(qname); ok && parent != "." {
+			for _, rr := range msg.Ns {
+				hdr := rr.Header()
+				if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
+					continue
 				}
+				if owner := strings.ToLower(hdr.Name); owner == qname || !withinZone(owner, parent) {
+					continue
+				}
+				zones[zoneKey{parent, hdr.Class}] = struct{}{}
+				break
 			}
 		}
 	}
@@ -1224,18 +1235,24 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 			continue
 		}
 		owner := strings.ToLower(hdr.Name)
-		// Every admitted record must belong to the zone's class. The zone was
-		// derived from one class and its proof is valid only there.
-		if zone.owner == "" || hdr.Class != zone.rrclass {
-			continue
-		}
+		key := zoneKey{owner, hdr.Class}
 		switch hdr.Rrtype {
 		case dns.TypeSOA:
-			if owner != zone.owner {
+			// A SOA names a zone apex, so it must sit exactly at one.
+			if _, ok := soaZones[key]; !ok {
 				continue
 			}
 		case dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
-			if !withinZone(owner, zone.owner) {
+			// A proof must sit inside some zone that produced this answer, in
+			// that zone's class.
+			admitted := false
+			for z := range zones {
+				if hdr.Class == z.class && withinZone(owner, z.name) {
+					admitted = true
+					break
+				}
+			}
+			if !admitted {
 				continue
 			}
 		default:
@@ -1289,6 +1306,12 @@ func ancestorOf(name string) []string {
 		out = append(out, current)
 	}
 	return out
+}
+
+// withinAncestors reports whether name is in the ancestor set.
+func withinAncestors(ancestors map[string]struct{}, name string) bool {
+	_, ok := ancestors[name]
+	return ok
 }
 
 func ancestorNames(names []string) map[string]struct{} {
