@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -229,6 +230,11 @@ func (p *parser) parseLine(line string) error {
 		if n < 0 {
 			return fmt.Errorf("cache-max-ttl: must not be negative, got %d", n)
 		}
+		// time.Duration is int64 nanoseconds; larger values wrap negative and
+		// would silently disable the cache.
+		if int64(n) > int64(math.MaxInt64)/int64(time.Second) {
+			return fmt.Errorf("cache-max-ttl: %d seconds is too large", n)
+		}
 		p.cfg.CacheMaxTTL = time.Duration(n) * time.Second
 		p.cacheMaxTTLSet = true
 		return nil
@@ -302,6 +308,11 @@ func (p *parser) parseBind(fields []string, dst *[]string) error {
 	n, err := strconv.Atoi(port)
 	if err != nil || n < 1 || n > 65535 {
 		return fmt.Errorf("%s: invalid port %q", fields[0], port)
+	}
+	for _, existing := range *dst {
+		if existing == addr {
+			return fmt.Errorf("%s: duplicate address %q", fields[0], addr)
+		}
 	}
 	*dst = append(*dst, addr)
 	return nil

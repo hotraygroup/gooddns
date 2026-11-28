@@ -222,6 +222,8 @@ func TestParseRejectsInvalidRuntimeValues(t *testing.T) {
 		"bind 127.0.0.1:0\n",
 		"bind 127.0.0.1:65536\n",
 		"bind 127.0.0.1:notaport\n",
+		"bind 127.0.0.1:53\nbind 127.0.0.1:53\n",
+		"cache-max-ttl 9223372037\n",
 		"nftset cn #4:bridge#t#s\n",
 	}
 	for _, in := range cases {
