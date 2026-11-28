@@ -77,25 +77,10 @@ func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.S
 	if answerCache == nil {
 		answerCache = cache.New(0, 0)
 	}
-	if cn != nil {
-		// The cn group's answer is usable only when every address it carries
-		// is Chinese (and a local forwarding policy will reject a mixed one).
-		// Without this predicate, one cn upstream returning a mixed answer
-		// would settle the intra-group race, cancel the peer holding an
-		// all-China answer, and the selector would then fall through to the
-		// foreign group for a name cn had already resolved correctly.
-		cn.SetDecisive(func(msg *dns.Msg) bool {
-			if len(msg.Question) != 1 {
-				return true
-			}
-			// Only A/IN answers are subject to the China/foreign policy. Any
-			// other query type must settle immediately.
-			if msg.Question[0].Qtype != dns.TypeA || msg.Question[0].Qclass != dns.ClassINET {
-				return true
-			}
-			return answerIsAllChina(msg, chinaFunc())
-		})
-	}
+	// The cn group's decisive predicate is installed per query by queryBoth,
+	// so it can classify with the same route-table snapshot the selection and
+	// the nft write use. Installing a fixed predicate here would read the live
+	// table and could disagree with them after a refresh.
 	return &Server{
 		opts: opts, cn: cn, foreign: foreign, china: chinaFunc, cache: answerCache, nft: nft,
 		inflight: make(chan struct{}, opts.MaxInflight),
@@ -107,18 +92,6 @@ func (s *Server) cacheLen() int { return s.cache.Len() }
 type upstreamResult struct {
 	group int
 	msg   *dns.Msg
-}
-
-// selectableAsChinaOnly reports whether msg is an answer the China/foreign
-// policy will select unconditionally: it carries at least one usable A record
-// and every one of them is Chinese. This mirrors the first case of
-// selector.Select, so when it holds the foreign reply cannot change the
-// outcome and the race can end without waiting for it.
-func selectableAsChinaOnly(msg *dns.Msg, china *chnroute.Set) bool {
-	if msg == nil || msg.Truncated || msg.Rcode != dns.RcodeSuccess {
-		return false
-	}
-	return answerIsAllChina(msg, china)
 }
 
 // answerIsAllChina reports whether an A/IN answer carries at least one usable
@@ -243,7 +216,7 @@ func upstreamRequest(req *dns.Msg) *dns.Msg {
 	return out
 }
 
-func (s *Server) startQueries(ctx context.Context, req *dns.Msg) (<-chan upstreamResult, context.CancelFunc) {
+func (s *Server) startQueries(ctx context.Context, req *dns.Msg, cnDecisive func(*dns.Msg) bool) (<-chan upstreamResult, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
 	out := upstreamRequest(req)
 	ch := make(chan upstreamResult, 2)
@@ -252,7 +225,7 @@ func (s *Server) startQueries(ctx context.Context, req *dns.Msg) (<-chan upstrea
 	// crypto/rand failure inside dns.Id) would otherwise kill the process
 	// while the handler-level guard sits in a different goroutine. Report the
 	// group as failed instead.
-	queryGroup := func(group int, g *upstream.Group) {
+	queryGroup := func(group int, g *upstream.Group, decisive func(*dns.Msg) bool) {
 		var msg *dns.Msg
 		defer func() {
 			if r := recover(); r != nil {
@@ -263,11 +236,13 @@ func (s *Server) startQueries(ctx context.Context, req *dns.Msg) (<-chan upstrea
 			ch <- upstreamResult{group: group, msg: msg}
 		}()
 		if g != nil {
-			msg, _ = g.Query(ctx, out)
+			msg, _ = g.QueryWith(ctx, out, decisive)
 		}
 	}
-	go queryGroup(0, s.cn)
-	go queryGroup(1, s.foreign)
+	// Only the cn group is subject to the China policy; the foreign reply has
+	// no address test.
+	go queryGroup(0, s.cn, cnDecisive)
+	go queryGroup(1, s.foreign, nil)
 	return ch, cancel
 }
 
@@ -276,7 +251,7 @@ func (s *Server) startQueries(ctx context.Context, req *dns.Msg) (<-chan upstrea
 // then depends on the foreign group, so waiting for a slow one only adds its
 // latency to every such lookup.
 func (s *Server) queryBoth(ctx context.Context, req *dns.Msg, cnDecisive func(*dns.Msg) bool) (*dns.Msg, *dns.Msg) {
-	ch, cancel := s.startQueries(ctx, req)
+	ch, cancel := s.startQueries(ctx, req, cnDecisive)
 	defer cancel()
 
 	var cn, foreign *dns.Msg
@@ -301,7 +276,9 @@ func (s *Server) queryBoth(ctx context.Context, req *dns.Msg, cnDecisive func(*d
 // broken group cannot delay a usable response, and otherwise picks the most
 // useful response (an answer beats NODATA/NXDOMAIN/REFUSED).
 func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dns.Question) *dns.Msg {
-	ch, cancel := s.startQueries(ctx, req)
+	// Passthrough answers are not subject to the China/foreign policy, so the
+	// cn group needs no decisive predicate here.
+	ch, cancel := s.startQueries(ctx, req, nil)
 	defer cancel()
 
 	var best *dns.Msg
@@ -736,9 +713,21 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	// Load the route table once, before the race: the early-exit decision, the
 	// selection and the nftables write must all classify with the same snapshot.
 	china := s.china()
-	cnResp, foreignResp := s.queryBoth(ctx, req, func(msg *dns.Msg) bool {
-		return selectableAsChinaOnly(msg, china)
-	})
+	// One predicate serves both jobs in the cn group: it decides whether a
+	// reply settles the intra-group race, and whether the raffle can end
+	// without the foreign group. Both must use this query's snapshot — reading
+	// the live table would let a refresh between decisions make them disagree.
+	cnDecisive := func(msg *dns.Msg) bool {
+		if len(msg.Question) != 1 {
+			return true
+		}
+		if msg.Question[0].Qtype != dns.TypeA || msg.Question[0].Qclass != dns.ClassINET {
+			// Not subject to the policy: settle immediately.
+			return true
+		}
+		return answerIsAllChina(msg, china)
+	}
+	cnResp, foreignResp := s.queryBoth(ctx, req, cnDecisive)
 	cnResp = sanitizeAResponse(cnResp, question)
 	foreignResp = sanitizeAResponse(foreignResp, question)
 

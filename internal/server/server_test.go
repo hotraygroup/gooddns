@@ -3562,13 +3562,33 @@ func TestNFTWriteUsesTheDeliveredAnswer(t *testing.T) {
 	if wrote != delivered {
 		t.Fatalf("wrote %d addresses but delivered %d: the sets are filled from the untruncated answer", wrote, delivered)
 	}
+	// Compare the addresses themselves, not just the count: a wrong set of the
+	// same size would otherwise pass.
+	wantSet := make(map[string]int)
+	for _, ip := range selector.ARecords(resp) {
+		wantSet[ip.String()]++
+	}
+	mu.Lock()
+	gotSet := make(map[string]int)
+	for _, ip := range written {
+		gotSet[ip.String()]++
+	}
+	mu.Unlock()
+	if len(gotSet) != len(wantSet) {
+		t.Fatalf("wrote %d distinct addresses, delivered %d", len(gotSet), len(wantSet))
+	}
+	for ip, n := range wantSet {
+		if gotSet[ip] != n {
+			t.Fatalf("address %s written %d times, delivered %d", ip, gotSet[ip], n)
+		}
+	}
 }
 
-// `selectableAsChinaOnly` drives the early exit, so it must agree exactly with
-// selector.Select's all-China branch. Any divergence either skips the foreign
+// `answerIsAllChina` drives both the race and the early exit, so it must agree
+// exactly with selector.Select's all-China branch. Any divergence either skips the foreign
 // group when its reply would have changed the outcome, or adds latency by
 // waiting for a group that cannot.
-func TestSelectableAsChinaOnlyMatchesSelect(t *testing.T) {
+func TestAnswerIsAllChinaMatchesSelect(t *testing.T) {
 	china := chinaSet(t)
 	question := dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
 	// A foreign reply carrying an A record, so cn can only win via allChina.
@@ -3610,7 +3630,7 @@ func TestSelectableAsChinaOnlyMatchesSelect(t *testing.T) {
 				msg.Answer = append(msg.Answer, record)
 			}
 
-			predicate := selectableAsChinaOnly(msg, china)
+			predicate := answerIsAllChina(msg, china)
 			sanitized := sanitizeAResponse(msg.Copy(), question)
 			selectsCN := false
 			if sanitized != nil {
@@ -3883,5 +3903,57 @@ func TestAnswerIsAllChinaFollowsChainOrder(t *testing.T) {
 				t.Fatalf("predicate=%v but Select picks cn=%v", predicate, selectsCN)
 			}
 		})
+	}
+}
+
+// A chnroute refresh between the race and the selection used to let the
+// decisive predicate classify with the live table while Select used a snapshot
+// captured earlier. One predicate per query, reading that query's snapshot,
+// keeps both decisions on the same table.
+func TestPredicateAndSelectionShareOneSnapshot(t *testing.T) {
+	// A table where 1.1.1.1 is NOT Chinese, then a "refresh" that adds it.
+	before, err := chnroute.ParseAPNIC(strings.NewReader("apnic|CN|ipv4|223.0.0.0|65536|20110414|allocated\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	after, err := chnroute.ParseAPNIC(strings.NewReader("apnic|CN|ipv4|1.0.0.0|16777216|20110414|allocated\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	var current atomic.Pointer[chnroute.Set]
+	current.Store(before)
+	chinaFn := func() *chnroute.Set { return current.Load() }
+
+	cnAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	foreignAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 9.9.9.9")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	cnGroup := upstream.NewGroup([]string{cnAddr}, time.Second)
+	foreignGroup := upstream.NewGroup([]string{foreignAddr}, time.Second)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute}, cnGroup, foreignGroup,
+		chinaFn, cache.New(8, time.Minute), nil)
+
+	// Flip the table after the server is built but before the query: the query
+	// captures "after", so cn's 1.1.1.1 is all-China for both decisions.
+	current.Store(after)
+	resp := s.Handle(request(dns.TypeA))
+	var ips []string
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			ips = append(ips, a.A.String())
+		}
+	}
+	if len(ips) != 1 || ips[0] != "1.1.1.1" {
+		t.Fatalf("addresses = %v, want the cn answer once 1.1.1.1 is Chinese", ips)
 	}
 }

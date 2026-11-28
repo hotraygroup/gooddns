@@ -56,8 +56,20 @@ type result struct {
 }
 
 func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+	return g.QueryWith(ctx, msg, nil)
+}
+
+// QueryWith is Query with a per-call decisive predicate. It overrides the one
+// installed by SetDecisive, which lets a caller classify each reply with state
+// that changes per query — the route-table snapshot, for instance — instead of
+// whatever was current when the group was built.
+func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.Msg) bool) (*dns.Msg, error) {
 	if len(g.addrs) == 0 {
 		return nil, errors.New("no upstreams configured")
+	}
+	accepts := g.acceptable
+	if decisive != nil {
+		accepts = decisive
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -122,7 +134,7 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 			}
 			// A reply carrying an answer settles the race: no peer can do
 			// better, so cancel the rest and return without waiting at all.
-			if answered(r.msg, msg) && g.acceptable(r.msg) {
+			if answered(r.msg, msg) && accepts(r.msg) {
 				cancel()
 				return r.msg, nil
 			}
@@ -138,7 +150,7 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 			// carries records, and the peer that may satisfy the policy is
 			// worth the full budget. Only a genuinely negative reply takes the
 			// short window.
-			if answered(r.msg, msg) && !g.acceptable(r.msg) {
+			if answered(r.msg, msg) && !accepts(r.msg) {
 				// Policy-rejected, not negative: keep it as a candidate but do
 				// not start the short window. The peer that could satisfy the
 				// policy deserves the full budget.
