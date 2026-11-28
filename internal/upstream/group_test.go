@@ -155,6 +155,35 @@ func TestGroupUDPTimeoutStillRetriesOverTCP(t *testing.T) {
 	}
 }
 
+func TestGroupUsesOneBudgetForUDPAndTCP(t *testing.T) {
+	mux := dns.NewServeMux()
+	mux.HandleFunc(".", func(w dns.ResponseWriter, r *dns.Msg) {
+		// Accept the TCP connection but never answer, and drop UDP as well.
+		// A caller with no deadline must still be bounded by g.timeout.
+	})
+	pc, ln := listenTestUDPAndTCP(t)
+	addr := ln.Addr().String()
+	u := &dns.Server{PacketConn: pc, Handler: mux}
+	s := &dns.Server{Listener: ln, Handler: mux}
+	go u.ActivateAndServe()
+	go s.ActivateAndServe()
+	defer u.Shutdown()
+	defer s.Shutdown()
+
+	const timeout = 150 * time.Millisecond
+	g := NewGroup([]string{addr}, timeout)
+	m := new(dns.Msg)
+	m.SetQuestion("stall.test.", dns.TypeA)
+
+	start := time.Now()
+	if _, e := g.Query(context.Background(), m); e == nil {
+		t.Fatal("expected a timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > timeout*4/3 {
+		t.Fatalf("took %v with a %v budget; UDP and TCP must share one budget", elapsed, timeout)
+	}
+}
+
 func TestGroupRejectsResponseWithMismatchedQuestion(t *testing.T) {
 	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)

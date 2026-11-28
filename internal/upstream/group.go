@@ -137,26 +137,33 @@ func validateResponse(req, resp *dns.Msg) error {
 	return nil
 }
 func (g *Group) queryOne(ctx context.Context, addr string, msg *dns.Msg) (*dns.Msg, error) {
-	// Reserve the last third of the per-upstream budget for the TCP retry.
-	// Letting the UDP attempt consume the whole budget means the caller's
-	// deadline expires exactly when the retry starts, so an upstream that is
-	// reachable over TCP alone would be reported as failed.
-	udpCtx, cancel := ctx, context.CancelFunc(func() {})
+	// One budget covers the UDP attempt and the TCP retry, so the total never
+	// exceeds the configured per-upstream timeout even when the caller has no
+	// deadline of its own. The UDP attempt gets two thirds; the rest is
+	// reserved for TCP, otherwise a UDP timeout would leave the fallback with
+	// an expired context and a TCP-only upstream would look failed.
+	attemptCtx, cancelAttempt := ctx, context.CancelFunc(func() {})
 	if g.timeout > 0 {
-		udpCtx, cancel = context.WithTimeout(ctx, g.timeout*2/3)
+		attemptCtx, cancelAttempt = context.WithTimeout(ctx, g.timeout)
+	}
+	defer cancelAttempt()
+
+	udpCtx, cancelUDP := attemptCtx, context.CancelFunc(func() {})
+	if g.timeout > 0 {
+		udpCtx, cancelUDP = context.WithTimeout(attemptCtx, g.timeout*2/3)
 	}
 	r, _, e := g.udp.ExchangeContext(udpCtx, msg, addr)
-	cancel()
+	cancelUDP()
 	if e != nil {
-		return g.tcpQuery(ctx, msg, addr, e)
+		return g.tcpQuery(attemptCtx, msg, addr, e)
 	}
 	if e := validateResponse(msg, r); e != nil {
 		// A spoofed or broken UDP reply must not deny the query when the
 		// upstream can still answer over TCP.
-		return g.tcpQuery(ctx, msg, addr, e)
+		return g.tcpQuery(attemptCtx, msg, addr, e)
 	}
 	if r.Truncated {
-		return g.tcpQuery(ctx, msg, addr, nil)
+		return g.tcpQuery(attemptCtx, msg, addr, nil)
 	}
 	return r, nil
 }
