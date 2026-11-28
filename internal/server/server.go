@@ -696,18 +696,6 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	if len(req.Answer) != 0 || len(req.Ns) != 0 {
 		return errorResponse(req, dns.RcodeFormatError)
 	}
-	// RFC 6891 §6.1.3: an unsupported EDNS version must be answered with
-	// BADVERS. This daemon speaks version 0; answering a version-1 query from
-	// the version-0 cache would tell the client its extension was understood.
-	if opt := req.IsEdns0(); opt != nil && opt.Version() != 0 {
-		resp := new(dns.Msg)
-		resp.SetReply(req)
-		resp.Rcode = dns.RcodeBadVers
-		resp.RecursionAvailable = true
-		resp.SetEdns0(ednsUDPSize, requestDO(req))
-		resp.IsEdns0().SetVersion(0)
-		return resp
-	}
 	// RFC 6891 §6.1.1: more than one OPT is a format error, and answering it
 	// is mandatory. countOPT is checked on every section so an OPT cannot be
 	// smuggled past by placing it outside Additional.
@@ -732,6 +720,18 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 			return errorResponse(req, dns.RcodeFormatError)
 		}
 	}
+	// RFC 6891 §6.1.3: an unsupported EDNS version must be answered with
+	// BADVERS. This daemon speaks version 0; answering a version-1 query from
+	// the version-0 cache would tell the client its extension was understood.
+	if opt := req.IsEdns0(); opt != nil && opt.Version() != 0 {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.Rcode = dns.RcodeBadVers
+		resp.RecursionAvailable = true
+		resp.SetEdns0(ednsUDPSize, requestDO(req))
+		resp.IsEdns0().SetVersion(0)
+		return resp
+	}
 
 	question := req.Question[0]
 	inClass := question.Qclass == dns.ClassINET
@@ -743,15 +743,16 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	// and DAU/DHU/N3U constrain which DNSSEC algorithms an upstream may use, so
 	// each makes the answer client-specific. Keying on them would let a client
 	// flood the cache with tailored entries; bypass it instead.
+	// Take the route table and its generation together, once. Reading the
+	// generation and then the table separately would let a refresh land between
+	// them: the key would name the old policy while the nft split used the new
+	// table, and the A path below has the same requirement.
+	china, gen := s.chinaSnapshot()
 	cacheAllowed := isA && cacheSafe
-	// The cache key carries the route-table generation. The A path captures one
-	// snapshot below; this read only decides the key, and a refresh between the
-	// two merely costs one extra miss rather than serving a stale selection.
-	gen := s.currentChinaGeneration()
 	if cacheAllowed {
 		key := cache.Key(question.Name, question.Qtype, question.Qclass, do, cd, gen)
 		if cached, ok := s.cache.Get(key); ok {
-			return s.respond(req, cached, limit, s.opts.CacheMaxTTL, s.china())
+			return s.respond(req, cached, limit, s.opts.CacheMaxTTL, china)
 		}
 	}
 
@@ -778,9 +779,8 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 		return buildResponse(req, resp, limit, s.opts.CacheMaxTTL)
 	}
 
-	// Load the route table once, before the race: the early-exit decision, the
-	// selection and the nftables write must all classify with the same snapshot.
-	china := s.china()
+	// The snapshot taken above serves the whole query: the early-exit decision,
+	// the selection and the nftables write all classify with it.
 	// One predicate serves both jobs in the cn group: it decides whether a
 	// reply settles the intra-group race, and whether the raffle can end
 	// without the foreign group. Both must use this query's snapshot — reading
@@ -960,26 +960,24 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	// that is the zone that answered, and it is still bounded by `ancestors`,
 	// so a proof for an unrelated name cannot enter.
 	if zone == "" {
-		for _, rr := range msg.Ns {
-			hdr := rr.Header()
-			if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
-				continue
-			}
-			owner := strings.ToLower(hdr.Name)
-			// The proof's owner must sit inside the qname's zone: a strict
-			// descendant of one of its ancestors, and neither the qname itself
-			// nor an equally-deep name. The root is never a zone here — a
-			// `. NSEC` would otherwise be admissible in every answer.
-			if owner == qname {
-				continue
-			}
-			for _, candidate := range ancestorOf(owner) {
-				if candidate == "." || len(candidate) >= len(owner) {
+		// The only sound inference from a proof alone: a wildcard answer's
+		// NSEC lives in the zone that answered, so its owner is a sibling of
+		// the qname and the zone is the qname's direct parent. Anything
+		// shallower — inferred from an owner one or more labels up — could be
+		// manufactured by the attacker along with a matching out-of-zone
+		// proof, since both records would then agree with each other.
+		if parent, ok := directParent(qname); ok && parent != "." {
+			for _, rr := range msg.Ns {
+				hdr := rr.Header()
+				if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
 					continue
 				}
-				if _, ok := ancestors[candidate]; ok && len(candidate) > len(zone) {
-					zone = candidate
+				owner := strings.ToLower(hdr.Name)
+				if owner == qname || !withinZone(owner, parent) {
+					continue
 				}
+				zone = parent
+				break
 			}
 		}
 	}
@@ -1022,6 +1020,20 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	// A recursive answer needs nothing from Additional; buildResponse adds
 	// its own OPT record.
 	msg.Extra = nil
+}
+
+// directParent returns the name with its leftmost label removed, and false when
+// name is the root.
+func directParent(name string) (string, bool) {
+	name = strings.ToLower(dns.Fqdn(name))
+	if name == "." {
+		return "", false
+	}
+	offsets := dns.Split(name)
+	if len(offsets) < 2 {
+		return ".", true
+	}
+	return strings.ToLower(name[offsets[1]:]), true
 }
 
 // ancestorOf returns name and every suffix of it, ending at the root. dns.Split

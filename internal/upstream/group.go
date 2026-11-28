@@ -242,7 +242,9 @@ func answered(msg, req *dns.Msg) bool {
 	owners := answeringOwners(msg, qname, question.Qclass)
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
-		if hdr.Class != question.Qclass {
+		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
+			// QCLASS=ANY is a wildcard (RFC 1035 §3.2.5): an upstream answers
+			// it with ordinary IN records.
 			continue
 		}
 		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {

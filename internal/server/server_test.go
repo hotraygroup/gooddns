@@ -4330,6 +4330,10 @@ func TestSanitizeWildcardProofStaysInBailiwick(t *testing.T) {
 		{"proof for the root", ". 300 IN NSEC a. NS SOA RRSIG NSEC", false},
 		{"proof for an unrelated zone", "zzz.evil.example. 300 IN NSEC yyy.evil.example. A", false},
 		{"proof whose owner is the qname", "foo.test.com. 300 IN NSEC zzz.test.com. A", false},
+		// A proof at a higher ancestor must not widen the zone to that
+		// ancestor: `com.` would otherwise admit an `evil.com.` record that no
+		// zone answering for `test.com.` would send.
+		{"proof two labels above the qname", "com. 300 IN NSEC test.com. A", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4358,5 +4362,36 @@ func TestSanitizeWildcardProofStaysInBailiwick(t *testing.T) {
 				t.Fatalf("NSEC kept = %v, want %v (authority %v)", kept, tc.keep, out.Ns)
 			}
 		})
+	}
+}
+
+// A hostile upstream can also try to smuggle an out-of-zone record in
+// alongside a proof at a higher ancestor: the NSEC at `com.` must not make
+// `com.` the zone, or the `evil.com.` proof below would pass `withinZone`.
+func TestSanitizeWildcardProofDoesNotWidenToAHigherAncestor(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("foo.test.com.", dns.TypeA)
+	msg.Response = true
+	a, err := dns.NewRR("foo.test.com. 300 IN A 1.1.1.1")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	msg.Answer = []dns.RR{a}
+	for _, text := range []string{
+		"com. 300 IN NSEC test.com. A",
+		"evil.com. 300 IN NSEC zzz.com. A",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		msg.Ns = append(msg.Ns, rr)
+	}
+
+	out := sanitizeAResponse(msg, dns.Question{Name: "foo.test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+	for _, rr := range out.Ns {
+		if rr.Header().Name == "evil.com." {
+			t.Fatalf("an out-of-zone proof entered Authority: %v", out.Ns)
+		}
 	}
 }

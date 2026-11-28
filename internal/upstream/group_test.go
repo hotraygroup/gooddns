@@ -1507,3 +1507,35 @@ func TestGroupProtocolFailureDoesNotStartGrace(t *testing.T) {
 		})
 	}
 }
+
+// A QCLASS=ANY query is answered with ordinary IN records. The sanitizer
+// treats the class as a wildcard, so the race must too: otherwise an ordinary
+// IN answer never settles and a peer returning NODATA can win.
+func TestGroupClassANYQuerySettlesOnINRecord(t *testing.T) {
+	up := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	slow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+	})
+	g := NewGroup([]string{up, slow}, time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+	req.Question[0].Qclass = dns.ClassANY
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("an IN answer did not settle a QCLASS=ANY query: %v", resp.Answer)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("the race waited %v; an ordinary IN record must settle a wildcard-class query", elapsed)
+	}
+}
