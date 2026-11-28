@@ -143,7 +143,12 @@ func (c *Cache) Set(key string, msg *dns.Msg, ttl time.Duration) {
 		return
 	}
 	now := time.Now()
+	// Take the same lock Get uses for its expiry removal: without it a Set
+	// landing between Get's Peek and Remove would install a fresh entry that
+	// the removal then deletes.
+	c.mu.Lock()
 	c.lru.Add(key, &entry{msg: msg.Copy(), storedAt: now, expiresAt: now.Add(ttl)})
+	c.mu.Unlock()
 }
 func (c *Cache) Len() int {
 	if c.lru == nil {

@@ -237,11 +237,22 @@ func upstreamRequest(req *dns.Msg) *dns.Msg {
 	out.RecursionDesired = true
 	if opt := out.IsEdns0(); opt != nil {
 		// Only the advertised buffer size changes. Everything else in the OPT
-		// — DO bit, ECS, COOKIE, DAU/DHU/N3U — is left exactly as the client
-		// sent it, because each can change the upstream's answer. Msg.Copy
-		// deep-copies the OPT and every EDNS0 option in it, so the two
-		// concurrent group queries share nothing.
+		// — DO bit, ECS, DAU/DHU/N3U — is left exactly as the client sent it,
+		// because each can change the upstream's answer. Msg.Copy deep-copies
+		// the OPT and every EDNS0 option in it, so the two concurrent group
+		// queries share nothing.
 		opt.SetUDPSize(ednsUDPSize)
+		// COOKIE is the exception: this daemon issues no server cookie, so a
+		// forwarded client cookie can only make the upstream answer BADCOOKIE
+		// with a replacement the client never receives. Dropping it lets the
+		// upstream answer normally.
+		kept := opt.Option[:0]
+		for _, option := range opt.Option {
+			if option.Option() != dns.EDNS0COOKIE {
+				kept = append(kept, option)
+			}
+		}
+		opt.Option = kept
 	}
 	return out
 }
@@ -371,7 +382,7 @@ func passthroughScore(msg *dns.Msg, question dns.Question) int {
 		return 2
 	}
 	for _, rr := range msg.Answer {
-		if rr.Header().Class != question.Qclass {
+		if !classMatches(rr.Header().Class, question.Qclass) {
 			continue
 		}
 		if question.Qtype == dns.TypeANY || rr.Header().Rrtype == question.Qtype {

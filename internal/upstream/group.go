@@ -295,7 +295,7 @@ func validCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
 	hasData := make(map[string]bool)
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
-		if hdr.Class != qclass {
+		if hdr.Class != qclass && qclass != dns.ClassANY {
 			continue
 		}
 		owner := strings.ToLower(hdr.Name)
@@ -341,7 +341,7 @@ func answeringOwners(msg *dns.Msg, qname string, qclass uint16) map[string]struc
 	targets := make(map[string]string, len(msg.Answer))
 	for _, rr := range msg.Answer {
 		cname, ok := rr.(*dns.CNAME)
-		if !ok || cname.Hdr.Class != qclass {
+		if !ok || (cname.Hdr.Class != qclass && qclass != dns.ClassANY) {
 			continue
 		}
 		owner := strings.ToLower(cname.Hdr.Name)

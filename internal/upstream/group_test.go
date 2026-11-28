@@ -1539,3 +1539,36 @@ func TestGroupClassANYQuerySettlesOnINRecord(t *testing.T) {
 		t.Fatalf("the race waited %v; an ordinary IN record must settle a wildcard-class query", elapsed)
 	}
 }
+
+// A QCLASS=ANY reply whose A record sits behind a CNAME must still settle the
+// race: the chain walkers compare classes, and a wildcard-class question sees
+// ordinary IN records.
+func TestGroupClassANYChainSettles(t *testing.T) {
+	up := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		c, _ := dns.NewRR("test.com. 60 IN CNAME target.test.")
+		a, _ := dns.NewRR("target.test. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{c, a}
+		_ = w.WriteMsg(m)
+	})
+	slow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+	})
+	g := NewGroup([]string{up, slow}, time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+	req.Question[0].Qclass = dns.ClassANY
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(ARecordsIn(resp)) == 0 {
+		t.Fatalf("no address: %v", resp.Answer)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("a wildcard-class chain waited %v", elapsed)
+	}
+}

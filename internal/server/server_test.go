@@ -682,8 +682,10 @@ func TestUpstreamRequestCopiesEDNS0Options(t *testing.T) {
 	subnet.SourceNetmask = 24
 	subnet.Address = []byte{203, 0, 113, 0}
 	req.IsEdns0().Option = append(req.IsEdns0().Option, subnet)
-	cookie := &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"}
-	req.IsEdns0().Option = append(req.IsEdns0().Option, cookie)
+	// COOKIE is stripped on the way out (see TestUpstreamRequestDropsCOOKIE),
+	// so use NSID for the deep-copy check.
+	nsid := &dns.EDNS0_NSID{Code: dns.EDNS0NSID, Nsid: "abcdef"}
+	req.IsEdns0().Option = append(req.IsEdns0().Option, nsid)
 
 	first := upstreamRequest(req)
 	second := upstreamRequest(req)
@@ -693,13 +695,13 @@ func TestUpstreamRequestCopiesEDNS0Options(t *testing.T) {
 		t.Fatal("upstreamRequest dropped EDNS0 entirely")
 	}
 	if len(firstOpt.Option) != 2 {
-		t.Fatalf("outbound options = %v, want ECS and COOKIE", firstOpt.Option)
+		t.Fatalf("outbound options = %v, want ECS and NSID", firstOpt.Option)
 	}
 	if firstOpt.Option[0] == secondOpt.Option[0] || firstOpt.Option[0] == clientOpt.Option[0] {
 		t.Fatal("ECS option object is shared between queries or with the client request")
 	}
 	if firstOpt.Option[1] == secondOpt.Option[1] || firstOpt.Option[1] == clientOpt.Option[1] {
-		t.Fatal("COOKIE option object is shared between queries or with the client request")
+		t.Fatal("NSID option object is shared between queries or with the client request")
 	}
 	// The copy must carry the same data, not just a distinct pointer.
 	got, ok := firstOpt.Option[0].(*dns.EDNS0_SUBNET)
@@ -718,7 +720,7 @@ func TestUpstreamRequestPreservesEveryEDNSOption(t *testing.T) {
 	opt := req.IsEdns0()
 	opt.Option = append(opt.Option,
 		&dns.EDNS0_DAU{Code: dns.EDNS0DAU, AlgCode: []uint8{dns.RSASHA256, dns.ECDSAP256SHA256}},
-		&dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"},
+		&dns.EDNS0_NSID{Code: dns.EDNS0NSID, Nsid: "abcdef"},
 		&dns.EDNS0_SUBNET{
 			Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24,
 			Address: []byte{203, 0, 113, 0},
@@ -737,7 +739,7 @@ func TestUpstreamRequestPreservesEveryEDNSOption(t *testing.T) {
 	for _, option := range outOpt.Option {
 		seen[option.Option()] = true
 	}
-	for _, want := range []uint16{dns.EDNS0DAU, dns.EDNS0COOKIE, dns.EDNS0SUBNET} {
+	for _, want := range []uint16{dns.EDNS0DAU, dns.EDNS0NSID, dns.EDNS0SUBNET} {
 		if !seen[want] {
 			t.Fatalf("EDNS0 option %d was dropped; outbound options = %v", want, outOpt.Option)
 		}
@@ -4393,5 +4395,79 @@ func TestSanitizeWildcardProofDoesNotWidenToAHigherAncestor(t *testing.T) {
 		if rr.Header().Name == "evil.com." {
 			t.Fatalf("an out-of-zone proof entered Authority: %v", out.Ns)
 		}
+	}
+}
+
+// QCLASS=ANY is a wildcard in the sanitizers, so the passthrough ranking must
+// agree: an ordinary IN answer is a complete answer to a wildcard-class query.
+// Scoring it as CNAME-tier let the cn group win a tie with an empty answer and
+// the client received nothing while the foreign group had the record.
+func TestPassthroughClassANYScoresComplete(t *testing.T) {
+	answer := new(dns.Msg)
+	answer.SetQuestion("test.com.", dns.TypeA)
+	answer.Response = true
+	rr, err := dns.NewRR("test.com. 60 IN A 9.9.9.9")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	answer.Answer = []dns.RR{rr}
+
+	wildcard := dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassANY}
+	if got := passthroughScore(answer, wildcard); got != 3 {
+		t.Fatalf("score = %d for a QCLASS=ANY query, want 3", got)
+	}
+
+	nodata := new(dns.Msg)
+	nodata.SetQuestion("test.com.", dns.TypeA)
+	nodata.Response = true
+	if passthroughScore(nodata, wildcard) >= 3 {
+		t.Fatal("a NODATA scored as a complete answer")
+	}
+}
+
+// gooddns does not issue server cookies, so forwarding a client's COOKIE to an
+// upstream only creates a conversation it cannot finish: an upstream that
+// answers BADCOOKIE expects the client to retry with the server's replacement,
+// which buildResponse does not carry. Stripping the option lets the upstream
+// answer normally.
+func TestUpstreamRequestDropsCOOKIE(t *testing.T) {
+	req := request(dns.TypeA)
+	req.SetEdns0(4096, false)
+	req.IsEdns0().Option = append(req.IsEdns0().Option,
+		&dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"})
+
+	out := upstreamRequest(req)
+	opt := out.IsEdns0()
+	if opt == nil {
+		t.Fatal("upstreamRequest dropped EDNS0 entirely")
+	}
+	for _, option := range opt.Option {
+		if option.Option() == dns.EDNS0COOKIE {
+			t.Fatal("the client's COOKIE was forwarded to the upstream")
+		}
+	}
+	// Other options must survive.
+	if len(opt.Option) != 0 {
+		t.Fatalf("unexpected options: %v", opt.Option)
+	}
+}
+
+// Other EDNS options still pass through untouched.
+func TestUpstreamRequestKeepsOtherOptions(t *testing.T) {
+	req := request(dns.TypeA)
+	req.SetEdns0(4096, true)
+	req.IsEdns0().Option = append(req.IsEdns0().Option,
+		&dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"},
+		&dns.EDNS0_NSID{Code: dns.EDNS0NSID},
+	)
+	out := upstreamRequest(req)
+	var sawNSID bool
+	for _, option := range out.IsEdns0().Option {
+		if option.Option() == dns.EDNS0NSID {
+			sawNSID = true
+		}
+	}
+	if !sawNSID {
+		t.Fatal("NSID was dropped along with COOKIE")
 	}
 }
