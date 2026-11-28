@@ -54,8 +54,9 @@ type Server struct {
 	nftLogMu sync.Mutex
 	nftLogAt time.Time
 
-	nftMu   sync.Mutex
-	nftSeen map[[32]byte]time.Time
+	nftMu    sync.Mutex
+	nftSeen  map[[32]byte]time.Time
+	nftSwept time.Time
 }
 
 func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.Set, answerCache *cache.Cache, nft *nftset.Writer) *Server {
@@ -630,67 +631,114 @@ func requestDO(req *dns.Msg) bool {
 }
 
 func filterIPv6Response(msg *dns.Msg, qname string) {
-	answer, removed := filterIPv6Records(msg.Answer)
-	msg.Answer = answer
+	msg.Answer = filterIPv6Records(msg.Answer)
 
-	authority := make([]dns.RR, 0, len(msg.Ns)+1)
+	filteredAuthority := filterIPv6Records(msg.Ns)
+	authority := make([]dns.RR, 0, len(filteredAuthority)+1)
 	hasSOA := false
-	for _, rr := range msg.Ns {
-		filtered, _ := filterIPv6Records([]dns.RR{rr})
-		for _, kept := range filtered {
-			if kept.Header().Rrtype == dns.TypeSOA {
-				hasSOA = true
-			}
-			authority = append(authority, kept)
+	for _, rr := range filteredAuthority {
+		if rr.Header().Rrtype == dns.TypeSOA {
+			hasSOA = true
 		}
+		authority = append(authority, rr)
 	}
-	// A positive answer that only lost its IPv6 records becomes NODATA; give
-	// it a SOA so clients apply negative caching. Unrelated types are never
-	// rewritten.
-	if removed && !hasSOA {
+	// Only a NODATA result gets a synthesized SOA (RFC 2308). A positive
+	// ANY/HTTPS answer that merely lost its IPv6 records must not carry
+	// negative-caching metadata for the whole name.
+	if !hasSOA && noUsableAnswer(msg.Answer) {
 		authority = append(authority, minimalSOA(qname))
 	}
 	msg.Ns = authority
-	msg.Extra, _ = filterIPv6Records(msg.Extra)
+	msg.Extra = filterIPv6Records(msg.Extra)
+}
+
+// noUsableAnswer reports whether filtering left only CNAME/RRSIG records,
+// meaning the response is NODATA rather than a positive answer.
+func noUsableAnswer(records []dns.RR) bool {
+	for _, rr := range records {
+		switch rr.Header().Rrtype {
+		case dns.TypeCNAME, dns.TypeRRSIG:
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // filterIPv6Records removes IPv6 endpoints: AAAA records and SVCB/HTTPS
-// ipv6hint values. The boolean reports whether anything was removed.
-func filterIPv6Records(records []dns.RR) ([]dns.RR, bool) {
-	filtered := make([]dns.RR, 0, len(records))
-	removed := false
+// ipv6hint values. Signatures covering a modified RRset are removed too, since
+// they no longer validate against the rewritten records.
+func filterIPv6Records(records []dns.RR) []dns.RR {
+	modified := make(map[uint16]bool, 2)
 	for _, rr := range records {
 		switch record := rr.(type) {
 		case *dns.AAAA:
-			removed = true
+			modified[dns.TypeAAAA] = true
+		case *dns.SVCB:
+			if hasIPv6Hint(record.Value) {
+				modified[dns.TypeSVCB] = true
+			}
+		case *dns.HTTPS:
+			if hasIPv6Hint(record.Value) {
+				modified[dns.TypeHTTPS] = true
+			}
+		}
+	}
+	if len(modified) == 0 {
+		return records
+	}
+	filtered := make([]dns.RR, 0, len(records))
+	for _, rr := range records {
+		switch record := rr.(type) {
+		case *dns.AAAA:
 			continue
 		case *dns.SVCB:
-			var dropped bool
-			record.Value, dropped = withoutIPv6Hints(record.Value)
-			removed = removed || dropped
+			record.Value = withoutIPv6Hints(record.Value)
 		case *dns.HTTPS:
-			var dropped bool
-			record.Value, dropped = withoutIPv6Hints(record.Value)
-			removed = removed || dropped
+			record.Value = withoutIPv6Hints(record.Value)
+		case *dns.RRSIG:
+			if modified[record.TypeCovered] {
+				continue
+			}
 		}
 		filtered = append(filtered, rr)
 	}
-	return filtered, removed
+	return filtered
+}
+
+func hasIPv6Hint(values []dns.SVCBKeyValue) bool {
+	for _, value := range values {
+		if value.Key() == dns.SVCB_IPV6HINT {
+			return true
+		}
+	}
+	return false
 }
 
 // withoutIPv6Hints removes SVCB ipv6hint values, which are IPv6 endpoints
-// embedded in an HTTPS/SVCB record.
-func withoutIPv6Hints(values []dns.SVCBKeyValue) ([]dns.SVCBKeyValue, bool) {
+// embedded in an HTTPS/SVCB record. RFC 9460 requires every key named by
+// mandatory to be present, so ipv6hint is removed from that list as well; a
+// mandatory value left empty is dropped.
+func withoutIPv6Hints(values []dns.SVCBKeyValue) []dns.SVCBKeyValue {
 	out := values[:0]
-	dropped := false
 	for _, value := range values {
-		if value.Key() == dns.SVCB_IPV6HINT {
-			dropped = true
+		if mandatory, ok := value.(*dns.SVCBMandatory); ok {
+			codes := mandatory.Code[:0]
+			for _, code := range mandatory.Code {
+				if code != dns.SVCB_IPV6HINT {
+					codes = append(codes, code)
+				}
+			}
+			if len(codes) == 0 {
+				continue
+			}
+			mandatory.Code = codes
+		} else if value.Key() == dns.SVCB_IPV6HINT {
 			continue
 		}
 		out = append(out, value)
 	}
-	return out, dropped
+	return out
 }
 
 func minimalSOA(qname string) *dns.SOA {
@@ -731,14 +779,19 @@ func splitByChina(msg *dns.Msg, china *chnroute.Set) (cn, foreign []net.IP) {
 }
 
 func (s *Server) writeNFT(msg *dns.Msg, china *chnroute.Set) {
-	if s.nft == nil {
+	if s.nft == nil || !s.nft.Enabled() {
 		return
 	}
 	cn, foreign := splitByChina(msg, china)
-	if !s.nftWriteNeeded(cn, foreign) {
+	key, ok := s.nftWriteClaim(cn, foreign)
+	if !ok {
 		return
 	}
 	if err := s.nft.AddIPs(cn, foreign); err != nil {
+		// Release the claim: a failed write (missing table/set, transient
+		// permission error) must be retried by the next answer, not hidden for
+		// the whole dedup window.
+		s.nftWriteRelease(key)
 		s.nftLogMu.Lock()
 		shouldLog := time.Since(s.nftLogAt) >= nftLogInterval
 		if shouldLog {
@@ -754,11 +807,20 @@ func (s *Server) writeNFT(msg *dns.Msg, china *chnroute.Set) {
 // nftDedupInterval suppresses repeated nftables writes of the same IP set.
 // Elements are permanent, so re-adding them on every cache hit only burns
 // netlink sockets and lets a client flood the resolver with writes.
-const nftDedupInterval = time.Minute
+//
+// nftDedupMaxEntries bounds the bookkeeping map. Reaching it clears the map
+// instead of doing extra work: the only cost is one redundant write per set.
+const (
+	nftDedupInterval   = time.Minute
+	nftDedupMaxEntries = 8192
+)
 
-func (s *Server) nftWriteNeeded(cn, foreign []net.IP) bool {
+// nftWriteClaim records an attempt to write the given IP set and reports
+// whether the write should proceed. Callers must nftWriteRelease on failure so
+// the next answer retries.
+func (s *Server) nftWriteClaim(cn, foreign []net.IP) ([32]byte, bool) {
 	if len(cn) == 0 && len(foreign) == 0 {
-		return false
+		return [32]byte{}, false
 	}
 	h := sha256.New()
 	for _, ip := range cn {
@@ -778,16 +840,30 @@ func (s *Server) nftWriteNeeded(cn, foreign []net.IP) bool {
 	if s.nftSeen == nil {
 		s.nftSeen = make(map[[32]byte]time.Time)
 	}
-	if last, ok := s.nftSeen[key]; ok && now.Sub(last) < nftDedupInterval {
-		return false
-	}
-	for seen, at := range s.nftSeen {
-		if now.Sub(at) >= nftDedupInterval {
-			delete(s.nftSeen, seen)
+	// Sweep at most once per interval, so insertion stays O(1) on the hot path
+	// instead of scanning the map for every answer.
+	if now.Sub(s.nftSwept) >= nftDedupInterval {
+		for seen, at := range s.nftSeen {
+			if now.Sub(at) >= nftDedupInterval {
+				delete(s.nftSeen, seen)
+			}
 		}
+		s.nftSwept = now
+	}
+	if _, ok := s.nftSeen[key]; ok {
+		return key, false
+	}
+	if len(s.nftSeen) >= nftDedupMaxEntries {
+		clear(s.nftSeen)
 	}
 	s.nftSeen[key] = now
-	return true
+	return key, true
+}
+
+func (s *Server) nftWriteRelease(key [32]byte) {
+	s.nftMu.Lock()
+	delete(s.nftSeen, key)
+	s.nftMu.Unlock()
 }
 
 func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {

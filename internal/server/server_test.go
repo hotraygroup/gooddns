@@ -12,6 +12,7 @@ import (
 	"github.com/miekg/dns"
 	"gooddns/internal/cache"
 	"gooddns/internal/chnroute"
+	"gooddns/internal/config"
 	"gooddns/internal/nftset"
 	"gooddns/internal/upstream"
 )
@@ -508,7 +509,7 @@ func TestBuildResponseRespectsLimitWithoutAnswers(t *testing.T) {
 	}
 }
 
-func TestDropIPv6DoesNotRewriteNonAAAAQueries(t *testing.T) {
+func TestDropIPv6LeavesIPv4OnlyAnswersAlone(t *testing.T) {
 	handler := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
@@ -525,7 +526,7 @@ func TestDropIPv6DoesNotRewriteNonAAAAQueries(t *testing.T) {
 		t.Fatalf("NS answer was rewritten: %v", resp.Answer)
 	}
 	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
-		t.Fatalf("non-AAAA authority was rewritten by drop-ipv6: %v", resp.Ns)
+		t.Fatalf("authority was rewritten by drop-ipv6: %v", resp.Ns)
 	}
 }
 
@@ -576,6 +577,99 @@ func TestDropIPv6StripsANYAndSVCBHints(t *testing.T) {
 	if !sawHTTPS {
 		t.Fatal("HTTPS record missing from the ANY answer")
 	}
+	// The answer is still positive (A survives), so it must not look like
+	// NODATA by carrying a synthesized SOA for the whole name.
+	if len(resp.Ns) != 0 {
+		t.Fatalf("positive ANY answer carries a synthesized SOA: %v", resp.Ns)
+	}
+}
+
+func TestDropIPv6HTTPSKeepsMandatoryConsistent(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, err := dns.NewRR("test.com. 60 IN HTTPS 1 . mandatory=ipv6hint,ipv4hint ipv4hint=1.1.1.1 ipv6hint=2001:db8::2")
+		if err != nil {
+			t.Fatalf("parse HTTPS: %v", err)
+		}
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeHTTPS))
+	if len(resp.Answer) != 1 {
+		t.Fatalf("answer = %v, want the HTTPS record", resp.Answer)
+	}
+	https, ok := resp.Answer[0].(*dns.HTTPS)
+	if !ok {
+		t.Fatalf("answer = %T, want *dns.HTTPS", resp.Answer[0])
+	}
+	sawIPv4 := false
+	for _, value := range https.Value {
+		switch typed := value.(type) {
+		case *dns.SVCBIPv6Hint:
+			t.Fatalf("ipv6hint survived: %v", typed)
+		case *dns.SVCBMandatory:
+			for _, code := range typed.Code {
+				if code == dns.SVCB_IPV6HINT {
+					t.Fatalf("mandatory still lists ipv6hint after removal: %v", typed.Code)
+				}
+			}
+		case *dns.SVCBIPv4Hint:
+			sawIPv4 = true
+		}
+	}
+	if !sawIPv4 {
+		t.Fatal("ipv4hint was removed along with ipv6hint")
+	}
+	if len(resp.Ns) != 0 {
+		t.Fatalf("positive HTTPS answer carries a synthesized SOA: %v", resp.Ns)
+	}
+	packed, err := resp.Pack()
+	if err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+	var parsed dns.Msg
+	if err := parsed.Unpack(packed); err != nil {
+		t.Fatalf("unpack rewritten HTTPS: %v", err)
+	}
+}
+
+func TestDropIPv6DropsRRSIGForRemovedAAAA(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"test.com. 60 IN A 1.1.1.1",
+			"test.com. 60 IN AAAA 2001:db8::1",
+			"test.com. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 12345 test.com. AAAA",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeANY))
+	sawA := false
+	for _, rr := range resp.Answer {
+		switch rr.Header().Rrtype {
+		case dns.TypeAAAA:
+			t.Fatalf("AAAA survived: %v", rr)
+		case dns.TypeRRSIG:
+			t.Fatalf("RRSIG for a stripped RRset survived: %v", rr)
+		case dns.TypeA:
+			sawA = true
+		}
+	}
+	if !sawA {
+		t.Fatalf("A record was removed; answer=%v", resp.Answer)
+	}
 }
 
 func TestDropIPv6SynthesizedSOAFitsWireLimit(t *testing.T) {
@@ -611,21 +705,63 @@ func TestDropIPv6SynthesizedSOAFitsWireLimit(t *testing.T) {
 	}
 }
 
-func TestNftWriteNeededDeduplicates(t *testing.T) {
+func TestNftWriteClaimDeduplicatesAndReleases(t *testing.T) {
 	s := &Server{}
 	one := []net.IP{net.ParseIP("1.1.1.1")}
 	two := []net.IP{net.ParseIP("8.8.8.8")}
-	if !s.nftWriteNeeded(one, nil) {
+	key, ok := s.nftWriteClaim(one, nil)
+	if !ok {
 		t.Fatal("first write of an IP set must not be skipped")
 	}
-	if s.nftWriteNeeded(one, nil) {
+	if _, ok := s.nftWriteClaim(one, nil); ok {
 		t.Fatal("repeated write of the same IP set must be skipped")
 	}
-	if !s.nftWriteNeeded(nil, two) {
+	// A failed write releases the claim so the next answer retries.
+	s.nftWriteRelease(key)
+	if _, ok := s.nftWriteClaim(one, nil); !ok {
+		t.Fatal("released claim must be retried")
+	}
+	if _, ok := s.nftWriteClaim(nil, two); !ok {
 		t.Fatal("a different IP set must be written")
 	}
-	if s.nftWriteNeeded(nil, nil) {
+	if _, ok := s.nftWriteClaim(nil, nil); ok {
 		t.Fatal("an empty IP set must not trigger a write")
+	}
+	// The same IP on the other side is a different target.
+	other := &Server{}
+	if _, ok := other.nftWriteClaim(one, nil); !ok {
+		t.Fatal("cn set claim")
+	}
+	if _, ok := other.nftWriteClaim(nil, one); !ok {
+		t.Fatal("foreign set must not share the cn claim")
+	}
+}
+
+func TestWriteNFTSkipsDisabledWriter(t *testing.T) {
+	s := &Server{nft: nftset.NewWriter(nil, nil)}
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+	msg.Answer = []dns.RR{rr}
+	s.writeNFT(msg, chinaSet(t))
+	if len(s.nftSeen) != 0 {
+		t.Fatal("disabled nftables writer still populated the dedup map")
+	}
+}
+
+func TestWriteNFTRetriesAfterFailure(t *testing.T) {
+	writer := nftset.NewWriter(&config.NftSet{Family: "inet", Table: "gooddns_test_absent", Set: "absent"}, nil)
+	if !writer.Enabled() {
+		t.Fatal("test writer must be enabled")
+	}
+	s := &Server{nft: writer}
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+	msg.Answer = []dns.RR{rr}
+	s.writeNFT(msg, chinaSet(t))
+	if len(s.nftSeen) != 0 {
+		t.Fatal("failed nftables write left a dedup claim, so it would not be retried")
 	}
 }
 
