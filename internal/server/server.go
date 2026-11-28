@@ -1077,7 +1077,15 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	if choice.Response == nil {
 		return errorResponse(req, dns.RcodeServerFailure)
 	}
-	if cacheAllowed && !choice.Response.Truncated {
+	// A stripped reply is selectable as a last resort — junk beats SERVFAIL —
+	// but it must never be cached. It carries an SOA it did not earn, so the
+	// negative lifetime derived from that SOA would install "this name has no
+	// data" for minutes, and every repeat query would skip upstreams that might
+	// answer correctly. Both groups returning junk is the shape that reaches
+	// here: with one genuine candidate beside it, Select picks that instead.
+	strippedChoice := sanitizedAway.CN && choice.Response == cnResp ||
+		sanitizedAway.Foreign && choice.Response == foreignResp
+	if cacheAllowed && !choice.Response.Truncated && !strippedChoice {
 		// choice.TTL covers answers with A records. A negative or CNAME-only
 		// answer has none, so derive its lifetime from the authority SOA;
 		// without that every NXDOMAIN would be re-queried upstream forever.

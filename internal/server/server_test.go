@@ -6550,3 +6550,73 @@ func TestSurvivesIPv6FilterAcrossQtypes(t *testing.T) {
 		t.Fatal("an ANY answer carrying an A record must survive")
 	}
 }
+
+// A stripped reply is selectable as a last resort — junk beats SERVFAIL — but it
+// carries an SOA it did not earn, so the negative lifetime derived from that SOA
+// would cache "this name has no data" for minutes and every repeat query would
+// skip upstreams that might answer correctly. Select cannot express this: it
+// does not know the reply was stripped, only the server does.
+//
+// The genuine negative beside it proves the guard is not just "never cache
+// empty NOERRORs", which would break real NODATA answers.
+func TestStrippedRepliesAreNeverCached(t *testing.T) {
+	china := chinaSet(t)
+	junkWithSOA := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR(`other.test. 60 IN TXT "junk"`)
+		soa, _ := dns.NewRR("probe.test. 300 IN SOA ns.probe.test. hm.probe.test. 1 2 3 4 300")
+		msg.Answer = []dns.RR{rr}
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+
+	t.Run("both groups returning junk", func(t *testing.T) {
+		var hits int
+		wrapped := func(req *dns.Msg) *dns.Msg {
+			hits++
+			return junkWithSOA(req)
+		}
+		answerCache := cache.New(8, time.Minute)
+		s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute},
+			upstream.NewGroup([]string{listenFakeUpstream(t, wrapped)}, time.Second),
+			upstream.NewGroup([]string{listenFakeUpstream(t, wrapped)}, time.Second),
+			func() *chnroute.Set { return china }, answerCache, nil)
+		for range 2 {
+			req := new(dns.Msg)
+			req.SetQuestion("probe.test.", dns.TypeA)
+			s.Handle(req)
+		}
+		if answerCache.Len() != 0 {
+			t.Fatalf("a stripped reply was cached: %d entries", answerCache.Len())
+		}
+		if hits != 4 {
+			t.Fatalf("%d upstream queries for two requests, want 4: the reply must "+
+				"be re-queried, not replayed from cache", hits)
+		}
+	})
+
+	t.Run("a genuine negative still caches", func(t *testing.T) {
+		nx := func(req *dns.Msg) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			msg.Rcode = dns.RcodeNameError
+			soa, _ := dns.NewRR("probe.test. 300 IN SOA ns.probe.test. hm.probe.test. 1 2 3 4 300")
+			msg.Ns = []dns.RR{soa}
+			return msg
+		}
+		answerCache := cache.New(8, time.Minute)
+		s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute},
+			upstream.NewGroup([]string{"127.0.0.1:1"}, time.Second),
+			upstream.NewGroup([]string{listenFakeUpstream(t, nx)}, time.Second),
+			func() *chnroute.Set { return china }, answerCache, nil)
+		for range 2 {
+			req := new(dns.Msg)
+			req.SetQuestion("probe.test.", dns.TypeA)
+			s.Handle(req)
+		}
+		if answerCache.Len() != 1 {
+			t.Fatalf("a genuine NXDOMAIN was not cached: %d entries", answerCache.Len())
+		}
+	})
+}
