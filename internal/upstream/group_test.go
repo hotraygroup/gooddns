@@ -1814,3 +1814,82 @@ func TestGroupSalvageableAnswerOutranksFailure(t *testing.T) {
 			replyRank(salvageable, req), replyRank(failure, req))
 	}
 }
+
+// Once a record-bearing answer is in hand, a later negative must neither
+// displace it nor re-open the window that would cancel a policy-satisfying
+// peer — while a group with nothing but negatives still returns after the
+// grace rather than waiting out the budget.
+func TestGroupGraceStaysClosedAfterRecords(t *testing.T) {
+	t.Run("later negative neither displaces nor re-opens", func(t *testing.T) {
+		mixed := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			for _, ip := range []string{"1.1.1.1", "8.8.8.8"} {
+				rr, _ := dns.NewRR("test.com. 60 IN A " + ip)
+				m.Answer = append(m.Answer, rr)
+			}
+			_ = w.WriteMsg(m)
+		})
+		negative := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			time.Sleep(50 * time.Millisecond)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Rcode = dns.RcodeNameError
+			_ = w.WriteMsg(m)
+		})
+		policy := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			time.Sleep(600 * time.Millisecond)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+			m.Answer = []dns.RR{rr}
+			_ = w.WriteMsg(m)
+		})
+		g := NewGroup([]string{mixed, negative, policy}, time.Second)
+		g.SetDecisive(func(m *dns.Msg) bool {
+			for _, rr := range m.Answer {
+				if a, ok := rr.(*dns.A); ok && a.A.String() != "1.1.1.1" {
+					return false
+				}
+			}
+			return len(m.Answer) > 0
+		})
+
+		req := new(dns.Msg)
+		req.SetQuestion("test.com.", dns.TypeA)
+		resp, err := g.Query(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		if len(resp.Answer) != 1 {
+			t.Fatalf("did not wait for the policy answer: %v", resp.Answer)
+		}
+	})
+
+	t.Run("a purely negative group still returns after the grace", func(t *testing.T) {
+		negative := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Rcode = dns.RcodeNameError
+			_ = w.WriteMsg(m)
+		})
+		silent := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			time.Sleep(5 * time.Second)
+		})
+		g := NewGroup([]string{negative, silent}, 2*time.Second)
+
+		req := new(dns.Msg)
+		req.SetQuestion("x.test.", dns.TypeA)
+		start := time.Now()
+		resp, err := g.Query(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		if resp.Rcode != dns.RcodeNameError {
+			t.Fatalf("rcode = %d", resp.Rcode)
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("a purely negative group waited %v", elapsed)
+		}
+	})
+}
