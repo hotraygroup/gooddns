@@ -282,7 +282,7 @@ func classify(msg, req *dns.Msg) kind {
 	qname := strings.ToLower(dns.Fqdn(question.Name))
 	// Conflicting CNAME targets or a loop make the sanitizer discard the whole
 	// answer, whatever it contains.
-	if !discardableCNAMEChain(msg, qname, question.Qclass) {
+	if !usableCNAMEChain(msg, qname, question.Qclass) {
 		return kindUnusable
 	}
 	// Only NOERROR and NXDOMAIN describe the name; every other rcode describes
@@ -326,7 +326,7 @@ func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
 		hdr := rr.Header()
 		// A record outside the question's class or owners is data the
 		// sanitizer drops; it does not make a real chain unreal. A chain that
-		// switches class never reaches here: discardableCNAMEChain rejects it
+		// switches class never reaches here: usableCNAMEChain rejects it
 		// before classify calls this, so the records left are all one class.
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
 			continue
@@ -521,15 +521,19 @@ func structurallyValid(msg, req *dns.Msg) bool {
 		return false
 	}
 	question := req.Question[0]
-	return discardableCNAMEChain(msg, strings.ToLower(dns.Fqdn(question.Name)), question.Qclass)
+	return usableCNAMEChain(msg, strings.ToLower(dns.Fqdn(question.Name)), question.Qclass)
 }
 
-// discardableCNAMEChain reports only the conditions under which the server
-// throws the whole answer away: an owner claiming two targets, or a loop. The
-// stricter rule — a CNAME owner carrying other data — makes sanitizeAResponse
-// drop that one record and keep the rest of the chain, so a reply like that is
-// still usable and must not be ranked alongside a protocol failure.
-func discardableCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
+// usableCNAMEChain reports whether the server's sanitizer can keep any part of
+// the answer: false exactly when it throws the whole thing away — an owner
+// claiming two targets, a loop, or a chain that switches class. The stricter
+// rule, a CNAME owner carrying other data, makes sanitizeAResponse drop that one
+// record and keep the rest of the chain, so a reply like that is still usable
+// and must not be ranked alongside a protocol failure.
+//
+// The old name was `discardableCNAMEChain` and returned true when the chain was
+// usable, which read as the opposite of what it meant at every call site.
+func usableCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
 	targets := make(map[string]string)
 	classes := make(map[string]uint16)
 	// A conflict is only fatal when the walk from the qname reaches that

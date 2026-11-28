@@ -1841,11 +1841,18 @@ func TestGroupGraceStaysClosedAfterRecords(t *testing.T) {
 	})
 }
 
-// `discardableCNAMEChain` must agree with the sanitizer: true exactly when
-// sanitizeAResponse keeps any part of the answer. A CNAME owner carrying other
-// data is salvaged record-by-record, so it must pass; conflicting targets and
-// loops make the sanitizer discard the whole answer, so they must not.
-func TestDiscardableCNAMEChainMatchesSanitizer(t *testing.T) {
+// `usableCNAMEChain` must return true exactly when sanitizeAResponse keeps any
+// part of the answer. A CNAME owner carrying other data is salvaged
+// record-by-record, so it passes; conflicting targets, loops, and a chain that
+// switches class make the sanitizer discard the whole answer, so they do not.
+//
+// These are hand-written expectations, not a comparison against the sanitizer:
+// the upstream package cannot import the server, and a test that calls a
+// sanitizer does not exist. The equivalence is therefore asserted here and
+// checked end to end by TestDeliveryDifferential and its class variant, which
+// drive a real Group and a real server. The name says what is checked; the old
+// one claimed a comparison that never happened.
+func TestUsableCNAMEChainVerdicts(t *testing.T) {
 	req := new(dns.Msg)
 	req.SetQuestion("test.com.", dns.TypeA)
 
@@ -1934,7 +1941,7 @@ func TestDiscardableCNAMEChainMatchesSanitizer(t *testing.T) {
 				}
 				msg.Answer = append(msg.Answer, rr)
 			}
-			if got := discardableCNAMEChain(msg, "test.com.", tc.qclass); got != tc.want {
+			if got := usableCNAMEChain(msg, "test.com.", tc.qclass); got != tc.want {
 				t.Fatalf("discardable = %v, want %v", got, tc.want)
 			}
 		})
@@ -2902,8 +2909,8 @@ func TestChainClassOfRejectsWhatTheSanitizerDiscards(t *testing.T) {
 			if got := chainClassOf(msg, "t.test.", dns.ClassANY); got != 0 {
 				t.Fatalf("chainClassOf = %d, want 0: the sanitizer discards this chain", got)
 			}
-			if discardableCNAMEChain(msg, "t.test.", dns.ClassANY) {
-				t.Fatal("discardableCNAMEChain accepted a chain the sanitizer rejects")
+			if usableCNAMEChain(msg, "t.test.", dns.ClassANY) {
+				t.Fatal("usableCNAMEChain accepted a chain the sanitizer rejects")
 			}
 		})
 	}
