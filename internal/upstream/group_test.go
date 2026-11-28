@@ -1051,3 +1051,77 @@ func TestGroupStructurallyInvalidAnswerDoesNotSettle(t *testing.T) {
 		})
 	}
 }
+
+// Reproduced within one group, a DNAME reply is structurally valid after the
+// server drops the DNAME record: the synthesized CNAME and the A record at its
+// target form a normal chain. Settling on it is correct — the alternative is to
+// wait for a peer that may never answer, and the sanitizer keeps the chain.
+func TestGroupDNAMEChainSettles(t *testing.T) {
+	dname := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, text := range []string{
+			"example.com. 60 IN DNAME evil.test.",
+			"www.example.com. 60 IN CNAME www.evil.test.",
+			"www.evil.test. 60 IN A 1.2.3.4",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Errorf("parse %q: %v", text, err)
+				return
+			}
+			m.Answer = append(m.Answer, rr)
+		}
+		_ = w.WriteMsg(m)
+	})
+	slow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+	})
+	g := NewGroup([]string{dname, slow}, 3*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("www.example.com.", dns.TypeA)
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("a DNAME chain waited %v; the chain after the DNAME is valid", elapsed)
+	}
+	if len(resp.Answer) == 0 {
+		t.Fatalf("empty answer: %v", resp.Answer)
+	}
+}
+
+// Duplicate identical CNAMEs (same owner, same target) are not a conflict and
+// must still settle.
+func TestGroupDuplicateCNAMESettles(t *testing.T) {
+	dup := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, text := range []string{
+			"test.com. 60 IN CNAME a.test.",
+			"test.com. 60 IN CNAME a.test.",
+			"a.test. 60 IN A 1.2.3.4",
+		} {
+			rr, _ := dns.NewRR(text)
+			m.Answer = append(m.Answer, rr)
+		}
+		_ = w.WriteMsg(m)
+	})
+	slow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+	})
+	g := NewGroup([]string{dup, slow}, 3*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+	start := time.Now()
+	if _, err := g.Query(context.Background(), req); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("identical duplicate CNAMEs were treated as a conflict (%v)", elapsed)
+	}
+}

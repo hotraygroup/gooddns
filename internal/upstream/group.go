@@ -28,6 +28,15 @@ type Group struct {
 // SetDecisive installs a predicate that must accept a reply before it ends the
 // intra-group race. A nil or non-accepting verdict only keeps the reply as a
 // candidate; it never discards it.
+//
+// Call this during construction, before any Query. The field is read without a
+// lock on the query path, which is safe under the happens-before edge of
+// "construct, then start serving" but not if it is changed while queries run.
+//
+// The predicate sees the raw reply, before the server sanitizes it. That is
+// sound for an address predicate because sanitizing only removes records: if
+// every address in the raw reply is acceptable, every address that survives is
+// too. A predicate must therefore never rely on a record being removed.
 func (g *Group) SetDecisive(fn func(*dns.Msg) bool) { g.decisive = fn }
 
 func NewGroup(addrs []string, timeout time.Duration) *Group {
