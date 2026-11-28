@@ -165,32 +165,39 @@ func hasAAAA(records []dns.RR) bool {
 	return false
 }
 
-// survivesIPv6Filter reports whether filterIPv6Response will keep anything
-// from this reply. It mirrors what the filter actually does, which is narrower
-// than "contains an AAAA": only AAAA records are removed and only the
-// ipv6hint key is stripped from an SVCB/HTTPS record — the record itself
-// survives with its other keys. A reply with no answers, a negative, or a
-// truncated message is untouched by the filter and therefore survives.
+// survivesIPv6Filter reports whether filterIPv6Response will leave the client
+// a reply worth sending. It answers the question the passthrough race asks: may
+// this reply end the race, or would accepting it cancel a peer whose answer
+// survives?
+//
+// A CNAME counts as surviving. The filter keeps it, and a CNAME chain is how a
+// client learns the alias even when the address records beneath it were the
+// AAAA records that got removed — dropping it turned a resolvable name into
+// SERVFAIL. A signature alone does not count: filterIPv6Records removes the
+// signature of every RRset it rewrote, so a reply of nothing but orphaned
+// signatures has no data left to validate or use.
+//
+// The scan covers the whole section. The previous version returned true on the
+// first record that was not an AAAA, so `RRSIG(TXT), AAAA` — an ordinary DNSSEC
+// answer — was pronounced survivable while the filter erased its only address.
 func survivesIPv6Filter(msg *dns.Msg) bool {
 	if msg == nil {
 		return false
 	}
 	// The filter only rewrites a positive answer; a negative or truncated
-	// reply passes through unchanged.
-	if msg.Rcode != dns.RcodeSuccess || msg.Truncated || len(msg.Answer) == 0 {
+	// reply passes through unchanged and is final as it stands.
+	if msg.Rcode != dns.RcodeSuccess || msg.Truncated {
+		return true
+	}
+	if len(msg.Answer) == 0 {
+		// Untouched by the filter, and a negative answer is a legitimate result.
 		return true
 	}
 	for _, rr := range msg.Answer {
 		switch rr.(type) {
-		case *dns.AAAA:
-			// Removed.
-		case *dns.RRSIG:
-			// Dropped only when it covers an AAAA RRset that is present here
-			// and removed; a signature whose RRset is not in this message — an
-			// RRSIG query's whole answer, for instance — is left alone.
-			if rr.(*dns.RRSIG).TypeCovered != dns.TypeAAAA || !hasAAAA(msg.Answer) {
-				return true
-			}
+		case *dns.AAAA, *dns.RRSIG:
+			// AAAA is removed; a signature is dropped with the RRset it covers.
+			// Neither keeps the reply usable on its own.
 		default:
 			// A, CNAME, and every SVCB/HTTPS record survive — the filter
 			// rewrites the latter's value list, it does not drop the record.
@@ -223,7 +230,11 @@ func sanitisableARecords(msg *dns.Msg, question dns.Question) []net.IP {
 	var ips []net.IP
 	for _, rr := range msg.Answer {
 		a, isA := rr.(*dns.A)
-		if !isA || a.Hdr.Class != question.Qclass {
+		// Must be classMatches, not equality: the sanitizer admits any class
+		// under QCLASS=ANY, and a stricter prediction here reported "no
+		// deliverable address" for an answer the sanitizer wholesaled to the
+		// client. TestPredictionHelpersMatchTheirTargets caught the drift.
+		if !isA || !classMatches(a.Hdr.Class, question.Qclass) {
 			continue
 		}
 		owner := strings.ToLower(a.Hdr.Name)
@@ -592,7 +603,7 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 func keepPairedRRSIGs(answer, kept []dns.RR, qclass, qtype uint16, allowedTypes map[uint16]struct{}) []dns.RR {
 	present := make(map[rrKey]struct{}, len(kept))
 	for _, rr := range kept {
-		present[rrKey{strings.ToLower(rr.Header().Name), rr.Header().Rrtype}] = struct{}{}
+		present[rrKey{strings.ToLower(rr.Header().Name), rr.Header().Rrtype, rr.Header().Class}] = struct{}{}
 	}
 	for _, rr := range answer {
 		sig, isSig := rr.(*dns.RRSIG)
@@ -608,7 +619,7 @@ func keepPairedRRSIGs(answer, kept []dns.RR, qclass, qtype uint16, allowedTypes 
 		if _, ok := allowedTypes[sig.TypeCovered]; !ok {
 			continue
 		}
-		if _, covered := present[rrKey{owner, sig.TypeCovered}]; covered {
+		if _, covered := present[rrKey{owner, sig.TypeCovered, sig.Hdr.Class}]; covered {
 			kept = append(kept, rr)
 		}
 	}
@@ -1038,11 +1049,17 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 	return msg
 }
 
-// rrKey identifies an RRset by owner and type. Both sanitizers use it to decide
-// whether an RRSIG has an RRset left to cover.
+// rrKey identifies an RRset by owner, type and class. Both sanitizers use it to
+// decide whether an RRSIG has an RRset left to cover.
+//
+// The class is part of the identity, not an afterthought. An RRSIG covers an
+// RRset of its own class (RFC 4034 §3), and classMatches admits records of
+// several classes under QCLASS=ANY. Keying on (owner, type) alone let an IN A
+// RRset vouch for a CH signature, which then reached the client as an orphan.
 type rrKey struct {
-	owner  string
-	rrtype uint16
+	owner   string
+	rrtype  uint16
+	rrclass uint16
 }
 
 // sanitizeExtraSections bounds the Authority section and discards Additional.
@@ -1137,14 +1154,14 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 			continue
 		}
 		selected = append(selected, rr)
-		present[rrKey{owner, hdr.Rrtype}] = struct{}{}
+		present[rrKey{owner, hdr.Rrtype, hdr.Class}] = struct{}{}
 	}
 	for _, rr := range msg.Ns {
 		sig, isSig := rr.(*dns.RRSIG)
 		if !isSig || !classMatches(sig.Hdr.Class, qclass) {
 			continue
 		}
-		if _, ok := present[rrKey{strings.ToLower(sig.Hdr.Name), sig.TypeCovered}]; ok {
+		if _, ok := present[rrKey{strings.ToLower(sig.Hdr.Name), sig.TypeCovered, sig.Hdr.Class}]; ok {
 			selected = append(selected, rr)
 		}
 	}
@@ -1288,7 +1305,7 @@ func filterIPv6Records(records []dns.RR) ([]dns.RR, bool) {
 	changed := false
 	for _, rr := range records {
 		hdr := rr.Header()
-		key := rrKey{strings.ToLower(hdr.Name), hdr.Rrtype}
+		key := rrKey{strings.ToLower(hdr.Name), hdr.Rrtype, hdr.Class}
 		switch record := rr.(type) {
 		case *dns.AAAA:
 			modified[key] = true
@@ -1318,7 +1335,7 @@ func filterIPv6Records(records []dns.RR) ([]dns.RR, bool) {
 		case *dns.HTTPS:
 			record.Value = withoutIPv6Hints(record.Value)
 		case *dns.RRSIG:
-			if modified[rrKey{strings.ToLower(record.Hdr.Name), record.TypeCovered}] {
+			if modified[rrKey{strings.ToLower(record.Hdr.Name), record.TypeCovered, record.Hdr.Class}] {
 				continue
 			}
 		}

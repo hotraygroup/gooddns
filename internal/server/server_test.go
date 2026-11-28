@@ -2635,6 +2635,88 @@ func TestSanitizeRRSIGMatchingIsExact(t *testing.T) {
 			}
 		}
 	})
+
+	// classMatches admits records of any class under QCLASS=ANY, so the pairing
+	// key must still separate them. Keyed on (owner, type) alone, an IN A RRset
+	// vouched for a CHAOS signature and the client received an orphan — a
+	// validating resolver reads that as bogus, losing the A record too.
+	t.Run("ANY: an INET RRset does not cover a CHAOS signature", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("test.com.", dns.TypeA)
+		msg.Question[0].Qclass = dns.ClassANY
+		msg.Answer = append(msg.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
+			A:   []byte{1, 1, 1, 1},
+		}, &dns.RRSIG{
+			Hdr:         dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeRRSIG, Class: dns.ClassCHAOS, Ttl: 300},
+			TypeCovered: dns.TypeA, Algorithm: dns.RSASHA256, Labels: 2, OrigTtl: 300, KeyTag: 1,
+			SignerName: "test.com.", Signature: "AAAA",
+		})
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		var keptA, keptSig int
+		for _, rr := range out.Answer {
+			switch rr.(type) {
+			case *dns.A:
+				keptA++
+			case *dns.RRSIG:
+				keptSig++
+			}
+		}
+		if keptA != 1 {
+			t.Fatalf("kept %d A records, want 1: %v", keptA, out.Answer)
+		}
+		if keptSig != 0 {
+			t.Fatalf("CHAOS signature admitted by an INET RRset: %v", out.Answer)
+		}
+	})
+
+	// The authority pairing has the same exposure and needs its own guard.
+	t.Run("ANY: an INET NSEC does not cover a CHAOS signature", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("test.com.", dns.TypeA)
+		msg.Question[0].Qclass = dns.ClassANY
+		soa, _ := dns.NewRR("test.com. 300 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 300")
+		msg.Ns = append(msg.Ns, soa, &dns.NSEC{
+			Hdr: dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 300},
+		}, &dns.RRSIG{
+			Hdr:         dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeRRSIG, Class: dns.ClassCHAOS, Ttl: 300},
+			TypeCovered: dns.TypeNSEC, Algorithm: dns.RSASHA256, Labels: 2, OrigTtl: 300, KeyTag: 1,
+			SignerName: "test.com.", Signature: "AAAA",
+		})
+		msg.Answer = append(msg.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
+			A:   []byte{1, 1, 1, 1},
+		})
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		for _, rr := range out.Ns {
+			if _, ok := rr.(*dns.RRSIG); ok {
+				t.Fatalf("CHAOS signature admitted by an INET NSEC: %v", out.Ns)
+			}
+		}
+	})
+
+	// filterIPv6Records rewrites one class and must not strip the signature of
+	// the same-named RRset in another class.
+	t.Run("ANY: AAAA removal does not strip a CHAOS signature", func(t *testing.T) {
+		records := []dns.RR{
+			&dns.AAAA{Hdr: dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 300}},
+			&dns.RRSIG{
+				Hdr:         dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeRRSIG, Class: dns.ClassCHAOS, Ttl: 300},
+				TypeCovered: dns.TypeAAAA, Algorithm: dns.RSASHA256, Labels: 2, OrigTtl: 300, KeyTag: 1,
+				SignerName: "test.com.", Signature: "AAAA",
+			},
+		}
+		kept, _ := filterIPv6Records(records)
+		var sigs int
+		for _, rr := range kept {
+			if _, ok := rr.(*dns.RRSIG); ok {
+				sigs++
+			}
+		}
+		if sigs != 1 {
+			t.Fatalf("kept %d CHAOS signatures, want 1: %v", sigs, kept)
+		}
+	})
 }
 
 // A record with TTL 0 must not be cached at all, and must not fall through to
@@ -4856,7 +4938,14 @@ func TestSanitizeDropsOPTFromAnswerSection(t *testing.T) {
 // against the real function rather than against a hand-written expectation.
 func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 	t.Run("sanitisableARecords equals what sanitizeAResponse delivers", func(t *testing.T) {
-		q := dns.Question{Name: "t.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+		// QCLASS is a dimension of the input space, not a constant. classMatches
+		// admits records of any class under QCLASS=ANY, so a prediction that
+		// assumes one class agrees with the sanitizer only by accident.
+		classNames := map[string]uint16{
+			"IN class, IN query":       dns.ClassINET,
+			"ANY query, IN records":    dns.ClassANY,
+			"ANY query, mixed classes": dns.ClassANY,
+		}
 		shapes := map[string][]string{
 			"plain":                              {"t.test. 60 IN A 1.1.1.1"},
 			"multiple":                           {"t.test. 60 IN A 1.1.1.1", "t.test. 60 IN A 2.2.2.2"},
@@ -4865,33 +4954,40 @@ func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 			"chain":                              {"t.test. 60 IN CNAME a.test.", "a.test. 60 IN A 1.1.1.1"},
 			"chain with an A at the CNAME owner": {"t.test. 60 IN CNAME a.test.", "t.test. 60 IN A 8.8.8.8", "a.test. 60 IN A 1.1.1.1"},
 			"unrelated owner":                    {"evil.test. 60 IN A 8.8.8.8"},
+			"CHAOS A beside IN A":                {"t.test. 60 CH A 9.9.9.9", "t.test. 60 IN A 1.1.1.1"},
+			"CHAOS only":                         {"t.test. 60 CH A 9.9.9.9"},
 		}
-		for name, answers := range shapes {
-			msg := new(dns.Msg)
-			msg.SetQuestion("t.test.", dns.TypeA)
-			msg.Response = true
-			for _, text := range answers {
-				rr, err := dns.NewRR(text)
-				if err != nil {
-					t.Fatalf("%s: parse %q: %v", name, text, err)
+		for className, qclass := range classNames {
+			for name, answers := range shapes {
+				q := dns.Question{Name: "t.test.", Qtype: dns.TypeA, Qclass: qclass}
+				msg := new(dns.Msg)
+				msg.SetQuestion("t.test.", dns.TypeA)
+				msg.Question[0] = q
+				msg.Response = true
+				for _, text := range answers {
+					rr, err := dns.NewRR(text)
+					if err != nil {
+						t.Fatalf("%s/%s: parse %q: %v", className, name, text, err)
+					}
+					msg.Answer = append(msg.Answer, rr)
 				}
-				msg.Answer = append(msg.Answer, rr)
-			}
 
-			var predicted []string
-			for _, ip := range sanitisableARecords(msg, q) {
-				predicted = append(predicted, ip.String())
-			}
-			var delivered []string
-			if sanitized := sanitizeAResponse(msg.Copy(), q); sanitized != nil {
-				for _, rr := range sanitized.Answer {
-					if a, ok := rr.(*dns.A); ok {
-						delivered = append(delivered, a.A.String())
+				var predicted []string
+				for _, ip := range sanitisableARecords(msg, q) {
+					predicted = append(predicted, ip.String())
+				}
+				var delivered []string
+				if sanitized := sanitizeAResponse(msg.Copy(), q); sanitized != nil {
+					for _, rr := range sanitized.Answer {
+						if a, ok := rr.(*dns.A); ok {
+							delivered = append(delivered, a.A.String())
+						}
 					}
 				}
-			}
-			if strings.Join(predicted, ",") != strings.Join(delivered, ",") {
-				t.Fatalf("%s: predicted %v, sanitizer delivered %v", name, predicted, delivered)
+				if strings.Join(predicted, ",") != strings.Join(delivered, ",") {
+					t.Fatalf("%s/%s: predicted %v, sanitizer delivered %v",
+						className, name, predicted, delivered)
+				}
 			}
 		}
 	})
@@ -4906,6 +5002,24 @@ func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 			"HTTPS both": {`t.test. 60 IN HTTPS 1 . alpn="h2" ipv6hint="2001:db8::1"`},
 			"mixed":      {"t.test. 60 IN A 1.1.1.1", "t.test. 60 IN AAAA 2001:db8::1"},
 			"SOA only":   {"t.test. 60 IN SOA ns.test. hostmaster.test. 1 2 3 4 60"},
+			// Shapes where the naive "any AAAA present means nothing survives"
+			// reading and the real filter disagree.
+			"signature of an unrelated RRset first": {
+				"t.test. 60 IN RRSIG TXT 8 2 60 20300101000000 20200101000000 1 test. AAAA",
+				"t.test. 60 IN AAAA 2001:db8::1",
+			},
+			"signature before its AAAA": {
+				"t.test. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 1 test. AAAA",
+				"t.test. 60 IN AAAA 2001:db8::1",
+			},
+			"AAAA in another class": {
+				"t.test. 60 IN A 1.1.1.1",
+				"t.test. 60 CH AAAA 2001:db8::1",
+			},
+			"signature in another class": {
+				"t.test. 60 IN AAAA 2001:db8::1",
+				"t.test. 60 CH RRSIG AAAA 8 2 60 20300101000000 20200101000000 1 test. AAAA",
+			},
 		}
 		for name, answers := range shapes {
 			msg := new(dns.Msg)
@@ -4922,14 +5036,19 @@ func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 			predicted := survivesIPv6Filter(msg)
 			filtered := msg.Copy()
 			filterIPv6Response(filtered, "t.test.")
-			var kept bool
+			// The oracle is the filter's own output, read the way the caller
+			// reads it: an answer holding nothing but orphaned signatures has
+			// no data left, and an answer with any other record does. A CNAME
+			// is how the client learns the alias, so it counts — the previous
+			// oracle said "kept something" without distinguishing the two.
+			kept := false
 			for _, rr := range filtered.Answer {
 				if _, isSig := rr.(*dns.RRSIG); !isSig {
 					kept = true
 				}
 			}
 			if predicted != kept {
-				t.Fatalf("%s: predicted %v, filter kept something=%v (%v -> %v)",
+				t.Fatalf("%s: predicted %v, filter kept usable data=%v (%v -> %v)",
 					name, predicted, kept, msg.Answer, filtered.Answer)
 			}
 		}
