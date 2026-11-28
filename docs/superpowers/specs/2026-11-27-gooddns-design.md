@@ -286,6 +286,8 @@ Query(ctx, msg):
 
 **并发安全**：`dns.Client` 无状态，可安全复用；每个 Group 持有一个 `*dns.Client` 与一个上游列表。
 
+**事务 ID**：发给上游的查询用 `dns.Id()` 重新随机生成事务 ID，**不复用客户端 ID**。否则攻击者知道 qname 后只需猜中临时源端口即可伪造应答（缓存投毒）；随机 ID 让每条查询额外获得 16 位熵，`validateResponse` 会校验它。
+
 **上游查询的 TC 处理**：`dns.Client` **不会**在收到 TC=1 时自动改用 TCP 重试（实测确认：上游返回 TC=1 且只含 2 条 A 记录时，客户端原样收到这 2 条记录，不会自动补全为 40 条）。因此上游查询必须自行处理：若应答 `Truncated == true`，改用 TCP 重发一次，用完整应答替换。
 
 这一条与 3.8「客户端侧截断」是**两个不同的问题**，都要处理：
@@ -329,15 +331,17 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 分类本身无条件进行（无论是否配置了 set，都照常判定 IP 归属），只是未配置的一侧被丢弃不写。这样「只写一侧」与「两侧都写」共用同一套代码路径。
 
-**地址族**：只写 `#4:`（IPv4）。若配置给的是 `#6:`，跳过并记 warning。
+**地址族**：只写 IPv4。配置 `#6:` 或 `family=ip6` 时该目标被视为不可用（记 warning），`Enabled()` 保持 false，避免日志声称 nftables 已启用却永远写不进去。
 
-**失败处理**：写 set 失败**不影响** DNS 应答，记 error 日志继续。
+**失败处理**：写 set 失败**不影响** DNS 应答，记 warning 继续；失败日志限速为每 30s 一条，防止一个写错的 set 为每条应答刷屏。
+
+**去重**：nftables 元素永久保留，重复添加相同 IP 集合没有意义。服务端按 IP 集合哈希去重，同一集合 1 分钟内只写一次，避免缓存命中路径被客户端放大成 netlink 写入风暴。
 
 **实现**：`github.com/google/nftables`。流程（已实测验证）：
 
-1. `Conn.ListTables()` 找到 family 与名称匹配的 table
-2. `Conn.GetSetByName(table, setName)` 取 set 定义（拿到 set ID）
-3. `Conn.SetAddElements(set, elements)` 加入元素，`Conn.Flush()` 提交
+1. 首次写入时 `Conn.ListTableOfFamily` 找到 table，再用 `Conn.GetSetByName` 取 set 定义（拿到 set ID）
+2. 解析结果按目标缓存并复用；解析失败缓存 30s，期间不再重试
+3. 每次写入用新的 `Conn` 执行 `Conn.SetAddElements(set, elements)` 与 `Conn.Flush()`；失败时丢弃缓存，下次重新解析
 
 `SetAddElements` 需要正确的 set ID，因此不能凭空构造 `Set` 结构体——必须先 `GetSetByName`。
 
@@ -357,6 +361,8 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **淘汰**：条目数超 `cache-size` 时按 LRU 淘汰。`cache-size` 为 0 时禁用缓存。
 
+**体积上限**：单条应答超过 8 KiB 时**不缓存**（仍正常返回）。`cache-size` 只限制条目数；若攻击者控制权威区返回上千条 A 记录，每条几十 KiB，按条目计数会让默认 4096 条缓存膨胀到数百 MiB，构成远程内存耗尽。超过上限的应答照常应答（必要时按 UDP 上限截断），只是不进入缓存。
+
 **只缓存 A 记录查询**：非 A 查询（AAAA 等）不进缓存——透传模式每次都取上游最新结果，丢弃模式每次都要重新剥离 AAAA，缓存收益低且语义易出错。
 
 **与 nft set 的关系**：缓存命中时**仍然**执行 nft set 写入（元素永久保留且幂等，重复写入无害），确保防火墙侧不丢失条目。未配置任何 nftset 时此步骤整体跳过。
@@ -374,15 +380,19 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 **AAAA 查询**：按 qtype 分发到 A / 非 A 两条路径。非 A 路径的行为由 `drop-ipv6` 指令决定：
 
 - `drop-ipv6 no`（缺省）：**原样透传**上游 AAAA 应答，不参与选择、不写 set、不缓存
-- `drop-ipv6 yes`：**丢弃 AAAA 记录**——仍然查询上游，但把应答中的 AAAA 记录全部剥离，只保留 CNAME 链与 SOA
+- `drop-ipv6 yes`：**丢弃 IPv6 端点**——仍然查询上游，但把应答中的 AAAA 记录全部剥离，只保留 CNAME 链与 SOA
+
+丢弃策略对**所有 qtype 的透传应答**生效，而不只是 AAAA 查询：`ANY` 应答里的 AAAA 会被剥离，`HTTPS`/`SVCB` 记录中的 `ipv6hint` 键值也会被移除（保留 `ipv4hint` 等同条记录中的 IPv4 信息）。现代客户端默认查询 HTTPS/SVCB，若只拦截 AAAA，`ipv6hint` 仍会让客户端拿到 IPv6 地址，绕过基于 IPv4 的策略路由。
 
 **丢弃模式为何仍要查询上游**：客户端的 DNS 解析流程会同时查 A 与 AAAA，若 AAAA 无结果就会立即判定「此域名无 IPv6」，不再等待超时。若完全不查询上游、直接返回空应答，则拿不到 CNAME 链——而客户端在处理 HTTPS/SVCB 记录时依赖 CNAME 链来解析别名目标，因此会连带影响 A 记录的解析结果。查询上游再剥离 AAAA，既达成了「不给 IPv6 地址」的目的，又保留了 CNAME 与 SOA 语义。
 
 **丢弃模式的应答构成**：
 - RCODE：沿用上游（通常 NOERROR；若上游返回 NXDOMAIN 也沿用）
 - Answer 区：CNAME 记录保留，AAAA 记录剥离
-- Authority 区：放上游的 SOA（上游未返回时构造一个最小 SOA，`minimum 60`）
-- Additional 区：无 AAAA
+- Authority 区：保留非 IPv6 记录（含上游 SOA）；若剥离后成为 NODATA 且没有 SOA，构造一个最小 SOA（`minimum 60`）
+- Additional 区：无 AAAA，SVCB/HTTPS 的 `ipv6hint` 键值剥离
+
+构造最小 SOA 时，`hostmaster.` + qname 可能超过 255 字节的域名线格式上限，而 `Pack()` 仍会成功，导致严格解析器拒绝整个应答。因此仅当 `dns.IsDomainName` 接受该名字时才拼接；否则 mailbox 回退为 `hostmaster.`。
 
 这样客户端看到的是「该名称没有 IPv6 地址」，不会反复重试，也不会拿到 IPv6 地址绕过基于 IPv4 的策略路由。
 
@@ -408,15 +418,20 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 也就是说，若不做处理，遇到 A 记录较多的域名（如实测 `www.douyin.com.` 23 条、`www.163.com.` 18 条、`www.bytedance.com.` 18 条）时，客户端会**收不到应答**，而不是降级重试。
 
-**解决**：应答客户端前，按客户端广告的缓冲大小截断：
+**解决**：应答客户端前，按客户端广告的缓冲大小截断，但**不超过自身广告的 4096 字节**：
 
 ```go
 size := dns.MinMsgSize            // 512，无 EDNS0 时的上限
 if opt := req.IsEdns0(); opt != nil {
     size = int(opt.UDPSize())     // 客户端广告的缓冲大小
 }
+if size > 4096 {                  // 自身广告的上限
+    size = 4096
+}
 resp.Truncate(size)               // 置 TC 位并裁剪记录
 ```
+
+上限很重要：若客户端广告 65535 就回 65535 字节，一个 37 字节的伪造源地址查询可换来约 52 KB（约 1400 倍）的分片 UDP 应答，把解析器变成高倍率反射器。TCP 路径仍使用 `dns.MaxMsgSize`，大应答在 TCP 上不受影响。
 
 实测该修复生效（按**线上真实字节数**测量，非重新打包长度）：
 
