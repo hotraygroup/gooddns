@@ -127,11 +127,16 @@ func selectableAsChinaOnly(msg *dns.Msg, china *chnroute.Set) bool {
 // policy check, so treating its presence as a veto would make the two disagree
 // - which flips the chosen answer when a China address sits beside it.
 //
-// Both the group's decisive predicate and the race's early-exit check must use
-// this one function; they are the same policy, and keeping two copies is how
-// they drifted apart before.
+// Both the group's decisive predicate and the race's early-exit check use this
+// one function; they are the same policy, and keeping two copies is how they
+// drifted apart before. The predicate is only consulted after `answered`, which
+// already requires a successful, untruncated reply, but the check is repeated
+// here so the function is safe to call on any reply.
 func answerIsAllChina(msg *dns.Msg, china *chnroute.Set) bool {
 	if msg == nil || china == nil || len(msg.Question) != 1 {
+		return false
+	}
+	if msg.Rcode != dns.RcodeSuccess || msg.Truncated {
 		return false
 	}
 	usable := 0

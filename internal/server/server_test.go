@@ -3534,7 +3534,7 @@ func TestNFTWriteUsesTheDeliveredAnswer(t *testing.T) {
 	var written []net.IP
 	var mu sync.Mutex
 	writer := nftset.NewWriter(&config.NftSet{Family: "inet", Table: "t", Set: "s"}, nil)
-	writer.SetWriteFuncForTest(func(ips []net.IP) error {
+	writer.SetWriteFunc(func(ips []net.IP) error {
 		mu.Lock()
 		written = append(written, ips...)
 		mu.Unlock()
@@ -3811,5 +3811,77 @@ func TestDecisivePredicateAcceptsChinaBesideZeroIP(t *testing.T) {
 	}
 	if !sawChina {
 		t.Fatalf("addresses = %v, want the cn answer", ips)
+	}
+}
+
+// `answerIsAllChina` mirrors the sanitizer, so it must agree with what
+// sanitizeAResponse keeps and with the branch selector.Select takes, whatever
+// order the CNAMEs appear in and whatever is missing from the chain.
+func TestAnswerIsAllChinaFollowsChainOrder(t *testing.T) {
+	china := chinaSet(t)
+	question := dns.Question{Name: "a.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	foreignWithA := new(dns.Msg)
+	foreignWithA.SetQuestion("a.test.", dns.TypeA)
+	foreignWithA.Response = true
+	rr, err := dns.NewRR("a.test. 60 IN A 9.9.9.9")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	foreignWithA.Answer = []dns.RR{rr}
+
+	tests := []struct {
+		name   string
+		answer []string
+	}{
+		{"forward order", []string{
+			"a.test. 60 IN CNAME b.test.",
+			"b.test. 60 IN CNAME c.test.",
+			"c.test. 60 IN A 1.1.1.1",
+		}},
+		{"reverse order", []string{
+			"c.test. 60 IN A 1.1.1.1",
+			"b.test. 60 IN CNAME c.test.",
+			"a.test. 60 IN CNAME b.test.",
+		}},
+		{"missing middle", []string{
+			"a.test. 60 IN CNAME b.test.",
+			"c.test. 60 IN A 1.1.1.1",
+		}},
+		{"duplicate identical CNAMEs", []string{
+			"a.test. 60 IN CNAME b.test.",
+			"a.test. 60 IN CNAME b.test.",
+			"b.test. 60 IN A 1.1.1.1",
+		}},
+		{"chain to a foreign address", []string{
+			"a.test. 60 IN CNAME b.test.",
+			"b.test. 60 IN A 8.8.8.8",
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("a.test.", dns.TypeA)
+			msg.Response = true
+			for _, text := range tc.answer {
+				record, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, record)
+			}
+
+			predicate := answerIsAllChina(msg, china)
+			sanitized := sanitizeAResponse(msg.Copy(), question)
+			if sanitized == nil {
+				if predicate {
+					t.Fatal("predicate accepted an answer the sanitizer discards")
+				}
+				return
+			}
+			selectsCN := selector.Select(sanitized, foreignWithA.Copy(), china).Source == selector.SourceCN
+			if predicate != selectsCN {
+				t.Fatalf("predicate=%v but Select picks cn=%v", predicate, selectsCN)
+			}
+		})
 	}
 }

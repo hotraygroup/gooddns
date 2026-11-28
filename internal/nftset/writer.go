@@ -180,9 +180,14 @@ func netlinkLookup(t *target) (*nftables.Set, error) {
 	return set, nil
 }
 
-// SetWriteFuncForTest replaces the netlink write. It exists so callers in other
-// packages can observe what would be written without a real nftables table; it
-// is not part of the production path.
-func (w *Writer) SetWriteFuncForTest(fn func(ips []net.IP) error) {
+// SetWriteFunc replaces the netlink backend. Passing nil restores it. The hook
+// exists so a caller can observe or redirect writes — tests use it to assert
+// what would be added without a real nftables table — and must be set before
+// the Writer is used concurrently.
+func (w *Writer) SetWriteFunc(fn func(ips []net.IP) error) {
+	if fn == nil {
+		w.writeFn = writeSet
+		return
+	}
 	w.writeFn = func(_ *target, ips []net.IP) error { return fn(ips) }
 }
