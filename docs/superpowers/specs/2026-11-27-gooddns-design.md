@@ -515,6 +515,8 @@ resp.Truncate(size)               // 置 TC 位并裁剪记录
 
 **非 A 应答是「净化后透传」，不是原样透传。** 保留 Answer 中属于 qname/CNAME 链且类型匹配的记录、Authority 中属于应答区的 SOA 与 NSEC/NSEC3 及其 RRSIG，丢弃 Additional（OPT 除外）。代价是 MX/NS/SRV 的 glue 记录丢失；收益是恶意的无关记录无法进入客户端与缓存。若需要 glue，应显式扩展白名单而不是取消净化。
 
+**DNAME 后的地址应答丢失 DNAME 及其 RRSIG。** A/AAAA 应答若经过 DNAME 重写，应答中的 DNAME 记录会被丢弃，只保留合成的 CNAME。理由与 §3.7 相同：无法校验的祖先 DNAME 是一条「重定向整棵子树」的注入向量。代价是验证型客户端看到没有 DNAME 覆盖的 CNAME，会判为 bogus；非验证型客户端沿 CNAME 正常解析。若需要保留，应实现「DNAME 目标与合成 CNAME 的替换关系一致」这一校验后再放行。
+
 **nft set 元素只增不减。** 元素是永久的，不在进程内 reconcile。路由表刷新把某个地址从中国改判为国外后，它仍留在 cn set 里，同时也会被写入 foreign set。这是有意的：集合用于分流规则，元素的生命周期属于运维。需要严格反映当前策略时，由外部规则定期重建集合。
 
 **`upstream-timeout` 是全组等待的代价。** 以下情形会等满预算，是设计取舍而非缺陷：

@@ -5056,3 +5056,54 @@ func TestDropIPv6RanksFilteredReplyBelowSurvivingOne(t *testing.T) {
 		t.Fatalf("the CNAME from the surviving peer was lost inside the race: %v", resp.Answer)
 	}
 }
+
+// The drop-ipv6 predicate handed to the group must judge the reply the way the
+// client receives it. Judging the raw reply lets a record the sanitizer drops —
+// an A at an unrelated owner, an OPT, a DNAME for an address query — make an
+// answer the filter will erase look survivable, so it settles the race and
+// cancels a peer whose answer would have reached the client.
+func TestDropIPv6PredicateJudgesTheSanitizedReply(t *testing.T) {
+	junk := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"t.test. 60 IN AAAA 2001:db8::1",
+			"unrelated.test. 60 IN A 9.9.9.9",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	})
+	surviving := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(100 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR(`t.test. 60 IN TXT "real"`)
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	refused := listenFakeUpstream(t, func(*dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.Rcode = dns.RcodeRefused
+		return msg
+	})
+	s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
+		upstream.NewGroup([]string{junk, surviving}, time.Second),
+		upstream.NewGroup([]string{refused}, time.Second),
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+	resp := s.Handle(requestForName("t.test.", dns.TypeANY))
+	var sawTXT bool
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype == dns.TypeTXT {
+			sawTXT = true
+		}
+	}
+	if !sawTXT {
+		t.Fatalf("an erased reply won because a dropped record looked survivable: %v", resp.Answer)
+	}
+}

@@ -368,7 +368,12 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 	// answer would have survived.
 	var decisive func(*dns.Msg) bool
 	if s.opts.DropIPv6 {
-		decisive = survivesIPv6Filter
+		// Judge the reply the way the client will receive it: a record the
+		// sanitizer drops (an A at an unrelated owner, an OPT, a DNAME for an
+		// address query) must not make an erased answer look survivable.
+		decisive = func(msg *dns.Msg) bool {
+			return survivesIPv6Filter(sanitizePassthroughAnswer(msg, question))
+		}
 	}
 	ch, cancel := s.startQueries(ctx, req, decisive, decisive)
 	defer cancel()
