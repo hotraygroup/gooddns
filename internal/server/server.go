@@ -962,10 +962,21 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	if zone == "" {
 		for _, rr := range msg.Ns {
 			hdr := rr.Header()
-			if hdr.Class != qclass || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
+			if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
 				continue
 			}
-			for _, candidate := range ancestorOf(strings.ToLower(hdr.Name)) {
+			owner := strings.ToLower(hdr.Name)
+			// The proof's owner must sit inside the qname's zone: a strict
+			// descendant of one of its ancestors, and neither the qname itself
+			// nor an equally-deep name. The root is never a zone here — a
+			// `. NSEC` would otherwise be admissible in every answer.
+			if owner == qname {
+				continue
+			}
+			for _, candidate := range ancestorOf(owner) {
+				if candidate == "." || len(candidate) >= len(owner) {
+					continue
+				}
 				if _, ok := ancestors[candidate]; ok && len(candidate) > len(zone) {
 					zone = candidate
 				}

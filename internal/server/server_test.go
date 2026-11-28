@@ -4314,3 +4314,49 @@ func TestSanitizeAcceptsClassWildcard(t *testing.T) {
 		t.Fatalf("a QCLASS=ANY query lost its answer: %v", out.Answer)
 	}
 }
+
+// The wildcard-proof fallback must not widen Authority beyond the qname's own
+// zone. Deriving the zone from an NSEC owner's ancestors accepted the root and
+// accepted a sibling's parent, so a hostile upstream could place `NSEC` for
+// `.` — or for a zone the qname does not belong to — into any answer.
+func TestSanitizeWildcardProofStaysInBailiwick(t *testing.T) {
+	cases := []struct {
+		name string
+		nsec string
+		keep bool
+	}{
+		{"proof for the qname's zone", "zzz.test.com. 300 IN NSEC test.com. A NS RRSIG NSEC", true},
+		{"proof at the zone apex", "test.com. 300 IN NSEC zzz.test.com. A NS RRSIG NSEC", true},
+		{"proof for the root", ". 300 IN NSEC a. NS SOA RRSIG NSEC", false},
+		{"proof for an unrelated zone", "zzz.evil.example. 300 IN NSEC yyy.evil.example. A", false},
+		{"proof whose owner is the qname", "foo.test.com. 300 IN NSEC zzz.test.com. A", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("foo.test.com.", dns.TypeA)
+			msg.Response = true
+			a, err := dns.NewRR("foo.test.com. 300 IN A 1.1.1.1")
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			msg.Answer = []dns.RR{a}
+			nsec, err := dns.NewRR(tc.nsec)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.nsec, err)
+			}
+			msg.Ns = []dns.RR{nsec}
+
+			out := sanitizeAResponse(msg, dns.Question{Name: "foo.test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+			var kept bool
+			for _, rr := range out.Ns {
+				if rr.Header().Rrtype == dns.TypeNSEC {
+					kept = true
+				}
+			}
+			if kept != tc.keep {
+				t.Fatalf("NSEC kept = %v, want %v (authority %v)", kept, tc.keep, out.Ns)
+			}
+		})
+	}
+}
