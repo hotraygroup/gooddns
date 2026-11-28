@@ -341,9 +341,14 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 
 	question := req.Question[0]
 	inClass := question.Qclass == dns.ClassINET
-	cacheable := question.Qtype == dns.TypeA && inClass
-	if cacheable {
-		key := cache.Key(question.Name, question.Qtype, question.Qclass)
+	isA := question.Qtype == dns.TypeA && inClass
+	do, ecs := ednsFlags(req)
+	// A cached answer must not be replayed for a request whose EDNS inputs
+	// would have produced a different one. ECS is per-client and fine-grained,
+	// so keying on it would let clients flood the cache; bypass it instead.
+	cacheAllowed := isA && !ecs
+	if cacheAllowed {
+		key := cache.Key(question.Name, question.Qtype, question.Qclass, do)
 		if cached, ok := s.cache.Get(key); ok {
 			s.writeNFT(cached)
 			return buildResponse(req, cached, limit)
@@ -358,7 +363,7 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.UpstreamTimeout)
 	defer cancel()
 
-	if !cacheable {
+	if !isA {
 		resp := s.queryPassthrough(ctx, req, question)
 		if resp == nil {
 			return errorResponse(req, dns.RcodeServerFailure)
@@ -378,11 +383,29 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	if choice.Response == nil {
 		return errorResponse(req, dns.RcodeServerFailure)
 	}
-	if !choice.Response.Truncated {
-		s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass), choice.Response, min(choice.TTL, s.opts.CacheMaxTTL))
+	if cacheAllowed && !choice.Response.Truncated {
+		s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do), choice.Response, min(choice.TTL, s.opts.CacheMaxTTL))
 	}
 	s.writeNFT(choice.Response)
 	return buildResponse(req, choice.Response, limit)
+}
+
+// ednsFlags reports whether the request sets the DNSSEC-OK bit and whether it
+// carries an EDNS Client Subnet option. Both can change the upstream answer;
+// the DO bit is part of the cache key, while ECS requests bypass the cache so
+// an attacker cannot fill it with arbitrary subnet-specific entries.
+func ednsFlags(req *dns.Msg) (do, ecs bool) {
+	opt := req.IsEdns0()
+	if opt == nil {
+		return false, false
+	}
+	do = opt.Do()
+	for _, option := range opt.Option {
+		if option.Option() == dns.EDNS0SUBNET {
+			return do, true
+		}
+	}
+	return do, false
 }
 
 func (s *Server) acquireInflight() bool {

@@ -15,20 +15,25 @@ func testMsg(ttl uint32) *dns.Msg {
 	return m
 }
 func TestKeyNormalizesCase(t *testing.T) {
-	if Key("ExAmPlE.com.", dns.TypeA, dns.ClassINET) != Key("example.com.", dns.TypeA, dns.ClassINET) {
+	if Key("ExAmPlE.com.", dns.TypeA, dns.ClassINET, false) != Key("example.com.", dns.TypeA, dns.ClassINET, false) {
 		t.Error("keys should be case-insensitive")
 	}
-	if Key("example.com.", dns.TypeA, dns.ClassINET) == Key("example.com.", dns.TypeAAAA, dns.ClassINET) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false) == Key("example.com.", dns.TypeAAAA, dns.ClassINET, false) {
 		t.Error("different qtypes must produce different keys")
 	}
-	if Key("example.com.", dns.TypeA, dns.ClassINET) == Key("example.com.", dns.TypeA, dns.ClassCHAOS) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false) == Key("example.com.", dns.TypeA, dns.ClassCHAOS, false) {
 		t.Error("different qclasses must produce different keys")
+	}
+	// The DO bit changes whether the upstream returns RRSIG records, so a
+	// cached non-DNSSEC answer must not be replayed to a DNSSEC-aware client.
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false) == Key("example.com.", dns.TypeA, dns.ClassINET, true) {
+		t.Error("different DO bits must produce different keys")
 	}
 }
 func TestGetSetHit(t *testing.T) {
 	c := New(10, 600*time.Second)
-	c.Set(Key("a.com.", dns.TypeA, dns.ClassINET), testMsg(60), 60*time.Second)
-	got, ok := c.Get(Key("a.com.", dns.TypeA, dns.ClassINET))
+	c.Set(Key("a.com.", dns.TypeA, dns.ClassINET, false), testMsg(60), 60*time.Second)
+	got, ok := c.Get(Key("a.com.", dns.TypeA, dns.ClassINET, false))
 	if !ok || len(got.Answer) != 1 {
 		t.Fatal("expected hit")
 	}

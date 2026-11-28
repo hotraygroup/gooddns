@@ -31,8 +31,12 @@ func New(size int, maxTTL time.Duration) *Cache {
 	}
 	return c
 }
-func Key(name string, qtype, qclass uint16) string {
-	return strings.ToLower(name) + "|" + strconv.Itoa(int(qtype)) + "|" + strconv.Itoa(int(qclass))
+func Key(name string, qtype, qclass uint16, do bool) string {
+	dnskey := "0"
+	if do {
+		dnskey = "1"
+	}
+	return strings.ToLower(name) + "|" + strconv.Itoa(int(qtype)) + "|" + strconv.Itoa(int(qclass)) + "|" + dnskey
 }
 func (c *Cache) Get(key string) (*dns.Msg, bool) {
 	if c.lru == nil {

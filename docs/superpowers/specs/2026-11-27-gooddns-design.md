@@ -282,7 +282,7 @@ Query(ctx, msg):
 
 **必须向客户端广告 EDNS0**：向客户端应答时始终附带 OPT 记录，UDP 缓冲大小设为 4096。这不只是「支持 EDNS0」，而是正确性的必要条件——原因见 3.8「UDP 截断」。
 
-**超时**：默认 2s / 上游，可配置。全局 `upstream-timeout` 指令。
+**超时**：默认 2s / 上游，可配置。全局 `upstream-timeout` 指令。该预算覆盖 UDP 尝试与 TCP 重试：UDP 只使用前 2/3，剩余 1/3 留给 TCP——否则 UDP 超时会耗尽调用方 deadline，使只能走 TCP 的上游被误判为失败。
 
 **并发安全**：`dns.Client` 无状态，可安全复用；每个 Group 持有一个 `*dns.Client` 与一个上游列表。
 
@@ -349,7 +349,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 ### 3.6 缓存（cache）
 
-**键**：查询名 + 类型 + （EDNS0 DO 位若有影响则纳入）。本项目只处理 A 记录，键为 `name|type`（name 小写规范化）。
+**键**：查询名 + 类型 + 类 + EDNS0 DO 位（name 小写规范化）。DO 位会改变上游是否返回 RRSIG，因此必须参与键。携带 ECS（EDNS Client Subnet）的请求**不读写缓存**：应答取决于客户端子网，且若把子网纳入键，客户端可用任意子网填满缓存。
 
 **值**：完整的 DNS 应答报文（`*dns.Msg`）。
 

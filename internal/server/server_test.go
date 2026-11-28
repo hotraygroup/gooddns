@@ -947,6 +947,101 @@ func TestSanitizeRejectsEscapedDotAncestor(t *testing.T) {
 	}
 }
 
+// ecsQuery builds an A query whose EDNS0 options include an ECS subnet. The
+// upstream answer can legitimately depend on that subnet, so the response must
+// never be served from a cache shared with another subnet.
+func ecsQuery(name, subnet string) *dns.Msg {
+	req := new(dns.Msg)
+	req.SetQuestion(name, dns.TypeA)
+	req.SetEdns0(4096, false)
+	req.IsEdns0().Option = append(req.IsEdns0().Option, &dns.EDNS0_SUBNET{
+		Code:          dns.EDNS0SUBNET,
+		Family:        1,
+		SourceNetmask: 24,
+		Address:       net.ParseIP(subnet).To4(),
+	})
+	return req
+}
+
+func TestHandleDoesNotCacheECSQueries(t *testing.T) {
+	cn, requests := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+		ip := "1.1.1.1"
+		if opt := req.IsEdns0(); opt != nil {
+			for _, o := range opt.Option {
+				if ecs, ok := o.(*dns.EDNS0_SUBNET); ok && ecs.Address.Equal(net.ParseIP("2.2.2.0")) {
+					ip = "9.9.9.9"
+				}
+			}
+		}
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, err := dns.NewRR("test.com. 60 IN A " + ip)
+		if err != nil {
+			t.Fatalf("build fake answer: %v", err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+		return msg
+	})
+	foreign := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
+	s := testServer(t, cn, foreign, false)
+
+	first := s.Handle(ecsQuery("test.com.", "1.1.1.0"))
+	if len(first.Answer) != 1 || first.Answer[0].(*dns.A).A.String() != "1.1.1.1" {
+		t.Fatalf("first answer = %v, want 1.1.1.1", first.Answer)
+	}
+	second := s.Handle(ecsQuery("test.com.", "2.2.2.0"))
+	if len(second.Answer) != 1 || second.Answer[0].(*dns.A).A.String() != "9.9.9.9" {
+		t.Fatalf("second answer = %v, want the 2.2.2.0 answer 9.9.9.9", second.Answer)
+	}
+	if got := requests.Load(); got < 2 {
+		t.Fatalf("upstream requests = %d, want at least 2 (ECS must bypass the cache)", got)
+	}
+}
+
+func TestHandleRetriesOverTCPAfterUDPTimeout(t *testing.T) {
+	mux := dns.NewServeMux()
+	mux.HandleFunc(".", func(w dns.ResponseWriter, req *dns.Msg) {
+		if _, tcp := w.RemoteAddr().(*net.TCPAddr); !tcp {
+			// Drop the UDP query so the only path to an answer is the TCP
+			// retry, which must still have budget after the UDP timeout.
+			return
+		}
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, err := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		if err != nil {
+			t.Errorf("build fake answer: %v", err)
+			return
+		}
+		msg.Answer = append(msg.Answer, rr)
+		_ = w.WriteMsg(msg)
+	})
+	pc, listener := listenUDPAndTCP(t)
+	addr := listener.Addr().String()
+	udpServer := &dns.Server{PacketConn: pc, Handler: mux, UDPSize: 4096}
+	tcpServer := &dns.Server{Listener: listener, Handler: mux}
+	go func() { _ = udpServer.ActivateAndServe() }()
+	go func() { _ = tcpServer.ActivateAndServe() }()
+	t.Cleanup(func() {
+		_ = udpServer.Shutdown()
+		_ = tcpServer.Shutdown()
+	})
+
+	const timeout = 200 * time.Millisecond
+	g := upstream.NewGroup([]string{addr}, timeout)
+	china := chinaSet(t)
+	s := New(Options{UpstreamTimeout: timeout, CacheMaxTTL: time.Minute}, g, g,
+		func() *chnroute.Set { return china }, cache.New(0, 0), nftset.NewWriter(nil, nil))
+
+	resp := s.Handle(request(dns.TypeA))
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("response = %v, want the TCP answer after the UDP timeout", resp)
+	}
+	if got := resp.Answer[0].(*dns.A).A.String(); got != "1.1.1.1" {
+		t.Fatalf("answer = %s, want 1.1.1.1", got)
+	}
+}
+
 func TestWithinZoneHandlesEscapedDots(t *testing.T) {
 	if withinZone(`foo\.test.com.`, "test.com.") {
 		t.Fatal("foo\\.test.com. must not be treated as inside test.com.")
