@@ -5887,12 +5887,24 @@ func TestSanitizeDoesNotWidenTheZoneFromAnAncestorSOA(t *testing.T) {
 	})
 }
 
-// rank refines passthroughScore, so it must never invert it: a reply with a
-// higher score must not rank below one with a lower score. The refinement adds
-// order *within* a score of 2, which is a product decision, but the coarse
-// ladder above and below it is not negotiable — a complete answer must beat a
-// negative, and both must beat a failure.
-func TestRankNeverInvertsTheScore(t *testing.T) {
+// rank refines passthroughScore. The refinement adds order within a score of 2
+// (a product decision) and demotes a reply the IPv6 filter empties to 4 — below
+// 5, which is what the filter keeps.
+//
+// So the invariant is not "rank never inverts score": an AAAA-only reply scores
+// 3 and, filtered, ranks 4, while an empty NOERROR scores 2 and ranks 5. That
+// inversion is intended — the first delivers nothing to the client, the second
+// is a real NODATA. Codex's round-21 review caught the earlier test claiming the
+// broader rule, which its own helper never exercised because it always passed
+// filterEmptied=false.
+//
+// What must hold instead, and is what this test checks:
+//
+//  1. comparing replies judged by the same filter decision, a higher score
+//     never ranks lower;
+//  2. a reply the filter empties ranks below every reply it keeps, whatever
+//     their raw scores — the client receives nothing from it.
+func TestRankRespectsScoreWithinAFilterDecision(t *testing.T) {
 	q := dns.Question{Name: "t.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
 	build := func(rcode int, truncated bool, answers ...string) *dns.Msg {
 		msg := new(dns.Msg)
@@ -5918,29 +5930,90 @@ func TestRankNeverInvertsTheScore(t *testing.T) {
 		build(dns.RcodeRefused, false),
 		build(dns.RcodeSuccess, false, "evil.test. 60 IN A 6.6.6.6"),
 	}
-	rank := func(msg *dns.Msg) int {
+	type judged struct {
+		msg           *dns.Msg
+		score, rank   int
+		filterEmptied bool
+	}
+	judge := func(msg *dns.Msg) judged {
 		score := passthroughScore(msg, q)
 		if score < 0 {
-			return -1
+			return judged{msg: msg, score: -1, rank: -1}
 		}
 		rawLen := len(msg.Answer)
 		sanitized := sanitizePassthroughAnswer(msg.Copy(), q)
 		if sanitized == nil {
-			return -1
+			return judged{msg: msg, score: -1, rank: -1}
 		}
 		sanitizedAway := sanitized.Rcode == dns.RcodeSuccess &&
 			len(sanitized.Answer) == 0 && rawLen > 0
-		return passthroughRank(sanitized, score, false, sanitizedAway)
+		return judged{
+			msg:           msg,
+			score:         score,
+			rank:          passthroughRank(sanitized, score, false, sanitizedAway),
+			filterEmptied: false,
+		}
 	}
-	for _, a := range shapes {
-		for _, b := range shapes {
-			sa, sb := passthroughScore(a, q), passthroughScore(b, q)
-			ra, rb := rank(a), rank(b)
-			if sa > sb && ra < rb {
-				t.Fatalf("score inverted: %v scores %d rank %d, %v scores %d rank %d",
-					a.Answer, sa, ra, b.Answer, sb, rb)
+	all := make([]judged, 0, len(shapes))
+	for _, sh := range shapes {
+		all = append(all, judge(sh))
+	}
+	for _, a := range all {
+		for _, b := range all {
+			if a.score < 0 || b.score < 0 {
+				continue
+			}
+			// Rule 1: same filter decision, a higher score never ranks lower.
+			if a.score > b.score && a.rank < b.rank {
+				t.Fatalf("score inverted among kept replies: %v scores %d ranks %d, "+
+					"%v scores %d ranks %d",
+					a.msg.Answer, a.score, a.rank, b.msg.Answer, b.score, b.rank)
 			}
 		}
+	}
+
+	// Rule 2: a filter-emptied reply ranks below every reply the filter keeps
+	// something from — ranks 5 and 6. It deliberately outranks an NXDOMAIN (3):
+	// "the name exists, this type does not" is a better statement than "the name
+	// does not exist", which is the round-20 product decision this ladder
+	// encodes. It also outranks truncated and failure, which deliver less.
+	//
+	// The shape under test is AAAA-only, whose raw score is 3 — the highest —
+	// so a rank that respected the raw score alone would sit at the top.
+	mk := func(answers ...string) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeAAAA)
+		msg.Response = true
+		for _, text := range answers {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	}
+	aaaaOnly := mk("t.test. 60 IN AAAA 2001:db8::1")
+	emptiedRank := passthroughRank(aaaaOnly, passthroughScore(aaaaOnly, q), true, false)
+	if emptiedRank >= 5 {
+		t.Fatalf("a filter-emptied reply ranks %d, want below 5 (the filter keeps something)", emptiedRank)
+	}
+	for _, b := range all {
+		if b.score < 0 || b.rank < 5 {
+			continue
+		}
+		if emptiedRank >= b.rank {
+			t.Fatalf("a filter-emptied reply (rank %d) did not rank below a reply "+
+				"the filter keeps (rank %d): %v", emptiedRank, b.rank, b.msg.Answer)
+		}
+	}
+	// And it must still beat an NXDOMAIN: a name that exists with no data is a
+	// better answer than a name reported missing.
+	nx := mk()
+	nx.Rcode = dns.RcodeNameError
+	if nxRank := passthroughRank(nx, passthroughScore(nx, q), false, false); emptiedRank <= nxRank {
+		t.Fatalf("a filter-emptied reply (rank %d) does not outrank an NXDOMAIN (rank %d)",
+			emptiedRank, nxRank)
 	}
 }
 

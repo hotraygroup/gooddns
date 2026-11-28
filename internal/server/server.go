@@ -524,8 +524,12 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 // rank and broke ties by group number, which is how a foreign-only AAAA became
 // SERVFAIL and a cn NODATA beat a real answer.
 //
-// The refinement must never invert the score: a higher score always ranks
-// higher. TestRankNeverInvertsTheScore holds that.
+// The refinement does invert the score in one direction on purpose: an AAAA-only
+// reply for an AAAA query scores 3 but, filtered, ranks 4 — below an empty
+// NOERROR's 5 — because the filter will erase it, so it delivers less. The rule
+// that actually holds is narrower, and the test is named for it: among replies
+// judged by the same filter decision a higher score never ranks lower, and a
+// filter-emptied reply ranks below every reply the filter keeps something from.
 func passthroughRank(msg *dns.Msg, score int, filterEmptied, sanitizedAway bool) int {
 	// filterEmptied is checked first: a reply the filter empties delivers
 	// nothing, whatever its raw records were.
