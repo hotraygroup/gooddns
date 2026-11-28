@@ -1199,3 +1199,56 @@ func TestGroupNegativeWithPredicateStillUsesGrace(t *testing.T) {
 		t.Fatalf("a negative reply took %v; it must use the grace, not the full budget", elapsed)
 	}
 }
+
+// validCNAMEChain must not reject legitimate answers: a rejection delays
+// settling, and the more ordinary shapes it rejects the more latency the race
+// adds for no benefit.
+func TestValidCNAMEChainAcceptsLegitimateAnswers(t *testing.T) {
+	tests := []struct {
+		name   string
+		qname  string
+		answer []string
+	}{
+		{"plain A at the qname", "test.com.", []string{"test.com. 60 IN A 1.1.1.1"}},
+		{"one-hop chain", "www.test.com.", []string{
+			"www.test.com. 60 IN CNAME a.test.",
+			"a.test. 60 IN A 1.1.1.1",
+		}},
+		{"two-hop chain", "a.test.", []string{
+			"a.test. 60 IN CNAME b.test.",
+			"b.test. 60 IN CNAME c.test.",
+			"c.test. 60 IN A 1.1.1.1",
+		}},
+		{"signature at a CNAME owner", "www.test.com.", []string{
+			"www.test.com. 60 IN CNAME a.test.",
+			"www.test.com. 60 IN RRSIG CNAME 8 2 60 20300101000000 20200101000000 1 test.com. AAAA",
+			"a.test. 60 IN A 1.1.1.1",
+		}},
+		{"unrelated record alongside the chain", "www.test.com.", []string{
+			"www.test.com. 60 IN CNAME a.test.",
+			"a.test. 60 IN A 1.1.1.1",
+			"other.test. 60 IN A 2.2.2.2",
+		}},
+		{"DNAME with its synthesized CNAME", "www.example.com.", []string{
+			"example.com. 60 IN DNAME evil.test.",
+			"www.example.com. 60 IN CNAME www.evil.test.",
+			"www.evil.test. 60 IN A 1.1.1.1",
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := new(dns.Msg)
+			m.SetQuestion(tc.qname, dns.TypeA)
+			for _, text := range tc.answer {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				m.Answer = append(m.Answer, rr)
+			}
+			if !validCNAMEChain(m, tc.qname, dns.ClassINET) {
+				t.Fatalf("a legitimate answer was rejected: %v", m.Answer)
+			}
+		})
+	}
+}
