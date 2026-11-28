@@ -349,7 +349,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 ### 3.6 缓存（cache）
 
-**键**：查询名 + 类型 + 类 + EDNS0 DO 位（name 小写规范化）。DO 位会改变上游是否返回 RRSIG，因此必须参与键。携带 ECS（EDNS Client Subnet）的请求**不读写缓存**：应答取决于客户端子网，且若把子网纳入键，客户端可用任意子网填满缓存。
+**键**：查询名 + 类型 + 类 + EDNS0 DO 位 + CD 位（name 小写规范化）。DO 位会改变上游是否返回 RRSIG；CD 位允许验证型上游返回未通过验证的数据。两者都会改变应答，因此必须参与键。携带 ECS（EDNS Client Subnet）的请求**不读写缓存**：应答取决于客户端子网，且若把子网纳入键，客户端可用任意子网填满缓存。
 
 **值**：完整的 DNS 应答报文（`*dns.Msg`）。
 
@@ -369,7 +369,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **处理流程**（见 2.3 数据流）。
 
-**EDNS0**：**始终**在应答中附带 OPT 记录，UDP 缓冲大小 4096。原因见 3.8「UDP 截断」——这不是可选特性，而是避免响应过大时客户端直接收包失败的必要条件。客户端请求里带的 ECS 等子选项原样透传给上游。
+**EDNS0**：**始终**在应答中附带 OPT 记录，UDP 缓冲大小 4096，并回显请求的 DO 位（RFC 3225）。原因见 3.8「UDP 截断」——这不是可选特性，而是避免响应过大时客户端直接收包失败的必要条件。客户端请求里带的 ECS 等子选项原样透传给上游。
 
 **AAAA 查询**：按 qtype 分发到 A / 非 A 两条路径。非 A 路径的行为由 `drop-ipv6` 指令决定：
 
