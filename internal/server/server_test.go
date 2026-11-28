@@ -5885,3 +5885,60 @@ func TestSanitizeDoesNotWidenTheZoneFromAnAncestorSOA(t *testing.T) {
 		}
 	})
 }
+
+// rank refines passthroughScore, so it must never invert it: a reply with a
+// higher score must not rank below one with a lower score. The refinement adds
+// order *within* a score of 2, which is a product decision, but the coarse
+// ladder above and below it is not negotiable — a complete answer must beat a
+// negative, and both must beat a failure.
+func TestRankNeverInvertsTheScore(t *testing.T) {
+	q := dns.Question{Name: "t.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	build := func(rcode int, truncated bool, answers ...string) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeA)
+		msg.Response = true
+		msg.Rcode = rcode
+		msg.Truncated = truncated
+		for _, text := range answers {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	}
+	shapes := []*dns.Msg{
+		build(dns.RcodeSuccess, false, "t.test. 60 IN A 1.1.1.1"),
+		build(dns.RcodeSuccess, false),
+		build(dns.RcodeNameError, false),
+		build(dns.RcodeSuccess, true),
+		build(dns.RcodeServerFailure, false),
+		build(dns.RcodeRefused, false),
+		build(dns.RcodeSuccess, false, "evil.test. 60 IN A 6.6.6.6"),
+	}
+	rank := func(msg *dns.Msg) int {
+		score := passthroughScore(msg, q)
+		if score < 0 {
+			return -1
+		}
+		rawLen := len(msg.Answer)
+		sanitized := sanitizePassthroughAnswer(msg.Copy(), q)
+		if sanitized == nil {
+			return -1
+		}
+		sanitizedAway := sanitized.Rcode == dns.RcodeSuccess &&
+			len(sanitized.Answer) == 0 && rawLen > 0
+		return passthroughRank(sanitized, score, false, sanitizedAway)
+	}
+	for _, a := range shapes {
+		for _, b := range shapes {
+			sa, sb := passthroughScore(a, q), passthroughScore(b, q)
+			ra, rb := rank(a), rank(b)
+			if sa > sb && ra < rb {
+				t.Fatalf("score inverted: %v scores %d rank %d, %v scores %d rank %d",
+					a.Answer, sa, ra, b.Answer, sb, rb)
+			}
+		}
+	}
+}

@@ -395,49 +395,6 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 	ch, cancel := s.startQueries(ctx, req, decisive, decisive)
 	defer cancel()
 
-	// passthroughScore puts three different statements in one bucket (2), and
-	// they are not interchangeable. rank refines the whole ladder, best first:
-	//
-	//   6  a complete answer carrying the requested type
-	//   5  a reply the filter keeps something from — a CNAME chain, a NODATA
-	//      with its SOA — which the client can act on or cache
-	//   4  a reply the filter empties — the name exists, this type does not,
-	//      which the filter's own SOA synthesis already states
-	//   3  a NXDOMAIN — the name does not exist
-	//   2  a truncated reply
-	//   0  a protocol failure
-	//
-	// Serving an NXDOMAIN when the name demonstrably exists tells the client it
-	// is gone, and a downstream cache keeps that for the SOA's lifetime; serving
-	// an emptied reply when a CNAME chain was available loses an answer the
-	// client could have followed. The earlier code collapsed the middle three
-	// into one rank and broke ties by group number, which is how a foreign-only
-	// AAAA became SERVFAIL and a cn NODATA beat a real answer.
-	rank := func(msg *dns.Msg, score int, filterEmptied, sanitizedAway bool) int {
-		// filterEmptied is checked first: a reply the filter empties delivers
-		// nothing, whatever its raw records were.
-		if filterEmptied {
-			return 4
-		}
-		if score == 3 {
-			return 6
-		}
-		if score != 2 {
-			return 2 * score // truncated 1 -> 2, failure 0 -> 0
-		}
-		switch {
-		case sanitizedAway:
-			// The sanitizer removed every record: the upstream sent data it
-			// should not have, and the client would receive an empty answer
-			// with no SOA. Below even an NXDOMAIN, which at least tells the
-			// client something true about the name and can be cached.
-			return 1
-		case msg.Rcode == dns.RcodeNameError:
-			return 3
-		default:
-			return 5
-		}
-	}
 	var best *dns.Msg
 	bestRank := -1
 	// consider folds one result into the running best and reports the rank it
@@ -470,7 +427,7 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 		// hostile cn upstream turn a peer's genuine NXDOMAIN into a "name
 		// exists, no data" and strip the SOA with it.
 		sanitizedAway := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && rawAnswerLen > 0
-		r := rank(msg, score, filterEmptied, sanitizedAway)
+		r := passthroughRank(msg, score, filterEmptied, sanitizedAway)
 		switch {
 		case r > bestRank:
 			best, bestRank = msg, r
@@ -503,6 +460,52 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 		}
 	}
 	return best
+}
+
+// passthroughRank refines passthroughScore into the order the race uses. The
+// score puts three different statements in one bucket (2) and they are not
+// interchangeable; the rank splits them. Best first:
+//
+//	6  a complete answer carrying the requested type
+//	5  a reply the filter keeps something from — a CNAME chain, a NODATA with
+//	   its SOA — which the client can act on or cache
+//	4  a reply the filter empties — the name exists, this type does not, which
+//	   the filter's own SOA synthesis already states
+//	3  an NXDOMAIN — the name does not exist
+//	2  a truncated reply
+//	1  junk the sanitizer stripped — the upstream sent records it had no
+//	   business sending, and the client would get an empty answer with no SOA
+//	0  a protocol failure
+//
+// Serving an NXDOMAIN when the name demonstrably exists tells the client it is
+// gone, and a downstream cache keeps that for the SOA's lifetime; serving an
+// emptied reply when a CNAME chain was available loses an answer the client
+// could have followed. The earlier code collapsed the middle three into one
+// rank and broke ties by group number, which is how a foreign-only AAAA became
+// SERVFAIL and a cn NODATA beat a real answer.
+//
+// The refinement must never invert the score: a higher score always ranks
+// higher. TestRankNeverInvertsTheScore holds that.
+func passthroughRank(msg *dns.Msg, score int, filterEmptied, sanitizedAway bool) int {
+	// filterEmptied is checked first: a reply the filter empties delivers
+	// nothing, whatever its raw records were.
+	if filterEmptied {
+		return 4
+	}
+	if score == 3 {
+		return 6
+	}
+	if score != 2 {
+		return 2 * score // truncated 1 -> 2, failure 0 -> 0
+	}
+	switch {
+	case sanitizedAway:
+		return 1
+	case msg.Rcode == dns.RcodeNameError:
+		return 3
+	default:
+		return 5
+	}
 }
 
 // passthroughScore ranks a passthrough answer. Higher is better:
