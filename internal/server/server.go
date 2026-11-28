@@ -694,8 +694,7 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	if cacheAllowed {
 		key := cache.Key(question.Name, question.Qtype, question.Qclass, do, cd)
 		if cached, ok := s.cache.Get(key); ok {
-			s.writeNFT(cached, s.china())
-			return buildResponse(req, cached, limit, s.opts.CacheMaxTTL)
+			return s.respond(req, cached, limit, s.opts.CacheMaxTTL, s.china())
 		}
 	}
 
@@ -750,8 +749,18 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 			s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do, cd), choice.Response, min(ttl, s.opts.CacheMaxTTL))
 		}
 	}
-	s.writeNFT(choice.Response, china)
-	return buildResponse(req, choice.Response, limit, s.opts.CacheMaxTTL)
+	return s.respond(req, choice.Response, limit, s.opts.CacheMaxTTL, china)
+}
+
+// respond builds the client-facing reply and classifies the addresses that
+// actually reach the client. Truncation happens inside buildResponse, so the
+// nftables sets must be filled from its result: an address the client never
+// received has no business in a permanent routing set. Classification is done
+// with the same china snapshot the selection used.
+func (s *Server) respond(req, answer *dns.Msg, limit int, maxTTL time.Duration, china *chnroute.Set) *dns.Msg {
+	resp := buildResponse(req, answer, limit, maxTTL)
+	s.writeNFT(resp, china)
+	return resp
 }
 
 // ednsFlags reports whether the request sets the DNSSEC-OK bit and whether it
@@ -1119,8 +1128,12 @@ func minimalSOA(qname string) *dns.SOA {
 	}
 }
 
+// splitByChina classifies the A records of a message. Callers pass the reply
+// that was actually delivered to the client, so a truncated message is fine:
+// its records are the ones the client received. An upstream reply is only
+// classified after selection, and only its records are written.
 func splitByChina(msg *dns.Msg, china *chnroute.Set) (cn, foreign []net.IP) {
-	if msg == nil || msg.Truncated || msg.Rcode != dns.RcodeSuccess {
+	if msg == nil || msg.Rcode != dns.RcodeSuccess {
 		return nil, nil
 	}
 	for _, rr := range msg.Answer {

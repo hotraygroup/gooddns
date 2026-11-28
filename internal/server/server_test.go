@@ -1685,15 +1685,21 @@ func TestSplitByChinaAllUnspecifiedYieldsNothing(t *testing.T) {
 	}
 }
 
-func TestSplitByChinaIgnoresTruncatedResponse(t *testing.T) {
+// splitByChina classifies whatever message it is given. Its caller passes the
+// reply delivered to the client, so a truncated message is classified by the
+// records it still carries — those are the records the client received.
+func TestSplitByChinaClassifiesDeliveredRecords(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("test.com.", dns.TypeA)
-	rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+	rr, err := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
 	msg.Answer = []dns.RR{rr}
 	msg.Truncated = true
 	cn, foreign := splitByChina(msg, chinaSet(t))
-	if len(cn) != 0 || len(foreign) != 0 {
-		t.Fatalf("splitByChina(truncated) = %v/%v, want no IPs", cn, foreign)
+	if len(cn) != 1 || len(foreign) != 0 {
+		t.Fatalf("splitByChina(truncated) = %v/%v, want the retained address classified", cn, foreign)
 	}
 }
 
@@ -3524,5 +3530,56 @@ func TestMixedCNAanswerStillWaitsForForeign(t *testing.T) {
 	}
 	if len(ips) != 1 || ips[0] != "9.9.9.9" {
 		t.Fatalf("addresses = %v, want the foreign answer: a mixed cn reply must not end the race", ips)
+	}
+}
+
+// The nftables sets must be filled from the reply the client actually receives.
+// Truncation happens in buildResponse, so writing from the selected upstream
+// answer would add addresses the client never saw to a permanent routing set.
+func TestNFTWriteUsesTheDeliveredAnswer(t *testing.T) {
+	var answers []string
+	for i := 0; i < 300; i++ {
+		answers = append(answers, fmt.Sprintf("test.com. 60 IN A 1.1.%d.%d", i/254, i%254+1))
+	}
+	cn, _ := fakeGroup(t, answers...)
+	foreign, _ := fakeGroup(t, answers...)
+	writer := nftset.NewWriter(&config.NftSet{Family: "inet", Table: "t", Set: "s"}, nil)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute}, cn, foreign,
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), writer)
+
+	req := request(dns.TypeA) // no EDNS, so the 512-byte limit applies
+	resp := s.Handle(req)
+	if !resp.Truncated {
+		t.Skip("the answer was not truncated; this test needs a small limit")
+	}
+	delivered := len(selector.ARecords(resp))
+	if delivered == 0 || delivered >= 300 {
+		t.Fatalf("delivered %d addresses", delivered)
+	}
+	// The claim key is derived from the IPs handed to the writer. compare the
+	// claim against one built from the delivered set: if the writer saw all 300,
+	// the keys differ.
+	cnIPs, _ := splitByChina(resp, chinaSet(t))
+	allIPs := make([]net.IP, 0, 300)
+	for _, text := range answers {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		allIPs = append(allIPs, rr.(*dns.A).A)
+	}
+	deliveredKey, ok1 := (&Server{}).nftWriteClaim(cnIPs, nil)
+	if !ok1 {
+		t.Fatalf("could not build a claim for the delivered set")
+	}
+	allKey, ok2 := (&Server{}).nftWriteClaim(allIPs, nil)
+	if !ok2 {
+		t.Fatalf("could not build a claim for the full set")
+	}
+	if deliveredKey == allKey {
+		t.Fatal("the delivered and full sets hash identically; the fixture is useless")
+	}
+	if _, claimed := s.nftWriteClaim(cnIPs, nil); !claimed {
+		t.Fatal("the delivered set was already claimed, so the writer saw something else")
 	}
 }
