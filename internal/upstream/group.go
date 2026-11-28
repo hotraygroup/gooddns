@@ -153,15 +153,19 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 			if answered(r.msg, msg) && !accepts(r.msg) {
 				// Policy-rejected, not negative: keep it as a candidate but do
 				// not start the short window. The peer that could satisfy the
-				// policy deserves the full budget.
+				// policy deserves the full budget, so a window a preceding
+				// negative opened is closed here too.
 				if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 					fallback = r.msg
 				}
-				// A record-bearing answer is in hand now: whatever window a
-				// preceding negative opened must not close on the peer that
-				// could still satisfy the policy.
 				graceCh = nil
 				continue
+			}
+			// Any other deliverable record closes the window as well: the peer
+			// that could still satisfy the policy must not be cut short just
+			// because an earlier negative started the timer.
+			if deliverableRecord(r.msg, msg) && graceCh != nil {
+				graceCh = nil
 			}
 			if replyRank(r.msg, msg) > replyRank(fallback, msg) {
 				fallback = r.msg
@@ -171,7 +175,7 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 			// hand: that answer may be the one the policy wants, so a negative
 			// arriving after it must not cut the peer short.
 			if graceCh == nil && usableResponse(r.msg) && structurallyValid(r.msg, msg) &&
-				!answerHasRecords(fallback, msg) {
+				!deliverableRecord(fallback, msg) {
 				graceCh = time.After(negativeGrace(g.timeout))
 			}
 		}
@@ -240,7 +244,11 @@ func answered(msg, req *dns.Msg) bool {
 	// A structurally invalid chain is discarded by the server's sanitizer
 	// whatever it contains, so settling on it would cancel the peer that has a
 	// usable answer and leave the client with SERVFAIL or a bare CNAME.
-	if !validCNAMEChain(msg, qname, question.Qclass) {
+	if !discardableCNAMEChain(msg, qname, question.Qclass) {
+		// Only the conditions that make the sanitizer discard the whole answer
+		// disqualify a reply from settling. A CNAME owner carrying other data
+		// has that one record dropped and the chain kept, so the reply is still
+		// a usable answer.
 		return false
 	}
 	owners := answeringOwners(msg, qname, question.Qclass)
@@ -288,15 +296,17 @@ func answered(msg, req *dns.Msg) bool {
 	return false
 }
 
-// answerHasRecords reports whether msg carries a record the sanitizer will
-// deliver for this question. It is looser than `answered`: a CNAME owner
-// carrying other data disqualifies a reply from settling the race, but
-// sanitizeAResponse drops only that record and keeps the chain, so the reply is
-// still closer to an answer than any negative. A NOERROR holding only an
-// unrelated record is not: the sanitizer removes it and the client is left with
-// an empty answer.
-func answerHasRecords(msg, req *dns.Msg) bool {
-	if msg == nil || len(msg.Answer) == 0 || len(req.Question) != 1 {
+// deliverableRecord reports whether msg delivers a record the client asked
+// for: one the sanitizer keeps and the selector can use. It is stricter than a
+// record count — a CNAME-only or 0.0.0.0 answer for an A query delivers no
+// address — and looser than `answered`, which also refuses to settle on a
+// CNAME owner that carries other data even though the sanitizer keeps the rest
+// of that chain.
+func deliverableRecord(msg, req *dns.Msg) bool {
+	if msg == nil || msg.Rcode != dns.RcodeSuccess || msg.Truncated {
+		return false
+	}
+	if len(msg.Answer) == 0 || len(req.Question) != 1 {
 		return false
 	}
 	question := req.Question[0]
@@ -313,10 +323,30 @@ func answerHasRecords(msg, req *dns.Msg) bool {
 		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
 			continue
 		}
-		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
-			return true
+		switch record := rr.(type) {
+		case *dns.CNAME:
+			// A CNAME is the answer only when it was requested.
+			if question.Qtype == dns.TypeCNAME || question.Qtype == dns.TypeANY {
+				return true
+			}
+		case *dns.A:
+			// 0.0.0.0 is not a destination.
+			if record.A.IsUnspecified() {
+				continue
+			}
+			if question.Qtype == dns.TypeANY || question.Qtype == dns.TypeA {
+				return true
+			}
+		case *dns.RRSIG:
+			if question.Qtype == dns.TypeRRSIG {
+				return true
+			}
+		default:
+			if question.Qtype == dns.TypeANY {
+				return true
+			}
 		}
-		if question.Qtype == dns.TypeANY || hdr.Rrtype == question.Qtype {
+		if question.Qtype == dns.TypeANY && hdr.Rrtype != dns.TypeRRSIG {
 			return true
 		}
 	}
@@ -481,12 +511,12 @@ func replyRank(msg, req *dns.Msg) int {
 	// policy-rejected answer the selector would have used when the other group
 	// is unavailable.
 	//
-	// The test is `answerHasRecords`, not `answered`: a CNAME owner carrying
-	// other data cannot settle the race, but the sanitizer keeps the chain, so
-	// that reply is still closer to an answer than any negative. A NOERROR
-	// holding only an unrelated record is not, which is what keeps a junk reply
-	// from outranking a valid NXDOMAIN.
-	if answerHasRecords(msg, req) {
+	// A reply that delivers an address for this question outranks everything.
+	// `deliverableRecord` is the test, not a record count and not `answered`:
+	// it must be a record the sanitizer keeps and the selector can use, so a
+	// CNAME-only or 0.0.0.0 answer for an A query does not qualify while a
+	// CNAME owner carrying an extra record still does.
+	if deliverableRecord(msg, req) {
 		return 6
 	}
 	// A NOERROR with no matching record and no CNAME is not the same as NODATA:

@@ -1992,3 +1992,60 @@ func TestGroupUnrelatedRecordDoesNotOutrankNegative(t *testing.T) {
 		}
 	}
 }
+
+// The reply ranking decides which non-settling reply survives, so it must
+// distinguish what the client can actually use. A CNAME-only or 0.0.0.0 answer
+// to an A query delivers no address and must not tie with a mixed answer, and
+// an NXDOMAIN carrying a CNAME chain is still a negative — ranking it above
+// NODATA would tell the client a name does not exist when another peer said it
+// does.
+func TestReplyRankReflectsDeliverableRecords(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+
+	build := func(rcode int, answers ...string) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetReply(req)
+		m.Rcode = rcode
+		for _, text := range answers {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			m.Answer = append(m.Answer, rr)
+		}
+		return m
+	}
+
+	ranking := []struct {
+		name string
+		msg  *dns.Msg
+	}{
+		{"deliverable A", build(dns.RcodeSuccess, "test.com. 60 IN A 1.1.1.1")},
+		{"NODATA", build(dns.RcodeSuccess)},
+		{"NXDOMAIN", build(dns.RcodeNameError)},
+		{"SERVFAIL", build(dns.RcodeServerFailure)},
+	}
+	for i := 1; i < len(ranking); i++ {
+		hi, lo := ranking[i-1], ranking[i]
+		if replyRank(hi.msg, req) <= replyRank(lo.msg, req) {
+			t.Fatalf("%s (%d) must outrank %s (%d)",
+				hi.name, replyRank(hi.msg, req), lo.name, replyRank(lo.msg, req))
+		}
+	}
+
+	// An NXDOMAIN carrying a CNAME chain is still a negative: it must rank
+	// with a plain NXDOMAIN, below NODATA.
+	if got, want := replyRank(build(dns.RcodeNameError, "test.com. 60 IN CNAME gone.test."), req),
+		replyRank(build(dns.RcodeNameError), req); got != want {
+		t.Fatalf("NXDOMAIN with a CNAME ranked %d, want %d", got, want)
+	}
+
+	// A CNAME-only and a 0.0.0.0 answer deliver nothing for an A query, so
+	// neither may reach the top tier.
+	for _, rr := range []string{"test.com. 60 IN CNAME target.test.", "test.com. 60 IN A 0.0.0.0"} {
+		if got := replyRank(build(dns.RcodeSuccess, rr), req); got != 0 {
+			t.Fatalf("%q ranked %d; it delivers no address", rr, got)
+		}
+	}
+}
