@@ -4935,3 +4935,78 @@ func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 		}
 	})
 }
+
+// A deep wildcard expansion carries its proof at the wildcard owner, which is
+// not under the qname's direct parent. RFC 4035 §B.6's own example is
+// `a.z.w.example` proved by an NSEC at `x.y.w.example`, and NSEC3 puts the
+// proof at a hash in the zone apex. Guessing the zone as the qname's parent
+// therefore dropped the proof for every wildcard below the apex, and a
+// validating client resolved a legitimate answer as bogus.
+func TestSanitizeKeepsDeepWildcardProof(t *testing.T) {
+	tests := []struct {
+		name  string
+		qname string
+		sig   string
+		proof string
+	}{
+		{
+			name:  "NSEC at the wildcard owner, two labels below",
+			qname: "a.b.wildcard.nsec.dnssec.works.",
+			sig:   "a.b.wildcard.nsec.dnssec.works. 60 IN RRSIG TXT 8 2 60 20300101000000 20200101000000 1 wildcard.nsec.dnssec.works. AAAA",
+			proof: "*.wildcard.nsec.dnssec.works. 60 IN NSEC next.wildcard.nsec.dnssec.works. A",
+		},
+		{
+			name:  "NSEC3 at a hash in the zone apex",
+			qname: "a.b.wildcard.nsec3.dnssec.works.",
+			sig:   "a.b.wildcard.nsec3.dnssec.works. 60 IN RRSIG TXT 8 2 60 20300101000000 20200101000000 1 wildcard.nsec3.dnssec.works. AAAA",
+			proof: "7k1f.wildcard.nsec3.dnssec.works. 60 IN NSEC3 1 0 0 - 7K1F A",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion(tc.qname, dns.TypeTXT)
+			msg.Response = true
+			txt, err := dns.NewRR(tc.qname + ` 60 IN TXT "x"`)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			sig, err := dns.NewRR(tc.sig)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.sig, err)
+			}
+			proof, err := dns.NewRR(tc.proof)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.proof, err)
+			}
+			msg.Answer = []dns.RR{txt, sig}
+			msg.Ns = []dns.RR{proof}
+
+			out := sanitizePassthroughAnswer(msg, dns.Question{Name: tc.qname, Qtype: dns.TypeTXT, Qclass: dns.ClassINET})
+			var kept bool
+			for _, rr := range out.Ns {
+				if rr.Header().Rrtype == dns.TypeNSEC || rr.Header().Rrtype == dns.TypeNSEC3 {
+					kept = true
+				}
+			}
+			if !kept {
+				t.Fatalf("the wildcard proof was dropped: %v", out.Ns)
+			}
+		})
+	}
+
+	// A proof whose signer is not an ancestor of the qname must still be
+	// rejected: the SignerName anchor cannot widen the bailiwick.
+	msg := new(dns.Msg)
+	msg.SetQuestion("a.b.example.com.", dns.TypeTXT)
+	msg.Response = true
+	txt, _ := dns.NewRR(`a.b.example.com. 60 IN TXT "x"`)
+	sig, _ := dns.NewRR("a.b.example.com. 60 IN RRSIG TXT 8 2 60 20300101000000 20200101000000 1 evil.example. AAAA")
+	proof, _ := dns.NewRR("zzz.evil.example. 60 IN NSEC yyy.evil.example. A")
+	msg.Answer = []dns.RR{txt, sig}
+	msg.Ns = []dns.RR{proof}
+	out := sanitizePassthroughAnswer(msg, dns.Question{Name: "a.b.example.com.", Qtype: dns.TypeTXT, Qclass: dns.ClassINET})
+	if len(out.Ns) != 0 {
+		t.Fatalf("an out-of-bailiwick proof entered Authority: %v", out.Ns)
+	}
+}

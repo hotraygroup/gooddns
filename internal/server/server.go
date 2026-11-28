@@ -1070,24 +1070,42 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	// that is the zone that answered, and it is still bounded by `ancestors`,
 	// so a proof for an unrelated name cannot enter.
 	if zone == "" {
-		// The only sound inference from a proof alone: a wildcard answer's
-		// NSEC lives in the zone that answered, so its owner is a sibling of
-		// the qname and the zone is the qname's direct parent. Anything
-		// shallower — inferred from an owner one or more labels up — could be
-		// manufactured by the attacker along with a matching out-of-zone
-		// proof, since both records would then agree with each other.
-		if parent, ok := directParent(qname); ok && parent != "." {
-			for _, rr := range msg.Ns {
-				hdr := rr.Header()
-				if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
-					continue
+		// A wildcard-expanded positive answer carries its proof (NSEC/NSEC3)
+		// in Authority but normally has no SOA, so the zone derived above is
+		// empty. The most reliable anchor is the SignerName of an RRSIG in the
+		// Answer: it names the zone that actually signed the data, and RFC 4035
+		// puts the proof inside that zone. A deep wildcard expansion
+		// (`a.b.example.com` under `*.example.com`) has its proof at the
+		// wildcard owner, which is not under the qname's direct parent, so a
+		// parent-based guess cannot express the RFC's own shape.
+		//
+		// Fall back to the proof owner's parent only when no signature came
+		// with the answer — bounded by `ancestors`, so an unrelated proof
+		// still cannot enter.
+		for _, rr := range msg.Answer {
+			sig, isSig := rr.(*dns.RRSIG)
+			if !isSig || !classMatches(sig.Hdr.Class, qclass) {
+				continue
+			}
+			signer := strings.ToLower(dns.Fqdn(sig.SignerName))
+			if _, ok := ancestors[signer]; ok && len(signer) > len(zone) {
+				zone = signer
+			}
+		}
+		if zone == "" {
+			if parent, ok := directParent(qname); ok && parent != "." {
+				for _, rr := range msg.Ns {
+					hdr := rr.Header()
+					if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
+						continue
+					}
+					owner := strings.ToLower(hdr.Name)
+					if owner == qname || !withinZone(owner, parent) {
+						continue
+					}
+					zone = parent
+					break
 				}
-				owner := strings.ToLower(hdr.Name)
-				if owner == qname || !withinZone(owner, parent) {
-					continue
-				}
-				zone = parent
-				break
 			}
 		}
 	}
