@@ -35,7 +35,7 @@ go build -o gooddns ./cmd/gooddns
 | `server <ip[:port]> [-group cn\|foreign]` | 上游 DNS，可重复；未指定组时默认为 `foreign`；`cn` 与 `foreign` 都至少需要一个上游 |
 | `nftset cn #4:<family>#<table>#<set>` | 中国 IP 的 nftables 目标；可省略 |
 | `nftset foreign #4:<family>#<table>#<set>` | 非中国 IP 的 nftables 目标；可省略 |
-| `chnroute-file <path>` | 中国 IP 前缀本地文件；默认 `/var/lib/gooddns/china_ip.txt` |
+| `chnroute-file <path>` | 中国 IP 前缀本地文件；默认 `/var/lib/gooddns/china_ip.txt`。若使用符号链接，请直接配置真实文件：刷新会替换链接本身而非写入其目标 |
 | `chnroute-refresh <duration>` | APNIC 刷新周期；默认 `24h` |
 | `cache-size <n>` | 缓存条目上限；默认 `4096`，`0` 禁用缓存。单条应答超过 8 KiB 时不缓存（仍正常返回） |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限；默认 `600` 秒，`0` 禁用缓存 |
