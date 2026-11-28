@@ -5755,3 +5755,57 @@ func deliverableIn(msg *dns.Msg, question dns.Question) bool {
 	}
 	return false
 }
+
+// The two sanitizers are separate functions serving separate paths — the A
+// policy and passthrough — but for an A question they must agree on which
+// addresses survive. A difference between them is a reply the policy thinks it
+// can use but the client never sees, or the reverse.
+func TestTheSanitizersAgreeOnAddressQuestions(t *testing.T) {
+	q := dns.Question{Name: "t.test.", Qtype: dns.TypeA, Qclass: dns.ClassANY}
+	shapes := [][]string{
+		{"t.test. 60 IN A 1.1.1.1"},
+		{"t.test. 60 IN A 1.1.1.1", "t.test. 60 IN A 2.2.2.2"},
+		{"t.test. 60 IN CNAME a.test.", "a.test. 60 IN A 1.1.1.1"},
+		{"t.test. 60 IN CNAME a.test.", "t.test. 60 IN A 8.8.8.8", "a.test. 60 IN A 1.1.1.1"},
+		{"evil.test. 60 IN A 6.6.6.6"},
+		{"t.test. 60 IN CNAME a.test.", "a.test. 60 CH A 3.3.3.3"},
+		{"t.test. 60 CH A 4.4.4.4"},
+		{"t.test. 60 CH CNAME a.test.", "a.test. 60 IN A 5.5.5.5"},
+		{"t.test. 60 IN CNAME a.test.", "a.test. 60 CH CNAME b.test.", "b.test. 60 IN A 7.7.7.7"},
+		{"t.test. 60 IN CNAME t.test."},
+		{"t.test. 60 IN CNAME a.test.", "t.test. 60 IN CNAME b.test."},
+	}
+	for _, texts := range shapes {
+		build := func() *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetQuestion("t.test.", dns.TypeA)
+			msg.Question[0] = q
+			msg.Response = true
+			for _, text := range texts {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			return msg
+		}
+		addresses := func(msg *dns.Msg) string {
+			if msg == nil {
+				return "<nil>"
+			}
+			var out []string
+			for _, rr := range msg.Answer {
+				if a, ok := rr.(*dns.A); ok {
+					out = append(out, fmt.Sprintf("%s/%d", a.A, a.Hdr.Class))
+				}
+			}
+			return strings.Join(out, ",")
+		}
+		pass := addresses(sanitizePassthroughAnswer(build(), q))
+		aresp := addresses(sanitizeAResponse(build(), q))
+		if pass != aresp {
+			t.Errorf("%v: passthrough kept %q, A sanitizer kept %q", texts, pass, aresp)
+		}
+	}
+}
