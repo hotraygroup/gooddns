@@ -372,3 +372,126 @@ func requestFor(name string, qtype uint16) *dns.Msg {
 	msg.SetQuestion(name, qtype)
 	return msg
 }
+
+// Within one group, addresses race. A reply that carries no answer must not
+// cancel a peer that is still working: one stale negative entry or one
+// empty NOERROR would otherwise override a healthy upstream and change the
+// routing decision the selector makes from it.
+func TestGroupNegativeDoesNotCancelAnsweringPeer(t *testing.T) {
+	fastNegative := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		_ = w.WriteMsg(m)
+	})
+	slowAnswer := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("china.test. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{fastNegative, slowAnswer}, 2*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("china.test.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("rcode=%d answers=%d, want the peer's answer: a negative reply must not cancel a peer", resp.Rcode, len(resp.Answer))
+	}
+}
+
+// An empty NOERROR (NODATA) behaves the same way.
+func TestGroupNODATADoesNotCancelAnsweringPeer(t *testing.T) {
+	fastNODATA := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		_ = w.WriteMsg(m)
+	})
+	slowAnswer := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("china.test. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{fastNODATA, slowAnswer}, 2*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("china.test.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("answers=%d, want the peer's answer: NODATA must not cancel a peer", len(resp.Answer))
+	}
+}
+
+// The fast answer must still win when both sides answer: waiting for the peer
+// is not allowed to cost latency in the normal case.
+func TestGroupPositiveStillReturnsImmediately(t *testing.T) {
+	fast := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("x.test. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	slow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(2 * time.Second)
+	})
+	g := NewGroup([]string{fast, slow}, 5*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("x.test.", dns.TypeA)
+	start := time.Now()
+	if _, err := g.Query(context.Background(), req); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Query took %v; a positive answer must return without waiting for the slow peer", elapsed)
+	}
+}
+
+// The race must not add latency: a positive answer returns as soon as it
+// arrives, regardless of how slow the other addresses are.
+func TestGroupPositiveAnswerLatency(t *testing.T) {
+	fast := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("x.test. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	slow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(1500 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("x.test. 60 IN A 2.2.2.2")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{fast, slow}, 5*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("x.test.", dns.TypeA)
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	t.Logf("Query returned in %v", elapsed)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("Query took %v, want an immediate return once an answer arrives", elapsed)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("answers = %d, want 1", len(resp.Answer))
+	}
+}

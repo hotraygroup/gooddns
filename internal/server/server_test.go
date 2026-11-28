@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -2850,5 +2851,120 @@ func TestDropIPv6KeepsRRSIGOfUnmodifiedHTTPS(t *testing.T) {
 	}
 	if !cleanSig {
 		t.Error("the signature of an untouched RRset was dropped")
+	}
+}
+
+// A query for RRSIG records must return them. The signature RRset is the
+// answer, so pairing it against a covered RRset that was never requested would
+// drop the whole reply.
+func TestSanitizeKeepsAnswerForRRSIGQuery(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeRRSIG)
+	for _, text := range []string{
+		"test.com. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 1 test.com. AAAA",
+		"test.com. 300 IN RRSIG MX 8 2 300 20300101000000 20200101000000 1 test.com. AAAA",
+	} {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("parse %q: %v", text, err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+	}
+	out := sanitizePassthroughAnswer(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeRRSIG, Qclass: dns.ClassINET})
+	if len(out.Answer) != 2 {
+		t.Fatalf("answers = %d, want both signatures: %v", len(out.Answer), out.Answer)
+	}
+}
+
+// IsChinaAddr must classify an IPv4-mapped address the same way IsChina does.
+func TestIsChinaAddrUnmapsIPv4Mapped(t *testing.T) {
+	set, err := chnroute.ParseAPNIC(strings.NewReader("apnic|CN|ipv4|1.0.1.0|256|20110414|allocated\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	mapped := net.ParseIP("::ffff:1.0.1.5")
+	addr := netip.MustParseAddr("::ffff:1.0.1.5")
+	if got, want := set.IsChina(mapped), set.IsChinaAddr(addr); got != want {
+		t.Fatalf("IsChina(%v) = %v but IsChinaAddr(%v) = %v", mapped, got, addr, want)
+	}
+	if !set.IsChinaAddr(addr) {
+		t.Fatal("an IPv4-mapped Chinese address was not classified as Chinese")
+	}
+}
+
+// gooddns is a recursive forwarder: it advertises RA and answers from
+// upstream recursion. Forwarding the client's RD=0 would invite a referral the
+// sanitizer must then discard (only SOA/NSEC survive in Authority), leaving an
+// empty NOERROR. Ask the upstream to recurse regardless of what the client set.
+func TestUpstreamQueryAlwaysRequestsRecursion(t *testing.T) {
+	var sawRD atomic.Bool
+	handler := func(req *dns.Msg) *dns.Msg {
+		sawRD.Store(req.RecursionDesired)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		a, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{a}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	s := testServer(t, cn, foreign, false)
+
+	req := request(dns.TypeA)
+	req.RecursionDesired = false
+	s.Handle(req)
+	if !sawRD.Load() {
+		t.Fatal("the outbound query kept the client's RD=0")
+	}
+}
+
+// The passthrough path races the two groups like the A path does. A truncated
+// answer must lose to a complete one there too: it may be missing records, and
+// a client retrying over TCP can hit the same truncating upstream again.
+func TestPassthroughTruncatedLosesToComplete(t *testing.T) {
+	truncating := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Truncated = true
+		rr, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::dead")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	complete := func(req *dns.Msg) *dns.Msg {
+		time.Sleep(20 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, truncating)
+	foreign, _ := fakeGroupHandler(t, complete)
+	s := testServer(t, cn, foreign, false)
+
+	resp := s.Handle(request(dns.TypeAAAA))
+	if resp.Truncated {
+		t.Fatalf("a truncated passthrough answer beat a complete one: %v", resp.Answer)
+	}
+}
+
+// With nothing complete available, truncation is still forwarded so the client
+// can retry over TCP.
+func TestPassthroughKeepsTruncationWhenNothingComplete(t *testing.T) {
+	truncating := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Truncated = true
+		rr, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::dead")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, truncating)
+	foreign, _ := fakeGroupHandler(t, truncating)
+	s := testServer(t, cn, foreign, false)
+
+	resp := s.Handle(request(dns.TypeAAAA))
+	if !resp.Truncated {
+		t.Fatalf("TC bit lost when every upstream was truncated: %v", resp.Answer)
 	}
 }

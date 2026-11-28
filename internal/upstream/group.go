@@ -88,14 +88,20 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 				errs = append(errs, r.err)
 				continue
 			}
-			if usableResponse(r.msg) {
+			// A reply carrying an answer settles the race: no peer can do
+			// better, so cancel the rest and return without waiting out the
+			// full budget.
+			if answered(r.msg) {
 				cancel()
 				return r.msg, nil
 			}
-			// Keep a protocol-level negative (REFUSED, FORMERR, ...) so a
-			// resolver that refuses everything is reported as REFUSED rather
-			// than converted into SERVFAIL. A real SERVFAIL ranks lower.
-			if fallbackRank(r.msg) > fallbackRank(fallback) {
+			// A negative or empty reply is a valid result but not the best one.
+			// Keep it and let the other addresses finish: one stale negative
+			// cache entry, or one empty NOERROR, must not override a peer that
+			// is about to deliver the real answer. Ranking so a better negative
+			// replaces a worse one (NOERROR/NXDOMAIN over REFUSED over
+			// SERVFAIL) decides what is returned if nobody answers.
+			if replyRank(r.msg) > replyRank(fallback) {
 				fallback = r.msg
 			}
 		}
@@ -106,14 +112,32 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	return nil, errors.Join(errs...)
 }
 
-func fallbackRank(msg *dns.Msg) int {
+// answered reports whether msg settles the race: it is a usable response that
+// actually carries records. A truncated message does not settle it — the
+// answer may be missing precisely what the policy has to inspect.
+func answered(msg *dns.Msg) bool {
+	return usableResponse(msg) && !msg.Truncated && len(msg.Answer) > 0
+}
+
+// replyRank orders non-settling replies so the best one is kept while the
+// remaining addresses finish. A successful negative (NXDOMAIN or NODATA) beats
+// a truncated message, which beats a protocol failure: each is a more specific
+// statement about the name than the one below it.
+func replyRank(msg *dns.Msg) int {
 	if msg == nil {
 		return -1
 	}
-	if msg.Rcode == dns.RcodeServerFailure {
+	switch msg.Rcode {
+	case dns.RcodeSuccess, dns.RcodeNameError:
+		if msg.Truncated {
+			return 1
+		}
+		return 2
+	case dns.RcodeServerFailure:
 		return 0
+	default:
+		return 1
 	}
-	return 1
 }
 
 // usableResponse rejects protocol-level failures so a broken or hostile

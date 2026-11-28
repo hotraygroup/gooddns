@@ -126,6 +126,12 @@ func countOPT(records []dns.RR) int {
 // bit, ECS). A request without EDNS0 stays without one.
 func upstreamRequest(req *dns.Msg) *dns.Msg {
 	out := req.Copy()
+	// gooddns is a recursive forwarder: it advertises RA and answers from
+	// upstream recursion. A client's RD=0 would ask the upstream for a
+	// referral, and the sanitizer keeps only SOA/NSEC in Authority, so the
+	// delegation would be discarded and the client would receive an empty
+	// NOERROR it cannot act on.
+	out.RecursionDesired = true
 	if opt := out.IsEdns0(); opt != nil {
 		// Only the advertised buffer size changes. Everything else in the OPT
 		// — DO bit, ECS, COOKIE, DAU/DHU/N3U — is left exactly as the client
@@ -225,6 +231,12 @@ func passthroughScore(msg *dns.Msg, question dns.Question) int {
 	if msg.Rcode != dns.RcodeSuccess || len(msg.Answer) == 0 {
 		return 1
 	}
+	// A truncated answer may be missing records, so it never outranks a
+	// complete one. It still scores above a failure: if every upstream is
+	// truncated, forwarding TC lets the client retry over TCP.
+	if msg.Truncated {
+		return 1
+	}
 	for _, rr := range msg.Answer {
 		if rr.Header().Class != question.Qclass {
 			continue
@@ -288,7 +300,11 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 		case *dns.RRSIG:
 			// Admitted in the second pass, where the RRsets that survived are
 			// known. Keeping them here would let a signature outlive the data
-			// it covers.
+			// it covers. The exception is a query that asked for RRSIGs: then
+			// the signature is the requested data and pass one keeps it.
+			if question.Qtype == dns.TypeRRSIG {
+				filtered = append(filtered, rr)
+			}
 			continue
 		}
 		if msg.Rcode != dns.RcodeSuccess {
@@ -311,7 +327,7 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 	} else {
 		allowedTypes[question.Qtype] = struct{}{}
 	}
-	filtered = keepPairedRRSIGs(msg.Answer, filtered, question.Qclass, allowedTypes)
+	filtered = keepPairedRRSIGs(msg.Answer, filtered, question.Qclass, question.Qtype, allowedTypes)
 	msg.Answer = filtered
 	sanitizeExtraSections(msg, question.Qclass, qname, chain)
 	return msg
@@ -327,9 +343,15 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 // reasons an RRset can disappear leaked an orphan for the reason nobody thought
 // of: a missing RRset, a class mismatch, a CNAME owner, a non-success RCODE.
 //
+
 // allowedTypes bounds what a signature may cover here; DNSKEY/DS signatures
 // belong in the authority section, which sanitizeExtraSections handles.
-func keepPairedRRSIGs(answer, kept []dns.RR, qclass uint16, allowedTypes map[uint16]struct{}) []dns.RR {
+//
+// qtype matters for one case: when the client asked for RRSIG records, the
+// signature RRset *is* the answer. Pairing it against a covered RRset that was
+// never requested would drop the whole answer, so those signatures are admitted
+// on their own.
+func keepPairedRRSIGs(answer, kept []dns.RR, qclass, qtype uint16, allowedTypes map[uint16]struct{}) []dns.RR {
 	present := make(map[rrKey]struct{}, len(kept))
 	for _, rr := range kept {
 		present[rrKey{strings.ToLower(rr.Header().Name), rr.Header().Rrtype}] = struct{}{}
@@ -339,10 +361,16 @@ func keepPairedRRSIGs(answer, kept []dns.RR, qclass uint16, allowedTypes map[uin
 		if !isSig || sig.Hdr.Class != qclass {
 			continue
 		}
+		owner := strings.ToLower(sig.Hdr.Name)
+		if qtype == dns.TypeRRSIG {
+			// Pass one already kept the requested signature RRset; adding it
+			// again here would duplicate every record.
+			continue
+		}
 		if _, ok := allowedTypes[sig.TypeCovered]; !ok {
 			continue
 		}
-		if _, covered := present[rrKey{strings.ToLower(sig.Hdr.Name), sig.TypeCovered}]; covered {
+		if _, covered := present[rrKey{owner, sig.TypeCovered}]; covered {
 			kept = append(kept, rr)
 		}
 	}
@@ -687,7 +715,7 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 	// Signatures live only where their RRset does, at every RCODE: an NXDOMAIN
 	// answer still carries the signed CNAME chain that proves the name was
 	// rewritten before it was found missing.
-	filtered = keepPairedRRSIGs(msg.Answer, filtered, question.Qclass,
+	filtered = keepPairedRRSIGs(msg.Answer, filtered, question.Qclass, question.Qtype,
 		map[uint16]struct{}{dns.TypeA: {}, dns.TypeCNAME: {}})
 	msg.Answer = filtered
 	sanitizeExtraSections(msg, question.Qclass, qname, chain)

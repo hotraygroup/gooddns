@@ -150,9 +150,15 @@ func loadChina(cfg *config.Config) (*chnroute.Set, error) {
 		return nil, fmt.Errorf("load China IP ranges from disk (%v) and APNIC (%w)", loadErr, fetchErr)
 	}
 	if err := china.WriteFile(cfg.ChnrouteFile); err != nil {
-		return nil, fmt.Errorf("write China IP ranges to %s: %w", cfg.ChnrouteFile, err)
+		// The table is valid in memory, which is all the resolver needs.
+		// A read-only /var/lib is a normal container setup; refusing to start
+		// over a persistence failure would take the service down for a cache
+		// miss. refreshChina retries the write on the next tick.
+		slog.Warn("could not persist China IP ranges; continuing with the in-memory table",
+			"path", cfg.ChnrouteFile, "error", err)
+	} else {
+		slog.Info("loaded China IP ranges from APNIC", "prefixes", china.Len(), "path", cfg.ChnrouteFile)
 	}
-	slog.Info("loaded China IP ranges from APNIC", "prefixes", china.Len(), "path", cfg.ChnrouteFile)
 	return china, nil
 }
 

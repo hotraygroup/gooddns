@@ -39,13 +39,29 @@ func ARecords(msg *dns.Msg) []net.IP {
 // it is treated like a failed group rather than a candidate.
 func truncated(msg *dns.Msg) bool { return msg != nil && msg.Truncated }
 
+// responded reports whether the group delivered an answer about the name:
+// NOERROR (with or without records) or NXDOMAIN. A protocol failure — SERVFAIL,
+// REFUSED, FORMERR — describes this moment's trouble, not the name, so it is
+// not a response the policy can rely on.
+func responded(msg *dns.Msg) bool {
+	if msg == nil {
+		return false
+	}
+	switch msg.Rcode {
+	case dns.RcodeSuccess, dns.RcodeNameError:
+		return true
+	default:
+		return false
+	}
+}
+
 func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
-	// A truncated answer must lose to a complete one. But a complete answer is
-	// the only thing worth losing to: when the other group failed outright, or
-	// is truncated too, forwarding TC=1 is the honest reply — the client
-	// retries over TCP, while dropping the only answer available turns a
-	// resolvable name into SERVFAIL.
-	complete := func(m *dns.Msg) bool { return m != nil && !m.Truncated }
+	// A truncated answer must lose to a complete one. "Complete" means the
+	// group actually answered the question — a SERVFAIL or REFUSED is this
+	// moment's failure, not a better answer, and must not demote a truncated
+	// reply that at least carries records. When nothing complete exists,
+	// forwarding TC=1 is the honest reply: the client retries over TCP.
+	complete := func(m *dns.Msg) bool { return m != nil && !m.Truncated && responded(m) }
 	switch {
 	case truncated(cn) && complete(foreign):
 		cn = nil
@@ -68,7 +84,17 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 	case len(foreignIPs) > 0:
 		choice.Response = foreign
 		choice.Source = SourceForeign
+	case len(cnIPs) > 0 && responded(foreign):
+		// The cn group answered, but not with Chinese-only addresses, and the
+		// foreign group answered too (positively, NXDOMAIN or NODATA). Its
+		// reply is the more specific statement about this name; adopting cn's
+		// mixed answer would hand the client foreign addresses and write them
+		// into the foreign nftables set, which the all-China rule exists to
+		// prevent. Prefer the foreign reply.
+		choice.Response = foreign
+		choice.Source = SourceForeign
 	case len(cnIPs) > 0:
+		// Foreign produced nothing usable. Some answer beats none.
 		choice.Response = cn
 		choice.Source = SourceCN
 	default:

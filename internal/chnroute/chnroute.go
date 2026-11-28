@@ -17,10 +17,19 @@ import (
 
 type Set struct{ s *netipx.IPSet }
 
-func (s *Set) IsChinaAddr(a netip.Addr) bool { return a.IsValid() && s.s.Contains(a) }
+// IsChinaAddr reports whether a is inside the China table. IPv4-mapped IPv6
+// addresses are unmapped first: the table is IPv4-only, so ::ffff:1.2.3.4 must
+// classify the same as 1.2.3.4 rather than falling outside every prefix.
+func (s *Set) IsChinaAddr(a netip.Addr) bool {
+	if !a.IsValid() {
+		return false
+	}
+	return s.s.Contains(a.Unmap())
+}
+
 func (s *Set) IsChina(ip net.IP) bool {
 	a, ok := netip.AddrFromSlice(ip)
-	return ok && s.IsChinaAddr(a.Unmap())
+	return ok && s.IsChinaAddr(a)
 }
 func (s *Set) Prefixes() []netip.Prefix { return s.s.Prefixes() }
 func (s *Set) Len() int                 { return len(s.Prefixes()) }

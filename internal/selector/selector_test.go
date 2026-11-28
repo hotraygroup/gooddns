@@ -444,3 +444,72 @@ func TestSelectPolicyMatchesStatedRules(t *testing.T) {
 		})
 	}
 }
+
+// "Use the cn answer only if ALL its IPs are Chinese" is the rule that keeps a
+// geo-split answer out of the foreign routing set. A successful negative from
+// the foreign group does not make a mixed cn answer acceptable: preferring it
+// would hand the client foreign addresses and write them into the foreign
+// nftables set, which is exactly what the rule exists to prevent.
+func TestSelectRejectsMixedCNEvenWhenForeignAnswered(t *testing.T) {
+	mixedCN := msgWithA("1.1.1.1", "8.8.8.8")
+	nxdomain := func() *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion("example.com.", dns.TypeA)
+		m.Rcode = dns.RcodeNameError
+		return m
+	}
+	nodata := func() *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion("example.com.", dns.TypeA)
+		return m
+	}
+	tests := []struct {
+		name    string
+		foreign *dns.Msg
+	}{
+		{"foreign NXDOMAIN", nxdomain()},
+		{"foreign NODATA", nodata()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			choice := Select(mixedCN, tc.foreign, testChinaSet(t))
+			if choice.Response == nil {
+				return // SERVFAIL is a defensible outcome here
+			}
+			if choice.Source == SourceCN && len(ARecords(choice.Response)) > 0 {
+				t.Fatalf("a mixed cn answer (one IP is not Chinese) was selected: %v", ARecords(choice.Response))
+			}
+		})
+	}
+}
+
+// When the foreign group produced nothing at all, the cn answer is all there
+// is: the fallback rule still applies, mixed or not.
+func TestSelectUsesMixedCNWhenForeignFailedEntirely(t *testing.T) {
+	mixedCN := msgWithA("1.1.1.1", "8.8.8.8")
+	choice := Select(mixedCN, nil, testChinaSet(t))
+	if choice.Response == nil || choice.Source != SourceCN {
+		t.Fatalf("source = %s, want the only answer available", choice.Source)
+	}
+}
+
+// A failure reply must not demote a truncated answer that at least carries
+// records: SERVFAIL says nothing about the name, TC=1 says "ask me over TCP".
+func TestSelectFailureDoesNotDemoteTruncated(t *testing.T) {
+	truncatedCN := msgWithA("1.1.1.1")
+	truncatedCN.Truncated = true
+	for _, rcode := range []int{dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeFormatError} {
+		foreign := new(dns.Msg)
+		foreign.SetQuestion("example.com.", dns.TypeA)
+		foreign.Response = true
+		foreign.Rcode = rcode
+
+		choice := Select(truncatedCN, foreign, testChinaSet(t))
+		if choice.Response == nil {
+			t.Fatalf("%s: no response selected", dns.RcodeToString[rcode])
+		}
+		if choice.Response.Rcode == rcode && !choice.Response.Truncated {
+			t.Fatalf("%s demoted the truncated answer; the client should be told to retry over TCP", dns.RcodeToString[rcode])
+		}
+	}
+}
