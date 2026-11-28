@@ -200,8 +200,14 @@ func survivesIPv6Filter(msg *dns.Msg, question dns.Question) bool {
 	if msg == nil {
 		return false
 	}
-	// The filter only rewrites a positive answer; a negative or truncated
-	// reply passes through unchanged and is final as it stands.
+	// A negative reply passes through unchanged and is final as it stands.
+	//
+	// A truncated reply counts as surviving even though the filter does still
+	// remove its AAAA records: TC is the whole message. The client is told to
+	// retry over TCP, and the TCP answer is filtered and served in full, so
+	// nothing is lost that truncation had not already lost. Ranking it by what
+	// the filter leaves would make a truncated reply unselectable, and the
+	// client would get SERVFAIL instead of the retry instruction.
 	if msg.Rcode != dns.RcodeSuccess || msg.Truncated {
 		return true
 	}
