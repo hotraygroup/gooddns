@@ -2438,3 +2438,106 @@ func TestRankingTiesAreInterchangeable(t *testing.T) {
 		}
 	})
 }
+
+// The delivery differential: for every reply shape, either the fast peer's
+// reply is a legitimate statement about the name and wins within the grace, or
+// it is not and the healthy peer at 1.2 s must win. This is the invariant the
+// classify refactor exists to hold, so it is asserted end to end rather than
+// against `classify`'s own verdict — a bug in `classify` cannot hide here.
+func TestDeliveryDifferential(t *testing.T) {
+	type shape struct {
+		name    string
+		answers []string
+		rcode   int
+		trunc   bool
+		// legitimate: the reply says something about the name, so it may win.
+		legitimate bool
+	}
+
+	shapes := []shape{
+		// Legitimate statements: a client can act on them.
+		{name: "NODATA", legitimate: true},
+		{name: "NXDOMAIN", rcode: dns.RcodeNameError, legitimate: true},
+		{name: "NXDOMAIN with a chain", rcode: dns.RcodeNameError, legitimate: true,
+			answers: []string{"t.test. 60 IN CNAME gone.test."}},
+		// A truncated reply is not a statement about the name: TC tells the
+		// client to retry over TCP, and `queryOne` already did that inside the
+		// group. If an upstream still answers TC after the retry, a peer with a
+		// complete answer is worth waiting for.
+		{name: "truncated", trunc: true},
+		{name: "CNAME-only chain", legitimate: true,
+			answers: []string{"t.test. 60 IN CNAME a.test."}},
+
+		// Everything else delivers nothing the client asked for.
+		{name: "REFUSED", rcode: dns.RcodeRefused},
+		{name: "SERVFAIL", rcode: dns.RcodeServerFailure},
+		{name: "NOTIMP", rcode: dns.RcodeNotImplemented},
+		{name: "FORMERR", rcode: dns.RcodeFormatError},
+		{name: "BADVERS", rcode: dns.RcodeBadVers},
+		{name: "0.0.0.0 only", answers: []string{"t.test. 60 IN A 0.0.0.0"}},
+		{name: "unrelated owner", answers: []string{"evil.test. 60 IN A 1.1.1.1"}},
+		{name: "wrong type", answers: []string{`t.test. 60 IN TXT "x"`}},
+		{name: "signature only", answers: []string{
+			"t.test. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 t.test. AAAA",
+		}},
+		{name: "unrelated CNAME chain", answers: []string{"junk.test. 60 IN CNAME elsewhere.test."}},
+		{name: "conflicting CNAMEs", answers: []string{
+			"t.test. 60 IN CNAME a.test.",
+			"t.test. 60 IN CNAME b.test.",
+		}},
+		{name: "CNAME loop", answers: []string{
+			"t.test. 60 IN CNAME loop.test.",
+			"loop.test. 60 IN CNAME t.test.",
+		}},
+		{name: "A at a CNAME owner", answers: []string{
+			"t.test. 60 IN CNAME target.test.",
+			"t.test. 60 IN A 8.8.8.8",
+		}},
+	}
+
+	for _, sh := range shapes {
+		t.Run(sh.name, func(t *testing.T) {
+			fast := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				m.Rcode = sh.rcode
+				m.Truncated = sh.trunc
+				for _, text := range sh.answers {
+					rr, err := dns.NewRR(text)
+					if err != nil {
+						t.Errorf("parse %q: %v", text, err)
+						return
+					}
+					m.Answer = append(m.Answer, rr)
+				}
+				_ = w.WriteMsg(m)
+			})
+			healthy := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				time.Sleep(1200 * time.Millisecond)
+				m := new(dns.Msg)
+				m.SetReply(r)
+				rr, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+				m.Answer = []dns.RR{rr}
+				_ = w.WriteMsg(m)
+			})
+			g := NewGroup([]string{fast, healthy}, 2*time.Second)
+
+			req := new(dns.Msg)
+			req.SetQuestion("t.test.", dns.TypeA)
+			start := time.Now()
+			resp, err := g.Query(context.Background(), req)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+
+			gotHealthy := len(ARecordsIn(resp)) == 1 && ARecordsIn(resp)[0].A.String() == "1.1.1.1"
+			switch {
+			case sh.legitimate && gotHealthy:
+				t.Fatalf("%s is a legitimate statement but the healthy peer won after %v", sh.name, elapsed.Round(time.Millisecond))
+			case !sh.legitimate && !gotHealthy:
+				t.Fatalf("%s delivers nothing but won after %v: %v", sh.name, elapsed.Round(time.Millisecond), resp.Answer)
+			}
+		})
+	}
+}
