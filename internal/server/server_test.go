@@ -5226,3 +5226,81 @@ func TestDropIPv6PredicateJudgesTheSanitizedReply(t *testing.T) {
 		t.Fatalf("an erased reply won because a dropped record looked survivable: %v", resp.Answer)
 	}
 }
+
+// queryBoth stops as soon as the cn group answers and cnDecisive says yes,
+// without waiting for foreign. That shortcut is only sound if the foreign reply
+// cannot change what selector.Select returns. The claim is checkable, so it is
+// checked here rather than argued for in a comment: for every cn/foreign shape
+// pair, answerIsAllChina(cn) must imply Select picks the cn reply.
+//
+// It holds because answerIsAllChina requires at least one usable address and
+// all of them Chinese, which makes Select's first branch (allChina) true. A
+// truncated reply fails the predicate first, so the truncation swap at the top
+// of Select cannot reach this case.
+func TestEarlyExitAgreesWithFullSelection(t *testing.T) {
+	china := chinaSet(t)
+	type shape struct {
+		name      string
+		answer    []string
+		rcode     int
+		ns        []string
+		truncated bool
+	}
+	shapes := []shape{
+		{"all china", []string{"test.com. 60 IN A 1.1.1.1"}, 0, nil, false},
+		{"china with an unspecified address", []string{"test.com. 60 IN A 1.1.1.1", "test.com. 60 IN A 0.0.0.0"}, 0, nil, false},
+		{"mixed", []string{"test.com. 60 IN A 1.1.1.1", "test.com. 60 IN A 8.8.8.8"}, 0, nil, false},
+		{"all foreign", []string{"test.com. 60 IN A 8.8.8.8"}, 0, nil, false},
+		{"NODATA", nil, 0, []string{"test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60"}, false},
+		{"NXDOMAIN", nil, dns.RcodeNameError, []string{"test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60"}, false},
+		{"CNAME only", []string{"test.com. 60 IN CNAME a.test."}, 0, nil, false},
+		{"truncated", []string{"test.com. 60 IN A 1.1.1.1"}, 0, nil, true},
+		{"SERVFAIL", nil, dns.RcodeServerFailure, nil, false},
+	}
+	build := func(sh shape) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion("test.com.", dns.TypeA)
+		msg.Response = true
+		if sh.rcode != 0 {
+			msg.Rcode = sh.rcode
+		}
+		msg.Truncated = sh.truncated
+		for _, text := range sh.answer {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("%s: parse %q: %v", sh.name, text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		for _, text := range sh.ns {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("%s: parse %q: %v", sh.name, text, err)
+			}
+			msg.Ns = append(msg.Ns, rr)
+		}
+		return msg
+	}
+	q := dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	checked := 0
+	for _, cnShape := range shapes {
+		rawCN := build(cnShape)
+		if !answerIsAllChina(rawCN, china) {
+			continue
+		}
+		for _, foreignShape := range shapes {
+			cn := sanitizeAResponse(build(cnShape), q)
+			foreign := sanitizeAResponse(build(foreignShape), q)
+			choice := selector.Select(cn, foreign, china)
+			if choice.Source != selector.SourceCN || choice.Response != cn {
+				t.Fatalf("answerIsAllChina(cn=%s) held, so the early exit serves cn, "+
+					"but Select(cn=%s, foreign=%s) chose %v",
+					cnShape.name, cnShape.name, foreignShape.name, choice.Source)
+			}
+			checked++
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no shape satisfied answerIsAllChina; the test proves nothing")
+	}
+}
