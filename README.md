@@ -40,7 +40,7 @@ go build -o gooddns ./cmd/gooddns
 | `cache-size <n>` | 缓存条目上限；默认 `4096`，`0` 禁用缓存，最大 `1048576`。单条应答超过 8 KiB 时不缓存（仍正常返回） |
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限；默认 `600` 秒，`0` 禁用缓存。同时作为返回给客户端的 TTL 上限，避免客户端缓存时间超过本进程允许的时限 |
 | `upstream-timeout <duration>` | 单个上游的总预算（含 UDP 尝试与 TCP 重试）；默认 `2s`，最小 `2ns` |
-| `max-inflight <n>` | 同时向**上游**发起的查询上限；默认 `256`，最大 `1048576`。命中缓存的查询不占用配额；达到上限后新的上游查询直接返回 SERVFAIL |
+| `max-inflight <n>` | 同时处理的**客户端查询**上限；默认 `256`，最大 `1048576`。一个配额代表一次需要转发上游的查询（它会向两个组各发起一次，组内再按上游数并发）；命中缓存的查询不占用配额；达到上限后新查询直接返回 SERVFAIL |
 | `drop-ipv6 <yes\|no>` | 是否移除 IPv6 端点；默认 `no`。启用后对 ANY 应答的 AAAA 和 HTTPS/SVCB 的 `ipv6hint` 同样生效 |
 | `log-level <debug\|info\|warn\|error>` | 日志级别；默认 `info` |
 
