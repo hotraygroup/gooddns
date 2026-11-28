@@ -303,27 +303,38 @@ func classify(msg, req *dns.Msg) kind {
 	if carriesDeliverableRecord(msg, question, qname) {
 		return kindDeliverable
 	}
-	// A reply whose only records are CNAMEs is the NODATA of the requested
-	// type: the chain is real, the name exists, the record does not. It is a
-	// statement about the name, so it ranks with NODATA rather than garbage.
-	if onlyCNAMEsAndSignatures(msg) {
+	// A reply whose only records are CNAMEs *of the queried name's chain* is
+	// the NODATA of the requested type: the chain is real, the name exists,
+	// the record does not. It is a statement about the name, so it ranks with
+	// NODATA. A CNAME or signature for some other owner, or in another class,
+	// is data the sanitizer drops — that is garbage, and ranking it as NODATA
+	// would let it beat a genuine NODATA and open the grace.
+	if chainOnlyAnswer(msg, question, qname) {
 		return kindNODATA
 	}
 	return kindGarbage
 }
 
-// onlyCNAMEsAndSignatures reports whether the answer carries no data record —
-// nothing but CNAMEs, signatures, and the records they describe. Such a reply
-// is a NODATA answer for whatever type was asked for.
-func onlyCNAMEsAndSignatures(msg *dns.Msg) bool {
+// chainOnlyAnswer reports whether every record in the answer describes the
+// queried name's CNAME chain — the qname, a name it reaches, and signatures
+// over those — with nothing else left over.
+func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
+	owners := answeringOwners(msg, qname, question.Qclass)
 	for _, rr := range msg.Answer {
+		hdr := rr.Header()
+		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
+			return false
+		}
+		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
+			return false
+		}
 		switch rr.(type) {
 		case *dns.CNAME, *dns.RRSIG:
 		default:
 			return false
 		}
 	}
-	return true
+	return len(msg.Answer) > 0
 }
 
 // carriesDeliverableRecord reports whether the answer holds a record the client

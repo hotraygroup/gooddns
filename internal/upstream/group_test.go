@@ -2308,6 +2308,9 @@ func TestClassifyContract(t *testing.T) {
 		{"deliverable A", dns.RcodeSuccess, false, []string{"t.test. 60 IN A 1.1.1.1"}, kindDeliverable},
 		{"NODATA", dns.RcodeSuccess, false, nil, kindNODATA},
 		{"NODATA with a CNAME chain", dns.RcodeSuccess, false, []string{"t.test. 60 IN CNAME a.test."}, kindNODATA},
+		// A chain for a name the question never reaches is data the sanitizer
+		// drops, not a statement about the name.
+		{"garbage: unrelated CNAME chain", dns.RcodeSuccess, false, []string{"junk.test. 60 IN CNAME elsewhere.test."}, kindGarbage},
 		{"NXDOMAIN", dns.RcodeNameError, false, nil, kindNXDOMAIN},
 		{"NXDOMAIN with a CNAME chain", dns.RcodeNameError, false, []string{"t.test. 60 IN CNAME gone.test."}, kindNXDOMAIN},
 		{"NXDOMAIN carrying an A", dns.RcodeNameError, false, []string{"t.test. 60 IN A 1.1.1.1"}, kindNXDOMAIN},
