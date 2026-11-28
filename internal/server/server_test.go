@@ -142,8 +142,11 @@ func TestHandleSERVFAILWhenBothFail(t *testing.T) {
 }
 
 func TestHandleCachesAnswerAndSkipsFurtherUpstreamQueries(t *testing.T) {
-	cn, cnRequests := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
-	foreign, foreignRequests := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
+	// A mixed cn answer keeps both groups in play: an all-China one ends the
+	// race early and the foreign group is legitimately skipped (see
+	// TestAllChinaAnswerDoesNotWaitForForeignGroup).
+	cn, cnRequests := fakeGroup(t, "test.com. 60 IN A 1.1.1.1", "test.com. 60 IN A 8.8.8.8")
+	foreign, foreignRequests := fakeGroup(t, "test.com. 60 IN A 9.9.9.9")
 	s := testServer(t, cn, foreign, false)
 	first := s.Handle(request(dns.TypeA))
 	second := s.Handle(request(dns.TypeA))
@@ -4290,4 +4293,24 @@ func TestHandleRejectsDataInAdditional(t *testing.T) {
 			t.Fatalf("rcode = %d, want NOTIMP", resp.Rcode)
 		}
 	})
+}
+
+// QCLASS=ANY is a legal wildcard class (RFC 1035 §3.2.5). An upstream answers
+// it with ordinary IN records, so filtering strictly on class equality turned
+// a working answer into an empty NOERROR.
+func TestSanitizeAcceptsClassWildcard(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	msg.Question[0].Qclass = dns.ClassANY
+	msg.Response = true
+	rr, err := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	msg.Answer = []dns.RR{rr}
+
+	out := sanitizePassthroughAnswer(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeA, Qclass: dns.ClassANY})
+	if len(out.Answer) != 1 {
+		t.Fatalf("a QCLASS=ANY query lost its answer: %v", out.Answer)
+	}
 }

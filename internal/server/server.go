@@ -409,7 +409,7 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 	filtered := make([]dns.RR, 0, len(msg.Answer))
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
-		if hdr.Class != question.Qclass {
+		if !classMatches(hdr.Class, question.Qclass) {
 			continue
 		}
 		owner := strings.ToLower(hdr.Name)
@@ -492,7 +492,7 @@ func keepPairedRRSIGs(answer, kept []dns.RR, qclass, qtype uint16, allowedTypes 
 	}
 	for _, rr := range answer {
 		sig, isSig := rr.(*dns.RRSIG)
-		if !isSig || sig.Hdr.Class != qclass {
+		if !isSig || !classMatches(sig.Hdr.Class, qclass) {
 			continue
 		}
 		owner := strings.ToLower(sig.Hdr.Name)
@@ -511,13 +511,20 @@ func keepPairedRRSIGs(answer, kept []dns.RR, qclass, qtype uint16, allowedTypes 
 	return kept
 }
 
+// classMatches reports whether a record's class answers a query in qclass.
+// QCLASS=ANY (RFC 1035 §3.2.5) is a wildcard: an upstream answers it with
+// ordinary IN records, so strict equality would discard a working answer.
+func classMatches(recordClass, qclass uint16) bool {
+	return recordClass == qclass || qclass == dns.ClassANY
+}
+
 // cnameChain follows the CNAME records in answer from qname. ok is false when
 // the chain loops or when one owner declares conflicting targets.
 func cnameChain(answer []dns.RR, qname string, qclass uint16) (chain []string, owners map[string]string, ok bool) {
 	owners = make(map[string]string, len(answer))
 	for _, rr := range answer {
 		cname, isCNAME := rr.(*dns.CNAME)
-		if !isCNAME || cname.Hdr.Class != qclass {
+		if !isCNAME || !classMatches(cname.Hdr.Class, qclass) {
 			continue
 		}
 		owner, target := strings.ToLower(cname.Hdr.Name), strings.ToLower(cname.Target)
@@ -882,7 +889,7 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 	for _, rr := range msg.Answer {
 		switch record := rr.(type) {
 		case *dns.A:
-			if msg.Rcode != dns.RcodeSuccess || record.Hdr.Class != question.Qclass {
+			if msg.Rcode != dns.RcodeSuccess || !classMatches(record.Hdr.Class, question.Qclass) {
 				continue
 			}
 			owner := strings.ToLower(record.Hdr.Name)
@@ -895,7 +902,7 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 		case *dns.CNAME:
 			// See sanitizePassthroughAnswer: a failure RCODE has no answer for
 			// a CNAME to lead to.
-			if record.Hdr.Class != question.Qclass {
+			if !classMatches(record.Hdr.Class, question.Qclass) {
 				continue
 			}
 			if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
@@ -938,7 +945,7 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	zone := ""
 	for _, rr := range msg.Ns {
 		hdr := rr.Header()
-		if hdr.Class != qclass || hdr.Rrtype != dns.TypeSOA {
+		if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeSOA {
 			continue
 		}
 		owner := strings.ToLower(hdr.Name)
@@ -970,7 +977,7 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	present := make(map[rrKey]struct{}, len(msg.Ns))
 	for _, rr := range msg.Ns {
 		hdr := rr.Header()
-		if hdr.Class != qclass {
+		if !classMatches(hdr.Class, qclass) {
 			continue
 		}
 		owner := strings.ToLower(hdr.Name)
@@ -992,7 +999,7 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	}
 	for _, rr := range msg.Ns {
 		sig, isSig := rr.(*dns.RRSIG)
-		if !isSig || sig.Hdr.Class != qclass {
+		if !isSig || !classMatches(sig.Hdr.Class, qclass) {
 			continue
 		}
 		if _, ok := present[rrKey{strings.ToLower(sig.Hdr.Name), sig.TypeCovered}]; ok {
