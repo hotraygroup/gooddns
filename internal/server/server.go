@@ -395,11 +395,63 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 	ch, cancel := s.startQueries(ctx, req, decisive, decisive)
 	defer cancel()
 
+	// passthroughScore puts three different statements in one bucket (2), and
+	// they are not interchangeable. rank refines the whole ladder, best first:
+	//
+	//   6  a complete answer carrying the requested type
+	//   5  a reply the filter keeps something from — a CNAME chain, a NODATA
+	//      with its SOA — which the client can act on or cache
+	//   4  a reply the filter empties — the name exists, this type does not,
+	//      which the filter's own SOA synthesis already states
+	//   3  a NXDOMAIN — the name does not exist
+	//   2  a truncated reply
+	//   0  a protocol failure
+	//
+	// Serving an NXDOMAIN when the name demonstrably exists tells the client it
+	// is gone, and a downstream cache keeps that for the SOA's lifetime; serving
+	// an emptied reply when a CNAME chain was available loses an answer the
+	// client could have followed. The earlier code collapsed the middle three
+	// into one rank and broke ties by group number, which is how a foreign-only
+	// AAAA became SERVFAIL and a cn NODATA beat a real answer.
+	rank := func(msg *dns.Msg, score int, filterEmptied bool) int {
+		// filterEmptied is checked first: a reply the filter empties delivers
+		// nothing, whatever its raw records were.
+		if filterEmptied {
+			return 4
+		}
+		if score == 3 {
+			return 6
+		}
+		if score != 2 {
+			return 2 * score // truncated 1 -> 2, failure 0 -> 0
+		}
+		if msg.Rcode == dns.RcodeNameError {
+			return 3
+		}
+		return 5
+	}
 	var best *dns.Msg
-	bestScore := -1
+	bestRank := -1
 	for range 2 {
 		select {
 		case <-ctx.Done():
+			// A result that arrived together with the deadline still counts: the
+			// group sends before the caller sees the cancelled context, so give
+			// the channel one non-blocking chance before settling for `best`.
+			// Without this, a reply ready at the deadline lost to SERVFAIL.
+			select {
+			case result := <-ch:
+				if msg := sanitizePassthroughAnswer(result.msg, question); msg != nil {
+					if score := passthroughScore(msg, question); score >= 0 {
+						filterEmptied := decisive != nil &&
+							msg.Rcode == dns.RcodeSuccess && !decisive(msg)
+						if r := rank(msg, score, filterEmptied); r > bestRank {
+							best = msg
+						}
+					}
+				}
+			default:
+			}
 			return best
 		case result := <-ch:
 			// Sanitize before ranking so unrelated records can neither win
@@ -414,31 +466,19 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 				// the name, so it cannot become the answer even as a fallback.
 				continue
 			}
-			// Judge the sanitized reply: a record the sanitizer drops must not
-			// make a stripped answer look survivable.
-			filteredOut := decisive != nil && !decisive(msg)
-			if filteredOut {
-				// The filter will empty this reply, so it delivers nothing.
-				// Rank it below every reply the filter keeps — including one
-				// that only carries a CNAME — or it displaces a peer whose
-				// answer would have survived.
-				score = -1
-				if result.group == 0 && best == nil {
-					// Still usable as a last resort if nothing else arrives.
-					score = 0
-				}
-				if score < 0 {
-					continue
-				}
+			filterEmptied := decisive != nil && msg.Rcode == dns.RcodeSuccess && !decisive(msg)
+			r := rank(msg, score, filterEmptied)
+			switch {
+			case r > bestRank:
+				best, bestRank = msg, r
+			case r == bestRank && result.group == 0:
+				// Equal statements: the cn group keeps its tie advantage.
+				best = msg
 			}
-			if score > bestScore || (score == bestScore && result.group == 0) {
-				best, bestScore = msg, score
-			}
-			// Only a complete answer ends the race early; a negative or a
-			// truncated reply still lets the other group finish. With
-			// drop-ipv6 on, "complete" also means the filter will keep
-			// something: a reply it empties must not cut the peer short.
-			if score >= 3 {
+			// Only a complete answer the client can actually use ends the race
+			// early; a negative, a truncated reply, or one the filter empties
+			// still lets the other group finish.
+			if r == 6 {
 				return msg
 			}
 		}
@@ -477,15 +517,16 @@ func passthroughScore(msg *dns.Msg, question dns.Question) int {
 	if msg.Rcode == dns.RcodeNameError || len(msg.Answer) == 0 {
 		return 2
 	}
+	// Scan the whole section before deciding. Returning on the first CNAME made
+	// the score depend on record order: `CNAME, AAAA` scored 2 while
+	// `AAAA, CNAME` scored 3, so a peer whose answer the filter would empty
+	// could outrank a chain that survives it.
 	for _, rr := range msg.Answer {
 		if !classMatches(rr.Header().Class, question.Qclass) {
 			continue
 		}
 		if question.Qtype == dns.TypeANY || rr.Header().Rrtype == question.Qtype {
 			return 3
-		}
-		if _, ok := rr.(*dns.CNAME); ok {
-			return 2
 		}
 	}
 	return 2

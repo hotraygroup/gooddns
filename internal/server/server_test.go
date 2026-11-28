@@ -5439,3 +5439,85 @@ func TestEarlyExitAgreesWithFullSelection(t *testing.T) {
 		t.Fatal("no shape satisfied answerIsAllChina; the test proves nothing")
 	}
 }
+
+// With drop-ipv6 on, a legitimate reply whose addresses the filter removes is a
+// NODATA, not a failure. Treating it as a policy rejection made every
+// foreign-only AAAA answer SERVFAIL, and let a peer's NXDOMAIN win outright —
+// telling the client a name that exists is gone. This is the shape OpenCode's
+// round-19 review reported as Critical.
+func TestDropIPv6AnswersNODATAForFilteredReplies(t *testing.T) {
+	aaaa := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	nodata := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		return msg
+	}
+	nx := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hm.test.com. 1 2 3 4 60")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	refuse := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeRefused
+		return msg
+	}
+	const deadAddr = "127.0.0.1:1"
+
+	cases := []struct {
+		name   string
+		cn, fo func(*dns.Msg) *dns.Msg
+	}{
+		{"only the foreign group answers", nil, aaaa},
+		{"the cn group refuses", refuse, aaaa},
+		{"the cn group says NXDOMAIN", nx, aaaa},
+		{"the cn group says NODATA", nodata, aaaa},
+		{"only the cn group answers", aaaa, nil},
+		{"both answer", aaaa, aaaa},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := func(fn func(*dns.Msg) *dns.Msg) string {
+				if fn == nil {
+					return deadAddr
+				}
+				return listenFakeUpstream(t, fn)
+			}
+			s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
+				upstream.NewGroup([]string{addr(tc.cn)}, time.Second),
+				upstream.NewGroup([]string{addr(tc.fo)}, time.Second),
+				func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+			resp := s.Handle(requestForName("test.com.", dns.TypeAAAA))
+			if resp.Rcode != dns.RcodeSuccess {
+				t.Fatalf("rcode = %s, want NOERROR: the name exists and the filter "+
+					"only removed the IPv6 records it was asked to remove",
+					dns.RcodeToString[resp.Rcode])
+			}
+			if len(resp.Answer) != 0 {
+				t.Fatalf("answer = %v, want no AAAA records", resp.Answer)
+			}
+			// The NODATA must carry the filter's synthesized SOA, or the client
+			// cannot negative-cache it.
+			var sawSOA bool
+			for _, rr := range resp.Ns {
+				if rr.Header().Rrtype == dns.TypeSOA {
+					sawSOA = true
+				}
+			}
+			if !sawSOA {
+				t.Fatalf("authority = %v, want a synthesized SOA", resp.Ns)
+			}
+		})
+	}
+}
