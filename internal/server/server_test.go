@@ -4471,3 +4471,39 @@ func TestUpstreamRequestKeepsOtherOptions(t *testing.T) {
 		t.Fatal("NSID was dropped along with COOKIE")
 	}
 }
+
+// QCLASS=ANY takes the passthrough path, which is not subject to the
+// China/foreign policy. That is deliberate and safe: passthrough answers are
+// not cached and write no nft elements, so a wildcard-class query cannot
+// influence the split that routing rules match.
+func TestQclassANYIsPassthroughOnly(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, err := dns.NewRR("test.com. 60 IN A 8.8.8.8")
+		if err != nil {
+			t.Errorf("parse: %v", err)
+			return msg
+		}
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	writer := nftset.NewWriter(&config.NftSet{Family: "inet", Table: "t", Set: "s"}, nil)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute}, cn, foreign,
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), writer)
+
+	req := request(dns.TypeA)
+	req.Question[0].Qclass = dns.ClassANY
+	resp := s.Handle(req)
+	if len(resp.Answer) != 1 {
+		t.Fatalf("a QCLASS=ANY query lost its answer: %v", resp.Answer)
+	}
+	if len(s.nftSeen) != 0 {
+		t.Fatalf("a QCLASS=ANY query wrote %d nft claims", len(s.nftSeen))
+	}
+	if s.cacheLen() != 0 {
+		t.Fatalf("a QCLASS=ANY query was cached")
+	}
+}

@@ -511,6 +511,7 @@ resp.Truncate(size)               // 置 TC 位并裁剪记录
 - **EDNS 版本 > 0**：以 BADVERS 拒绝（RFC 6891 §6.1.3）。
 - **COOKIE**：不向上游转发。本进程不签发 server cookie，转发客户端的只会招来一个客户端无法完成的 BADCOOKIE 协商。
 - **逐上游的 `max-inflight`**：配额按客户端查询计，不是按上游连接计。一个配额可对应「两个组 × 组内上游数」次并发交换。
+- **QCLASS=ANY**：合法的通配 class（RFC 1035 §3.2.5），净化器与竞速都按通配处理，因此一个 IN 记录可以回答它。但它走的是透传分支（`isA` 要求 `ClassINET`），**不参与中国策略、不写 nft、不缓存**。通配 class 查询在实践中仅见于调试，且透传路径不产生路由副作用，所以这不构成策略绕过。
 
 **非 A 应答是「净化后透传」，不是原样透传。** 保留 Answer 中属于 qname/CNAME 链且类型匹配的记录、Authority 中属于应答区的 SOA 与 NSEC/NSEC3 及其 RRSIG，丢弃 Additional（OPT 除外）。代价是 MX/NS/SRV 的 glue 记录丢失；收益是恶意的无关记录无法进入客户端与缓存。若需要 glue，应显式扩展白名单而不是取消净化。
 
