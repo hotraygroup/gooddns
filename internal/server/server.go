@@ -85,13 +85,17 @@ func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.S
 		// all-China answer, and the selector would then fall through to the
 		// foreign group for a name cn had already resolved correctly.
 		cn.SetDecisive(func(msg *dns.Msg) bool {
-			if len(msg.Question) != 1 || msg.Question[0].Qtype != dns.TypeA {
-				// Only A answers are subject to the China/foreign policy.
+			if len(msg.Question) != 1 {
 				return true
 			}
-			ips := selector.ARecords(msg)
+			// Only A/IN answers are subject to the China/foreign policy. Any
+			// other query type must settle immediately.
+			if msg.Question[0].Qtype != dns.TypeA || msg.Question[0].Qclass != dns.ClassINET {
+				return true
+			}
+			ips := sanitisableARecords(msg, msg.Question[0])
 			if len(ips) == 0 {
-				// No A record: not a decisive positive answer either way.
+				// No A record survives sanitizing: not a decisive positive.
 				return false
 			}
 			china := chinaFunc()
@@ -99,7 +103,7 @@ func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.S
 				return false
 			}
 			for _, ip := range ips {
-				if !china.IsChina(ip) {
+				if ip.IsUnspecified() || !china.IsChina(ip) {
 					return false
 				}
 			}
@@ -117,6 +121,61 @@ func (s *Server) cacheLen() int { return s.cache.Len() }
 type upstreamResult struct {
 	group int
 	msg   *dns.Msg
+}
+
+// selectableAsChinaOnly reports whether msg is an answer the China/foreign
+// policy will select unconditionally: it carries at least one usable A record
+// and every one of them is Chinese. This mirrors the first case of
+// selector.Select, so when it holds the foreign reply cannot change the
+// outcome and the race can end without waiting for it.
+func selectableAsChinaOnly(msg *dns.Msg, china *chnroute.Set) bool {
+	if msg == nil || msg.Truncated || msg.Rcode != dns.RcodeSuccess || china == nil {
+		return false
+	}
+	if len(msg.Question) != 1 {
+		return false
+	}
+	ips := sanitisableARecords(msg, msg.Question[0])
+	if len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if ip.IsUnspecified() || !china.IsChina(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitisableARecords returns the addresses an A/IN answer would deliver after
+// sanitizing: A records of the question class whose owner is the qname or a name
+// on its CNAME chain, and not a CNAME owner itself. The decisive predicate must
+// judge exactly this set — judging the raw Answer would let a record the
+// sanitizer is about to drop veto the race and delay a correct answer.
+func sanitisableARecords(msg *dns.Msg, question dns.Question) []net.IP {
+	qname := strings.ToLower(dns.Fqdn(question.Name))
+	chain, cnameOwners, ok := cnameChain(msg.Answer, qname, question.Qclass)
+	if !ok {
+		// A malformed chain is discarded whole, so nothing survives.
+		return nil
+	}
+	allowed := allowedNames(qname, chain)
+	var ips []net.IP
+	for _, rr := range msg.Answer {
+		a, isA := rr.(*dns.A)
+		if !isA || a.Hdr.Class != question.Qclass {
+			continue
+		}
+		owner := strings.ToLower(a.Hdr.Name)
+		if _, hasCNAME := cnameOwners[owner]; hasCNAME {
+			continue
+		}
+		if _, ok := allowed[owner]; !ok {
+			continue
+		}
+		ips = append(ips, a.A)
+	}
+	return ips
 }
 
 // hasAnyARecord reports whether msg carries an A record at all, including one
@@ -200,7 +259,11 @@ func (s *Server) startQueries(ctx context.Context, req *dns.Msg) (<-chan upstrea
 	return ch, cancel
 }
 
-func (s *Server) queryBoth(ctx context.Context, req *dns.Msg) (*dns.Msg, *dns.Msg) {
+// queryBoth returns both groups' replies. It stops early when cn delivers an
+// answer the China/foreign policy will certainly select: nothing downstream
+// then depends on the foreign group, so waiting for a slow one only adds its
+// latency to every such lookup.
+func (s *Server) queryBoth(ctx context.Context, req *dns.Msg, cnDecisive func(*dns.Msg) bool) (*dns.Msg, *dns.Msg) {
 	ch, cancel := s.startQueries(ctx, req)
 	defer cancel()
 
@@ -209,9 +272,14 @@ func (s *Server) queryBoth(ctx context.Context, req *dns.Msg) (*dns.Msg, *dns.Ms
 		result := <-ch
 		if result.group == 0 {
 			cn = result.msg
-		} else {
-			foreign = result.msg
+			if cnDecisive != nil && cn != nil && cnDecisive(cn) {
+				// The foreign reply cannot change the outcome. Stop here; the
+				// deferred cancel aborts the outstanding query.
+				return cn, nil
+			}
+			continue
 		}
+		foreign = result.msg
 	}
 	return cn, foreign
 }
@@ -654,14 +722,15 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 		return buildResponse(req, resp, limit, s.opts.CacheMaxTTL)
 	}
 
-	cnResp, foreignResp := s.queryBoth(ctx, req)
+	// Load the route table once, before the race: the early-exit decision, the
+	// selection and the nftables write must all classify with the same snapshot.
+	china := s.china()
+	cnResp, foreignResp := s.queryBoth(ctx, req, func(msg *dns.Msg) bool {
+		return selectableAsChinaOnly(msg, china)
+	})
 	cnResp = sanitizeAResponse(cnResp, question)
 	foreignResp = sanitizeAResponse(foreignResp, question)
 
-	// Load the route table once: selection and the nftables write must classify
-	// the same answer with the same snapshot, even if a refresh lands between
-	// them.
-	china := s.china()
 	choice := selector.Select(cnResp, foreignResp, china)
 	if choice.Response == nil {
 		return errorResponse(req, dns.RcodeServerFailure)

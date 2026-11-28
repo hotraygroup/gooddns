@@ -633,8 +633,10 @@ func TestGroupNXDOMAINWithCNAMEDoesNotSettle(t *testing.T) {
 	}
 }
 
-// A CNAME-only NOERROR is a genuine answer shape and must settle the race.
-func TestGroupCNAMEOnlySettlesRace(t *testing.T) {
+// A CNAME-only answer to an address query is not decisive, so a silent peer
+// still costs the negative grace rather than being cancelled instantly. The
+// grace bounds it; the point is that the peer is given its window.
+func TestGroupCNAMEOnlyWaitsWithinGrace(t *testing.T) {
 	cnameOnly := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
@@ -643,18 +645,23 @@ func TestGroupCNAMEOnlySettlesRace(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	silent := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
-		time.Sleep(2 * time.Second)
+		time.Sleep(5 * time.Second)
 	})
-	g := NewGroup([]string{cnameOnly, silent}, 5*time.Second)
+	g := NewGroup([]string{cnameOnly, silent}, 2*time.Second)
 
 	req := new(dns.Msg)
 	req.SetQuestion("x.test.", dns.TypeA)
 	start := time.Now()
-	if _, err := g.Query(context.Background(), req); err != nil {
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("a CNAME-only answer waited %v for a silent peer", elapsed)
+	elapsed := time.Since(start)
+	if len(resp.Answer) == 0 {
+		t.Fatalf("empty answer: %v", resp.Answer)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("a CNAME-only answer waited %v, beyond the grace", elapsed)
 	}
 }
 
@@ -1323,4 +1330,68 @@ func allChinaPredicate(m *dns.Msg) bool {
 		}
 	}
 	return true
+}
+
+// For an address query a lone CNAME is not an answer: it is the same empty
+// result as NODATA at that type. Settling on it cancels a peer that is 50ms
+// away from the address, and the pipeline agrees it is not decisive —
+// passthroughScore and negativeScore both rate a CNAME-only reply below a
+// record of the requested type.
+func TestGroupCNAMEOnlyDoesNotSettleAddressQuery(t *testing.T) {
+	cnameOnly := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		c, _ := dns.NewRR("test.com. 60 IN CNAME target.test.com.")
+		m.Answer = []dns.RR{c}
+		_ = w.WriteMsg(m)
+	})
+	withAddress := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(50 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		c, _ := dns.NewRR("test.com. 60 IN CNAME target.test.com.")
+		a, _ := dns.NewRR("target.test.com. 60 IN A 9.9.9.9")
+		m.Answer = []dns.RR{c, a}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{cnameOnly, withAddress}, 2*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(ARecordsIn(resp)) == 0 {
+		t.Fatalf("a CNAME-only reply settled an A query and cancelled the peer with the address: %v", resp.Answer)
+	}
+}
+
+// A CNAME query is answered by a CNAME, so it must still settle at once.
+func TestGroupCNAMEQuerySettles(t *testing.T) {
+	up := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		c, _ := dns.NewRR("test.com. 60 IN CNAME target.test.com.")
+		m.Answer = []dns.RR{c}
+		_ = w.WriteMsg(m)
+	})
+	slow := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+	})
+	g := NewGroup([]string{up, slow}, 2*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeCNAME)
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) == 0 {
+		t.Fatalf("empty answer: %v", resp.Answer)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("a CNAME query waited %v", elapsed)
+	}
 }

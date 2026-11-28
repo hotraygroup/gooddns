@@ -3400,3 +3400,129 @@ func TestZeroIPOnlyAnswerIsCachedWithItsOwnTTL(t *testing.T) {
 		t.Fatal("a 0.0.0.0 blocking answer was not cached, so every request re-queries both groups")
 	}
 }
+
+// The decisive predicate must judge the addresses the sanitizer will keep, not
+// every A record in the raw reply. An A at an unrelated owner is dropped by
+// sanitizeAResponse, but counting it made the predicate reject an otherwise
+// all-China reply, so the cn group waited the full budget for a peer that was
+// never going to help.
+func TestDecisivePredicateIgnoresRecordsSanitizerDrops(t *testing.T) {
+	fast := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		good, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		unrelated, _ := dns.NewRR("evil.example. 60 IN A 8.8.8.8")
+		msg.Answer = []dns.RR{good, unrelated}
+		return msg
+	})
+	dead := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(10 * time.Second)
+		return new(dns.Msg)
+	})
+	foreignAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 9.9.9.9")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	cnGroup := upstream.NewGroup([]string{fast, dead}, time.Second)
+	foreignGroup := upstream.NewGroup([]string{foreignAddr}, time.Second)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute}, cnGroup, foreignGroup,
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+	start := time.Now()
+	resp := s.Handle(request(dns.TypeA))
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("waited %v because a record the sanitizer would drop vetoed the race", elapsed)
+	}
+	var ips []string
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			ips = append(ips, a.A.String())
+		}
+	}
+	if len(ips) != 1 || ips[0] != "1.1.1.1" {
+		t.Fatalf("addresses = %v, want the all-China answer", ips)
+	}
+}
+
+// When the cn group returns an all-China answer, nothing downstream depends on
+// the foreign group: Select's first case picks cn, the cache TTL comes from cn,
+// and the nft split comes from cn. Waiting for a foreign group that never
+// answers costs the full upstream budget on every such lookup.
+func TestAllChinaAnswerDoesNotWaitForForeignGroup(t *testing.T) {
+	cnAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	slowForeign := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(3 * time.Second)
+		return new(dns.Msg)
+	})
+	cnGroup := upstream.NewGroup([]string{cnAddr}, time.Second)
+	foreignGroup := upstream.NewGroup([]string{slowForeign}, time.Second)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute}, cnGroup, foreignGroup,
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+	start := time.Now()
+	resp := s.Handle(request(dns.TypeA))
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("an all-China answer waited %v for the foreign group", elapsed)
+	}
+	var ips []string
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			ips = append(ips, a.A.String())
+		}
+	}
+	if len(ips) != 1 || ips[0] != "1.1.1.1" {
+		t.Fatalf("addresses = %v", ips)
+	}
+	// The early exit must not skip the cache write or the nft call.
+	if s.cacheLen() != 1 {
+		t.Fatal("the early exit skipped the cache write")
+	}
+}
+
+// A mixed cn answer is not decisive, so the foreign group must still be
+// consulted: the policy needs its reply to decide.
+func TestMixedCNAanswerStillWaitsForForeign(t *testing.T) {
+	cnAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, ip := range []string{"1.1.1.1", "8.8.8.8"} {
+			rr, _ := dns.NewRR("test.com. 60 IN A " + ip)
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	})
+	foreignAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(100 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("test.com. 60 IN A 9.9.9.9")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	cnGroup := upstream.NewGroup([]string{cnAddr}, time.Second)
+	foreignGroup := upstream.NewGroup([]string{foreignAddr}, time.Second)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute}, cnGroup, foreignGroup,
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+	resp := s.Handle(request(dns.TypeA))
+	var ips []string
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			ips = append(ips, a.A.String())
+		}
+	}
+	if len(ips) != 1 || ips[0] != "9.9.9.9" {
+		t.Fatalf("addresses = %v, want the foreign answer: a mixed cn reply must not end the race", ips)
+	}
+}

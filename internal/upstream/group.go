@@ -232,7 +232,14 @@ func answered(msg, req *dns.Msg) bool {
 			continue
 		}
 		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
-			return true
+			// A CNAME is an answer only when the client asked for one. For an
+			// address query it is the same empty result as NODATA at that
+			// type, and the rest of the pipeline rates it that way: settling
+			// on it would cancel a peer that is about to deliver the address.
+			if question.Qtype == dns.TypeCNAME || question.Qtype == dns.TypeANY {
+				return true
+			}
+			continue
 		}
 		switch {
 		case question.Qtype == dns.TypeANY:
