@@ -2695,6 +2695,39 @@ func TestSanitizeRRSIGMatchingIsExact(t *testing.T) {
 		}
 	})
 
+	// The zone that authorizes an NSEC proof carries its class too. Deriving it
+	// by name alone let an IN SOA vouch for a CHAOS NSEC at a deeper name, which
+	// then entered the client's authority section as a denial-of-existence proof
+	// from a different class.
+	t.Run("ANY: an IN SOA does not authorize a CHAOS NSEC", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("a.t.test.", dns.TypeA)
+		msg.Question[0].Qclass = dns.ClassANY
+		msg.Response = true
+		a, _ := dns.NewRR("a.t.test. 60 IN A 1.2.3.4")
+		msg.Answer = []dns.RR{a}
+		soa, _ := dns.NewRR("t.test. 60 IN SOA ns.t.test. hm.t.test. 1 2 3 4 60")
+		msg.Ns = []dns.RR{soa, &dns.NSEC{
+			Hdr:        dns.RR_Header{Name: "zz.t.test.", Rrtype: dns.TypeNSEC, Class: dns.ClassCHAOS, Ttl: 60},
+			NextDomain: "zzz.t.test.",
+		}}
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		for _, rr := range out.Ns {
+			if rr.Header().Class == dns.ClassCHAOS {
+				t.Fatalf("CHAOS NSEC admitted into an IN-derived zone: %v", out.Ns)
+			}
+		}
+		var keptSOA bool
+		for _, rr := range out.Ns {
+			if rr.Header().Rrtype == dns.TypeSOA {
+				keptSOA = true
+			}
+		}
+		if !keptSOA {
+			t.Fatalf("the zone's own SOA was dropped: %v", out.Ns)
+		}
+	})
+
 	// filterIPv6Records rewrites one class and must not strip the signature of
 	// the same-named RRset in another class.
 	t.Run("ANY: AAAA removal does not strip a CHAOS signature", func(t *testing.T) {

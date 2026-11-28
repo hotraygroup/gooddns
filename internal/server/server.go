@@ -1074,15 +1074,20 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	// The zone apex is the deepest ancestor that owns an SOA. It anchors the
 	// only authority data a recursive answer needs: the negative SOA and any
 	// NSEC/NSEC3 denial-of-existence proof.
-	zone := ""
+	//
+	// The zone carries its class. The name alone is not a zone identity: under
+	// QCLASS=ANY an IN SOA at t.test. would otherwise vouch for a CHAOS NSEC at
+	// zz.t.test., admitting a proof from a different class into the answer.
+	// That is the same defect the RRSIG pairing had, in the same section.
+	zone := rrKey{rrtype: dns.TypeSOA}
 	for _, rr := range msg.Ns {
 		hdr := rr.Header()
 		if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeSOA {
 			continue
 		}
 		owner := strings.ToLower(hdr.Name)
-		if _, ok := ancestors[owner]; ok && len(owner) > len(zone) {
-			zone = owner
+		if _, ok := ancestors[owner]; ok && len(owner) > len(zone.owner) {
+			zone = rrKey{owner: owner, rrclass: hdr.Class, rrtype: dns.TypeSOA}
 		}
 	}
 
@@ -1091,7 +1096,7 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	// Fall back to the deepest ancestor of the qname that owns such a proof:
 	// that is the zone that answered, and it is still bounded by `ancestors`,
 	// so a proof for an unrelated name cannot enter.
-	if zone == "" {
+	if zone.owner == "" {
 		// A wildcard-expanded positive answer carries its proof (NSEC/NSEC3)
 		// in Authority but normally has no SOA, so the zone derived above is
 		// empty. The most reliable anchor is the SignerName of an RRSIG in the
@@ -1110,11 +1115,11 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 				continue
 			}
 			signer := strings.ToLower(dns.Fqdn(sig.SignerName))
-			if _, ok := ancestors[signer]; ok && len(signer) > len(zone) {
-				zone = signer
+			if _, ok := ancestors[signer]; ok && len(signer) > len(zone.owner) {
+				zone = rrKey{owner: signer, rrclass: sig.Hdr.Class, rrtype: dns.TypeSOA}
 			}
 		}
-		if zone == "" {
+		if zone.owner == "" {
 			if parent, ok := directParent(qname); ok && parent != "." {
 				for _, rr := range msg.Ns {
 					hdr := rr.Header()
@@ -1125,7 +1130,7 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 					if owner == qname || !withinZone(owner, parent) {
 						continue
 					}
-					zone = parent
+					zone = rrKey{owner: parent, rrclass: hdr.Class, rrtype: dns.TypeSOA}
 					break
 				}
 			}
@@ -1140,13 +1145,18 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 			continue
 		}
 		owner := strings.ToLower(hdr.Name)
+		// Every admitted record must belong to the zone's class. The zone was
+		// derived from one class and its proof is valid only there.
+		if zone.owner == "" || hdr.Class != zone.rrclass {
+			continue
+		}
 		switch hdr.Rrtype {
 		case dns.TypeSOA:
-			if zone == "" || owner != zone {
+			if owner != zone.owner {
 				continue
 			}
 		case dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
-			if zone == "" || !withinZone(owner, zone) {
+			if !withinZone(owner, zone.owner) {
 				continue
 			}
 		default:
