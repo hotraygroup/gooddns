@@ -15,6 +15,7 @@ import (
 	"gooddns/internal/chnroute"
 	"gooddns/internal/config"
 	"gooddns/internal/nftset"
+	"gooddns/internal/selector"
 	"gooddns/internal/upstream"
 )
 
@@ -3309,5 +3310,62 @@ func TestPassthroughScoreTreatsOnlyRealNegativesAsComplete(t *testing.T) {
 		if got := passthroughScore(m, q); got != 2 {
 			t.Errorf("%s scored %d, want 2", dns.RcodeToString[rcode], got)
 		}
+	}
+}
+
+// The decisive predicate exists for the China/foreign A-record policy. It must
+// not gate other query types: those answers have no address to classify.
+func TestDecisivePredicateIgnoresNonAQueries(t *testing.T) {
+	fast := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("big.test. 60 IN TXT \"short\"")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	slow := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(300 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("big.test. 60 IN TXT \"slow\"")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	g := upstream.NewGroup([]string{fast, slow}, 3*time.Second)
+	// New installs the cn predicate; a TXT answer must still settle at once.
+	New(Options{UpstreamTimeout: 3 * time.Second}, g, nil,
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+	req := new(dns.Msg)
+	req.SetQuestion("big.test.", dns.TypeTXT)
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("answers = %d", len(resp.Answer))
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("a TXT answer waited %v; the A-record policy must not gate it", elapsed)
+	}
+}
+
+// The predicate's notion of "all Chinese" must match the selector's, including
+// how 0.0.0.0 is filtered.
+func TestDecisivePredicateMatchesSelectorOnZeroIP(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("test.com.", dns.TypeA)
+	for _, ip := range []string{"1.1.1.1", "0.0.0.0"} {
+		rr, err := dns.NewRR("test.com. 60 IN A " + ip)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		msg.Answer = append(msg.Answer, rr)
+	}
+	china := chinaSet(t)
+	all := selector.ARecords(msg)
+	if len(all) != 1 || !china.IsChina(all[0]) {
+		t.Fatalf("ARecords = %v; the selector and the predicate must agree on filtering 0.0.0.0", all)
 	}
 }
