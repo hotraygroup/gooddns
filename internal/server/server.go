@@ -221,7 +221,7 @@ func sanitisableARecords(msg *dns.Msg, question dns.Question) []net.IP {
 		return nil
 	}
 	qname := strings.ToLower(dns.Fqdn(question.Name))
-	chain, cnameOwners, ok := cnameChain(msg.Answer, qname, question.Qclass)
+	chain, cnameOwners, chainClass, ok := cnameChain(msg.Answer, qname, question.Qclass)
 	if !ok {
 		// A malformed chain is discarded whole, so nothing survives.
 		return nil
@@ -242,6 +242,12 @@ func sanitisableARecords(msg *dns.Msg, question dns.Question) []net.IP {
 			continue
 		}
 		if _, ok := allowed[owner]; !ok {
+			continue
+		}
+		// A record reached through the chain must share its class. Otherwise a
+		// CHAOS alias at the qname pulls an IN A into the client's answer, and
+		// the prediction would count an address the sanitizer drops.
+		if chainClass != 0 && a.Hdr.Class != chainClass {
 			continue
 		}
 		ips = append(ips, a.A)
@@ -494,7 +500,7 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 		return nil
 	}
 	qname := strings.ToLower(dns.Fqdn(question.Name))
-	chain, cnameOwners, ok := cnameChain(msg.Answer, qname, question.Qclass)
+	chain, cnameOwners, chainClass, ok := cnameChain(msg.Answer, qname, question.Qclass)
 	if !ok {
 		return nil
 	}
@@ -525,6 +531,12 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 			continue
 		}
 		if !classMatches(hdr.Class, question.Qclass) {
+			continue
+		}
+		// A record reached through the chain shares the chain's class. Without
+		// this a CHAOS alias at the qname would pull an IN A record into the
+		// answer, splicing two classes into one unverifiable chain.
+		if chainClass != 0 && hdr.Class != chainClass {
 			continue
 		}
 		owner := strings.ToLower(hdr.Name)
@@ -635,13 +647,24 @@ func classMatches(recordClass, qclass uint16) bool {
 
 // cnameChain follows the CNAME records in answer from qname. ok is false when
 // the chain loops or when one owner declares conflicting targets.
-func cnameChain(answer []dns.RR, qname string, qclass uint16) (chain []string, owners map[string]string, ok bool) {
+//
+// A chain lives in one class. Under QCLASS=ANY classMatches admits CNAMEs of
+// any class, so the chain records the class of the link that reached each name
+// and refuses a link in another class: a CHAOS CNAME at the qname must not pull
+// an IN A record into the client's answer, and a chain that changes class
+// mid-way is not a chain any resolver may follow.
+// The returned chainClass is the class every record on the chain shares, or 0
+// when the answer carries no followable link. Callers that serve the chain's
+// records use it so a chain and the data it reaches cannot come from different
+// classes.
+func cnameChain(answer []dns.RR, qname string, qclass uint16) (chain []string, owners map[string]string, chainClass uint16, ok bool) {
 	owners = make(map[string]string, len(answer))
 	// A conflicting target only invalidates the answer when the question
 	// reaches that owner. A CNAME for an unrelated name is discarded like any
 	// other unsolicited record; letting it fail the whole reply turned a valid
 	// A record into SERVFAIL.
 	conflicts := make(map[string]struct{})
+	classes := make(map[string]uint16, len(answer))
 	for _, rr := range answer {
 		cname, isCNAME := rr.(*dns.CNAME)
 		if !isCNAME || !classMatches(cname.Hdr.Class, qclass) {
@@ -649,31 +672,41 @@ func cnameChain(answer []dns.RR, qname string, qclass uint16) (chain []string, o
 		}
 		owner, target := strings.ToLower(cname.Hdr.Name), strings.ToLower(cname.Target)
 		if previous, exists := owners[owner]; exists {
-			if previous != target {
+			if previous != target || classes[owner] != cname.Hdr.Class {
 				conflicts[owner] = struct{}{}
 			}
 			continue
 		}
 		owners[owner] = target
+		classes[owner] = cname.Hdr.Class
 	}
 	seen := map[string]struct{}{qname: {}}
+	// The first link fixes the chain's class; every later link must match it.
+	// A chain that switches class midway is not followable, and accepting the
+	// records past the switch would serve data from another class alongside the
+	// alias that led to it.
 	for name := qname; ; {
 		target, exists := owners[name]
 		if !exists {
 			break
 		}
 		if _, ambiguous := conflicts[name]; ambiguous {
-			return nil, nil, false
+			return nil, nil, 0, false
+		}
+		if chainClass == 0 {
+			chainClass = classes[name]
+		} else if classes[name] != chainClass {
+			return nil, nil, 0, false
 		}
 		if _, duplicate := seen[target]; duplicate {
 			// Also stops CNAME loops.
-			return nil, nil, false
+			return nil, nil, 0, false
 		}
 		seen[target] = struct{}{}
 		chain = append(chain, target)
 		name = target
 	}
-	return chain, owners, true
+	return chain, owners, chainClass, true
 }
 
 func allowedNames(qname string, chain []string) map[string]struct{} {
@@ -1003,7 +1036,7 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 		return nil
 	}
 	qname := strings.ToLower(dns.Fqdn(question.Name))
-	chain, cnameOwners, ok := cnameChain(msg.Answer, qname, question.Qclass)
+	chain, cnameOwners, chainClass, ok := cnameChain(msg.Answer, qname, question.Qclass)
 	if !ok {
 		// A looping or self-contradictory chain is malformed; discard the
 		// whole answer rather than trusting any part of it.
@@ -1016,6 +1049,11 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 		switch record := rr.(type) {
 		case *dns.A:
 			if msg.Rcode != dns.RcodeSuccess || !classMatches(record.Hdr.Class, question.Qclass) {
+				continue
+			}
+			// Same rule as the passthrough sanitizer: an address reached through
+			// the chain must share the chain's class.
+			if chainClass != 0 && record.Hdr.Class != chainClass {
 				continue
 			}
 			owner := strings.ToLower(record.Hdr.Name)

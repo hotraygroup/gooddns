@@ -2728,6 +2728,57 @@ func TestSanitizeRRSIGMatchingIsExact(t *testing.T) {
 		}
 	})
 
+	// A CNAME chain lives in one class. Under QCLASS=ANY the sanitizer admits
+	// records of any class, so without this an alias and the address it reaches
+	// could come from different classes — a shape no resolver may follow and no
+	// validator can check.
+	t.Run("ANY: an address is not pulled through a chain of another class", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeA)
+		msg.Question[0].Qclass = dns.ClassANY
+		msg.Response = true
+		msg.Answer = []dns.RR{
+			&dns.CNAME{
+				Hdr:    dns.RR_Header{Name: "t.test.", Rrtype: dns.TypeCNAME, Class: dns.ClassCHAOS, Ttl: 60},
+				Target: "evil.test.",
+			},
+			&dns.A{
+				Hdr: dns.RR_Header{Name: "evil.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   []byte{6, 6, 6, 6},
+			},
+		}
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		for _, rr := range out.Answer {
+			if _, isA := rr.(*dns.A); isA {
+				t.Fatalf("IN A pulled through a CHAOS chain: %v", out.Answer)
+			}
+		}
+	})
+
+	t.Run("ANY: a chain that switches class is discarded", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeA)
+		msg.Question[0].Qclass = dns.ClassANY
+		msg.Response = true
+		msg.Answer = []dns.RR{
+			&dns.CNAME{
+				Hdr:    dns.RR_Header{Name: "t.test.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60},
+				Target: "evil.test.",
+			},
+			&dns.CNAME{
+				Hdr:    dns.RR_Header{Name: "evil.test.", Rrtype: dns.TypeCNAME, Class: dns.ClassCHAOS, Ttl: 60},
+				Target: "deeper.test.",
+			},
+			&dns.A{
+				Hdr: dns.RR_Header{Name: "deeper.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   []byte{7, 7, 7, 7},
+			},
+		}
+		if out := sanitizePassthroughAnswer(msg, msg.Question[0]); out != nil && len(out.Answer) > 0 {
+			t.Fatalf("a chain that switches class was accepted: %v", out.Answer)
+		}
+	})
+
 	// filterIPv6Records rewrites one class and must not strip the signature of
 	// the same-named RRset in another class.
 	t.Run("ANY: AAAA removal does not strip a CHAOS signature", func(t *testing.T) {
