@@ -100,7 +100,7 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 			}
 			// A reply carrying an answer settles the race: no peer can do
 			// better, so cancel the rest and return without waiting at all.
-			if answered(r.msg) {
+			if answered(r.msg, msg) {
 				cancel()
 				return r.msg, nil
 			}
@@ -114,11 +114,7 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 				fallback = r.msg
 			}
 			if graceCh == nil {
-				grace := negativeGrace
-				if g.timeout > 0 && g.timeout < grace {
-					grace = g.timeout
-				}
-				graceCh = time.After(grace)
+				graceCh = time.After(negativeGrace(g.timeout))
 			}
 		}
 	}
@@ -128,22 +124,109 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	return nil, errors.Join(errs...)
 }
 
-// negativeGrace is how long a negative reply waits for a peer that might still
-// deliver records. It is a latency budget, not a correctness one: an NXDOMAIN
-// is usually final, so waiting longer only slows down the common case of a name
-// that does not exist.
-const negativeGrace = 200 * time.Millisecond
-
-// answered reports whether msg settles the race: it is a successful response
-// that actually carries records.
+// negativeGrace bounds how long a negative reply waits for a peer that might
+// still deliver records. It trades latency against correctness: a fixed cutoff
+// that is too short discards a healthy upstream that is merely slow, and one
+// that is too long makes every NXDOMAIN wait.
 //
-// The RCODE check matters as much as the record count. An NXDOMAIN may legally
-// carry a CNAME chain in its Answer (RFC 2308 §2.1), so counting records alone
-// would let a negative settle the race against a peer that holds the name's
-// real address. A truncated message never settles it either: the answer may be
-// missing precisely what the policy has to inspect.
-func answered(msg *dns.Msg) bool {
-	return usableResponse(msg) && msg.Rcode == dns.RcodeSuccess && !msg.Truncated && len(msg.Answer) > 0
+// Half the per-upstream budget is the split point: a peer that has not replied
+// in that time is as likely to be broken as slow, while a peer answering inside
+// it — including a congested international upstream or one recovering from a
+// lost UDP packet — still wins. The ceiling keeps a generous upstream-timeout
+// from turning a missing name into a multi-second wait.
+const (
+	negativeGraceCeiling = time.Second
+	negativeGraceDivisor = 2
+)
+
+func negativeGrace(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return negativeGraceCeiling
+	}
+	grace := timeout / negativeGraceDivisor
+	if grace > negativeGraceCeiling {
+		grace = negativeGraceCeiling
+	}
+	return grace
+}
+
+// answered reports whether msg settles the race: a successful, untruncated
+// response carrying at least one record that actually answers the question.
+//
+// Counting any record is not enough. A broken or hostile upstream can attach a
+// single record — for another owner, in another class, of a type nobody asked
+// for, or an orphaned signature — and win the race against a peer that is about
+// to deliver the real answer. That is the exact failure the race logic exists to
+// prevent, so the check is per-record: the owner must be the qname or a name
+// reachable through its CNAME chain, the class must match, and the type must be
+// the one requested (CNAME always counts, ANY accepts any type, and RRSIG is
+// data only for an RRSIG query).
+//
+// The RCODE check matters as much as the records. An NXDOMAIN may legally carry
+// a CNAME chain in its Answer (RFC 2308 §2.1), so records alone would let a
+// negative settle the race against a peer holding the name's real address.
+func answered(msg, req *dns.Msg) bool {
+	if !usableResponse(msg) || msg.Rcode != dns.RcodeSuccess || msg.Truncated {
+		return false
+	}
+	if len(msg.Answer) == 0 || len(req.Question) != 1 {
+		return false
+	}
+	question := req.Question[0]
+	owners := answeringOwners(msg, strings.ToLower(dns.Fqdn(question.Name)), question.Qclass)
+	for _, rr := range msg.Answer {
+		hdr := rr.Header()
+		if hdr.Class != question.Qclass {
+			continue
+		}
+		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
+			continue
+		}
+		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
+			return true
+		}
+		switch {
+		case question.Qtype == dns.TypeANY:
+			// ANY asked for whatever is here; a signature alone is not an answer.
+			if _, isSig := rr.(*dns.RRSIG); !isSig {
+				return true
+			}
+		case question.Qtype == dns.TypeRRSIG:
+			// The signature RRset is the requested data.
+			if _, isSig := rr.(*dns.RRSIG); isSig {
+				return true
+			}
+		case hdr.Rrtype == question.Qtype:
+			return true
+		}
+	}
+	return false
+}
+
+// answeringOwners returns the names whose records answer this question: the
+// qname plus every name reachable from it through CNAMEs in the answer.
+func answeringOwners(msg *dns.Msg, qname string, qclass uint16) map[string]struct{} {
+	owners := map[string]struct{}{qname: {}}
+	// Iterate to a fixed point so a chain can be discovered in any order.
+	for changed := true; changed; {
+		changed = false
+		for _, rr := range msg.Answer {
+			cname, ok := rr.(*dns.CNAME)
+			if !ok || cname.Hdr.Class != qclass {
+				continue
+			}
+			owner := strings.ToLower(cname.Hdr.Name)
+			if _, known := owners[owner]; !known {
+				continue
+			}
+			target := strings.ToLower(cname.Target)
+			if _, seen := owners[target]; !seen {
+				owners[target] = struct{}{}
+				changed = true
+			}
+		}
+	}
+	return owners
 }
 
 // replyRank orders non-settling replies so the best one is kept while the

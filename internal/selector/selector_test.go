@@ -128,7 +128,12 @@ func TestSelectTTLMatchesResponse(t *testing.T) {
 		t.Fatalf("TTL = %v", got.TTL)
 	}
 }
-func TestSelectTTLUsesMinWhenBothGroupsSucceed(t *testing.T) {
+
+// The cache lifetime belongs to the answer being served. When the policy picks
+// one group, the other group's TTL describes data the client will never see —
+// letting it shorten (or extend) the chosen answer's lifetime would expire a
+// fresh record early or keep a stale one alive.
+func TestSelectTTLFollowsTheChosenGroup(t *testing.T) {
 	cn, foreign := msgWithA("1.1.1.1"), msgWithA("9.9.9.9")
 	cn.Answer[0].Header().Ttl = 300
 	foreign.Answer[0].Header().Ttl = 60
@@ -136,8 +141,40 @@ func TestSelectTTLUsesMinWhenBothGroupsSucceed(t *testing.T) {
 	if got.Source != SourceCN {
 		t.Fatalf("Source = %v, want cn", got.Source)
 	}
-	if got.TTL != 60*time.Second {
-		t.Fatalf("TTL = %v, want the minimum of both groups (60s)", got.TTL)
+	if got.TTL != 300*time.Second {
+		t.Fatalf("TTL = %v, want the chosen group's 300s", got.TTL)
+	}
+
+	// And the foreign side, when it is the one chosen.
+	mixed := msgWithA("1.1.1.1", "8.8.8.8")
+	mixed.Answer[0].Header().Ttl = 300
+	mixed.Answer[1].Header().Ttl = 300
+	chosen := Select(mixed, foreign, testChinaSet(t))
+	if chosen.Source != SourceForeign {
+		t.Fatalf("Source = %v, want foreign", chosen.Source)
+	}
+	if chosen.TTL != 60*time.Second {
+		t.Fatalf("TTL = %v, want the chosen group's 60s", chosen.TTL)
+	}
+}
+
+// A negative choice carries no A record, so its lifetime must come from its
+// SOA rather than from either group's A TTL. This is the regression that let a
+// rejected cn answer's TTL keep a foreign NXDOMAIN cached for ten minutes.
+func TestSelectNegativeChoiceHasNoAnswerTTL(t *testing.T) {
+	mixed := msgWithA("1.1.1.1", "8.8.8.8")
+	mixed.Answer[0].Header().Ttl = 600
+	mixed.Answer[1].Header().Ttl = 600
+	nxdomain := new(dns.Msg)
+	nxdomain.SetQuestion("example.com.", dns.TypeA)
+	nxdomain.Rcode = dns.RcodeNameError
+
+	got := Select(mixed, nxdomain, testChinaSet(t))
+	if got.Source != SourceForeign {
+		t.Fatalf("Source = %v, want foreign's negative", got.Source)
+	}
+	if got.TTL != 0 {
+		t.Fatalf("TTL = %v, want 0 so the server reads the SOA instead of the rejected group's A TTL", got.TTL)
 	}
 }
 

@@ -308,14 +308,19 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 1. 从 cn 应答中提取所有 A 记录的 IP
 2. 若 cn 应答存在且至少有一条 A 记录，且**每一条**都满足 `china.IsChina(ip)` → 采用 cn
 3. 否则若 foreign 应答存在且有 A 记录 → 采用 foreign
-4. 否则若 cn 应答存在且有 A 记录 → 采用 cn（foreign 不可用的回退）
-5. 否则 → 无结果（SERVFAIL）
+4. 否则若 cn 有 A 记录，且 foreign **未给出可用应答** → 采用 cn（foreign 不可用的回退）
+5. 否则（cn 有 A 但非全部中国 IP，foreign 给出了应答——含 NXDOMAIN/NODATA）→ 采用 foreign 的应答
+6. 否则 → 按 rcode 负分排序保留最佳负应答（NODATA > NXDOMAIN > 协议失败）；全部失败才 SERVFAIL
+
+**第 4、5 步的取舍**：「cn 的 IP 必须全部属于中国」这条规则的目的是避免把国外地址写进 foreign 分流集合。若 cn 返回混合地址而 foreign 已经明确作答（哪怕是 NXDOMAIN），采用 cn 的混合应答会让国外地址进入 foreign set——正是规则要防止的。因此只有 foreign **完全没有可用应答**时，cn 的混合应答才作为兜底。
+
+**「foreign 给出可用应答」的判定**：rcode 为 NOERROR 或 NXDOMAIN，且消息是应答而非查询。SERVFAIL/REFUSED/FORMERR 描述的是这一刻的故障，不是名字的状态，不算可用应答。
 
 **边界情况：**
 
 - 应答含 CNAME 链：A 记录可能出现在 CNAME 之后。只取应答 A 记录区段（Answer 区）中 type=A 的记录，CNAME 不影响判定。
 - 应答含多条 A 记录且部分为 0.0.0.0：视为无效 IP，跳过判定；若跳过导致 A 记录为空，则该应答视为「无可用 A 记录」。`0.0.0.0` 同样**不写入 nft set**：它是「无地址」的标记而非目的地，写入后会让分流与防火墙规则把它当真实地外部地址匹配。判定与写入必须使用同一套过滤规则。
-- TTL 取值：**缓存寿命**在 cn 与 foreign 都成功时取两者的 `min`，只有一个成功时取该成功的 TTL（更短的缓存寿命更安全）。回给客户端的 TTL 取**被选中应答自身**的记录 TTL，再受 `cache-max-ttl` 截断——客户端看到的是它实际收到的那份数据，而不是另一次查询的 TTL。
+- TTL 取值：**缓存寿命**取自**被选中**的那份应答。选中的是正向应答时用该组的记录 TTL；选中的是负应答时用其 authority SOA（RFC 2308 的 `min(SOA TTL, MINIMUM)`），无 SOA 则不缓存。被拒绝的那一组的 A TTL **不得**参与——否则会把一个已被策略否决的应答的寿命强加给真正在服务的应答。回给客户端的 TTL 取被选中应答自身的记录 TTL，再受 `cache-max-ttl` 截断。
 
 **`cn` 应答不含 A 记录**（例如只有 CNAME 或空应答）：视为 cn 失败，走 foreign 路径。
 

@@ -3066,3 +3066,141 @@ func TestResponseEchoesClientRD(t *testing.T) {
 		t.Fatal("a FORMERR reply turned the client's RD off into RD=1")
 	}
 }
+
+// When the policy rejects a mixed cn answer and serves foreign's negative, the
+// cache lifetime must come from that negative. Using the rejected group's A TTL
+// keeps a name denied long after the negative's own SOA said to stop, and
+// caches negatives that NegativeTTL deliberately refuses (no SOA, TTL 0).
+func TestNegativeCacheLifetimeFollowsTheChosenAnswer(t *testing.T) {
+	mixedCN := func(ttl string) func(*dns.Msg) *dns.Msg {
+		return func(req *dns.Msg) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			for _, ip := range []string{"1.1.1.1", "8.8.8.8"} {
+				rr, _ := dns.NewRR("test.com. " + ttl + " IN A " + ip)
+				msg.Answer = append(msg.Answer, rr)
+			}
+			return msg
+		}
+	}
+
+	t.Run("no SOA means no caching", func(t *testing.T) {
+		noSOA := func(req *dns.Msg) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			msg.Rcode = dns.RcodeNameError
+			return msg
+		}
+		cn, _ := fakeGroupHandler(t, mixedCN("60"))
+		foreign, _ := fakeGroupHandler(t, noSOA)
+		s := testServer(t, cn, foreign, false)
+
+		s.Handle(request(dns.TypeA))
+		if s.cacheLen() != 0 {
+			t.Fatal("an SOA-less negative was cached using the rejected group's A TTL")
+		}
+	})
+
+	t.Run("SOA TTL bounds the entry", func(t *testing.T) {
+		shortSOA := func(req *dns.Msg) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			msg.Rcode = dns.RcodeNameError
+			soa, _ := dns.NewRR("test.com. 5 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 5")
+			msg.Ns = []dns.RR{soa}
+			return msg
+		}
+		cn, _ := fakeGroupHandler(t, mixedCN("600"))
+		foreign, foreignRequests := fakeGroupHandler(t, shortSOA)
+		s := testServer(t, cn, foreign, false)
+		s.opts.CacheMaxTTL = 600 * time.Second
+
+		s.Handle(request(dns.TypeA))
+		before := foreignRequests.Load()
+		if before != 1 {
+			t.Fatalf("foreign queries = %d, want 1", before)
+		}
+		// The SOA said 5 seconds; a 600-second entry would still be cached.
+		time.Sleep(5200 * time.Millisecond)
+		s.Handle(request(dns.TypeA))
+		if got := foreignRequests.Load(); got == before {
+			t.Fatal("the negative outlived its own SOA because the rejected group's 600s A TTL was used")
+		}
+	})
+}
+
+// A failure RCODE carries no usable answer data, and that applies to an RRSIG
+// query too: the signature exception is about which records count as the
+// requested data, not about ignoring the RCODE.
+func TestRRSIGQueryDropsAnswerOnFailureRcode(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeServerFailure, dns.RcodeRefused} {
+		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("test.com.", dns.TypeRRSIG)
+			msg.Rcode = rcode
+			sig, err := dns.NewRR("test.com. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 1 test.com. AAAA")
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			msg.Answer = []dns.RR{sig}
+			out := sanitizePassthroughAnswer(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeRRSIG, Qclass: dns.ClassINET})
+			if len(out.Answer) != 0 {
+				t.Fatalf("a %s response carried answer data: %v", dns.RcodeToString[rcode], out.Answer)
+			}
+		})
+	}
+}
+
+// A truncated answer must lose to a complete negative in the passthrough path:
+// truncation may have cut the records the client asked for, while NODATA is a
+// definite statement about the name.
+func TestPassthroughTruncatedLosesToCompleteNegative(t *testing.T) {
+	truncating := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Truncated = true
+		rr, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::dead")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	nodata := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, truncating)
+	foreign, _ := fakeGroupHandler(t, nodata)
+	s := testServer(t, cn, foreign, false)
+
+	resp := s.Handle(request(dns.TypeAAAA))
+	if resp.Truncated {
+		t.Fatalf("a truncated answer beat a complete NODATA: %v", resp.Answer)
+	}
+}
+
+// The passthrough ranking must keep its early exit for complete answers only.
+func TestPassthroughScoreOrdering(t *testing.T) {
+	complete := new(dns.Msg)
+	complete.SetQuestion("test.com.", dns.TypeAAAA)
+	aaaa, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::1")
+	complete.Answer = []dns.RR{aaaa}
+
+	truncated := complete.Copy()
+	truncated.Truncated = true
+
+	nodata := new(dns.Msg)
+	nodata.SetQuestion("test.com.", dns.TypeAAAA)
+
+	failure := new(dns.Msg)
+	failure.SetQuestion("test.com.", dns.TypeAAAA)
+	failure.Rcode = dns.RcodeServerFailure
+
+	q := dns.Question{Name: "test.com.", Qtype: dns.TypeAAAA, Qclass: dns.ClassINET}
+	if !(passthroughScore(complete, q) > passthroughScore(nodata, q) &&
+		passthroughScore(nodata, q) > passthroughScore(truncated, q) &&
+		passthroughScore(truncated, q) > passthroughScore(failure, q)) {
+		t.Fatalf("ordering broken: complete=%d nodata=%d truncated=%d failure=%d",
+			passthroughScore(complete, q), passthroughScore(nodata, q),
+			passthroughScore(truncated, q), passthroughScore(failure, q))
+	}
+}

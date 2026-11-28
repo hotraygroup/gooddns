@@ -76,7 +76,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 			break
 		}
 	}
-	choice := Choice{TTL: responseTTL(cnIPs, foreignIPs, cn, foreign)}
+	choice := Choice{}
 	switch {
 	case allChina:
 		choice.Response = cn
@@ -110,7 +110,42 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 			choice.Source = SourceForeign
 		}
 	}
+	// The cache lifetime follows the answer that was chosen, not the pool of
+	// answers that were considered. When the policy rejects cn's mixed reply
+	// and selects foreign's negative, the lifetime must come from that
+	// negative's SOA — anchoring it to the rejected group's A TTL would keep a
+	// name denied for the length of an answer nobody is serving.
+	choice.TTL = chosenTTL(choice, cnIPs, foreignIPs, cn, foreign)
 	return choice
+}
+
+// chosenTTL derives the cache lifetime from the selected response. A positive
+// answer uses the min-TTL rule across the groups that carry A records; a
+// negative uses the authority SOA instead (RFC 2308), which the server applies
+// when TTL is 0.
+func chosenTTL(choice Choice, cnIPs, foreignIPs []net.IP, cn, foreign *dns.Msg) time.Duration {
+	if choice.Response == nil {
+		return 0
+	}
+	if len(ARecords(choice.Response)) == 0 {
+		// A negative answer's lifetime comes from its SOA, which the server
+		// reads through NegativeTTL when this returns 0.
+		return 0
+	}
+	// A short TTL is the safer cache lifetime, but only across groups whose
+	// answer is actually in play. Once the policy has rejected a group, its
+	// TTL must not shorten (or extend) the answer being served.
+	switch choice.Source {
+	case SourceCN:
+		if len(cnIPs) > 0 {
+			return minTTL(cn)
+		}
+	case SourceForeign:
+		if len(foreignIPs) > 0 {
+			return minTTL(foreign)
+		}
+	}
+	return min(minTTL(cn), minTTL(foreign))
 }
 
 // negativeScore ranks responses that carry no A records. NOERROR (NODATA or a

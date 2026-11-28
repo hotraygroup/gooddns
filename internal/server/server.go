@@ -212,7 +212,9 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 			if score > bestScore || (score == bestScore && result.group == 0) {
 				best, bestScore = msg, score
 			}
-			if score >= 2 {
+			// Only a complete answer ends the race early; a negative or a
+			// truncated reply still lets the other group finish.
+			if score >= 3 {
 				return msg
 			}
 		}
@@ -220,6 +222,17 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 	return best
 }
 
+// passthroughScore ranks a passthrough answer. Higher is better:
+//
+//	3  a complete answer carrying the requested type
+//	2  a complete negative (NODATA/NXDOMAIN) or a CNAME-only answer
+//	1  a truncated answer
+//	0  a protocol failure
+//
+// A truncated answer sits below a complete negative because truncation may have
+// cut the very records the client asked for, while a NODATA or NXDOMAIN is a
+// definite statement about the name. It still beats a protocol failure: if
+// every upstream is truncated, forwarding TC lets the client retry over TCP.
 func passthroughScore(msg *dns.Msg, question dns.Question) int {
 	if msg == nil {
 		return -1
@@ -228,27 +241,24 @@ func passthroughScore(msg *dns.Msg, question dns.Question) int {
 	case dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeNotImplemented, dns.RcodeFormatError:
 		return 0
 	}
-	if msg.Rcode != dns.RcodeSuccess || len(msg.Answer) == 0 {
-		return 1
-	}
-	// A truncated answer may be missing records, so it never outranks a
-	// complete one. It still scores above a failure: if every upstream is
-	// truncated, forwarding TC lets the client retry over TCP.
 	if msg.Truncated {
 		return 1
+	}
+	if msg.Rcode != dns.RcodeSuccess || len(msg.Answer) == 0 {
+		return 2
 	}
 	for _, rr := range msg.Answer {
 		if rr.Header().Class != question.Qclass {
 			continue
 		}
 		if question.Qtype == dns.TypeANY || rr.Header().Rrtype == question.Qtype {
-			return 2
+			return 3
 		}
 		if _, ok := rr.(*dns.CNAME); ok {
-			return 1
+			return 2
 		}
 	}
-	return 1
+	return 2
 }
 
 // sanitizePassthroughAnswer removes Answer records that cannot belong to the
@@ -301,8 +311,9 @@ func sanitizePassthroughAnswer(msg *dns.Msg, question dns.Question) *dns.Msg {
 			// Admitted in the second pass, where the RRsets that survived are
 			// known. Keeping them here would let a signature outlive the data
 			// it covers. The exception is a query that asked for RRSIGs: then
-			// the signature is the requested data and pass one keeps it.
-			if question.Qtype == dns.TypeRRSIG {
+			// the signature is the requested data and pass one keeps it — but
+			// only on a successful RCODE, like every other answer record.
+			if question.Qtype == dns.TypeRRSIG && msg.Rcode == dns.RcodeSuccess {
 				filtered = append(filtered, rr)
 			}
 			continue

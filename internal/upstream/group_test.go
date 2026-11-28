@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/miekg/dns"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -499,8 +500,8 @@ func TestGroupPositiveAnswerLatency(t *testing.T) {
 
 // A negative answer must not wait out the whole per-upstream budget when the
 // other addresses are silent. The group still must not let a fast negative
-// cancel a peer that is mid-flight, so the wait is bounded by a short grace
-// period rather than the full timeout.
+// cancel a peer that is mid-flight, so the wait is bounded by a grace period
+// derived from the budget rather than the budget itself.
 func TestGroupNegativeReturnsWithinGracePeriod(t *testing.T) {
 	nx := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
@@ -522,8 +523,10 @@ func TestGroupNegativeReturnsWithinGracePeriod(t *testing.T) {
 		t.Fatalf("Query: %v", err)
 	}
 	t.Logf("NXDOMAIN with a silent peer returned in %v (rcode %d)", elapsed, resp.Rcode)
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("NXDOMAIN took %v; a negative answer must not wait out the full budget", elapsed)
+	// The grace is half the 5s budget, capped at negativeGraceCeiling.
+	want := negativeGraceCeiling + 200*time.Millisecond
+	if elapsed > want {
+		t.Fatalf("NXDOMAIN took %v, want at most %v", elapsed, want)
 	}
 	if resp.Rcode != dns.RcodeNameError {
 		t.Fatalf("rcode = %d, want NXDOMAIN", resp.Rcode)
@@ -792,5 +795,136 @@ func TestGroupBetterNegativeReplacesWorse(t *testing.T) {
 				t.Fatalf("rcode = %d, want %d", resp.Rcode, tc.later)
 			}
 		})
+	}
+}
+
+// A reply settles the race only if it carries records that answer the question.
+// Counting any record lets a broken or hostile upstream attach one unrelated
+// record, win the race, and cancel the peer that has the real answer — exactly
+// the class of failure this race logic exists to prevent.
+func TestGroupUnrelatedRecordDoesNotSettle(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func(*dns.Msg) []dns.RR
+	}{
+		{
+			name: "record for another owner",
+			build: func(*dns.Msg) []dns.RR {
+				rr, _ := dns.NewRR("evil.example. 60 IN A 203.0.113.9")
+				return []dns.RR{rr}
+			},
+		},
+		{
+			name: "record in the wrong class",
+			build: func(*dns.Msg) []dns.RR {
+				return []dns.RR{&dns.A{
+					Hdr: dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeA, Class: dns.ClassCHAOS, Ttl: 60},
+					A:   []byte{203, 0, 113, 9},
+				}}
+			},
+		},
+		{
+			name: "record of a type that was not asked for",
+			build: func(*dns.Msg) []dns.RR {
+				rr, _ := dns.NewRR("test.com. 60 IN TXT \"poison\"")
+				return []dns.RR{rr}
+			},
+		},
+		{
+			name: "orphaned signature",
+			build: func(*dns.Msg) []dns.RR {
+				rr, _ := dns.NewRR("test.com. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 test.com. AAAA")
+				return []dns.RR{rr}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			junk := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				m.Answer = tc.build(r)
+				_ = w.WriteMsg(m)
+			})
+			real := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				time.Sleep(300 * time.Millisecond)
+				m := new(dns.Msg)
+				m.SetReply(r)
+				rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+				m.Answer = []dns.RR{rr}
+				_ = w.WriteMsg(m)
+			})
+			g := NewGroup([]string{junk, real}, 5*time.Second)
+
+			req := new(dns.Msg)
+			req.SetQuestion("test.com.", dns.TypeA)
+			resp, err := g.Query(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			var gotReal bool
+			for _, rr := range resp.Answer {
+				if a, ok := rr.(*dns.A); ok && a.Hdr.Class == dns.ClassINET &&
+					strings.EqualFold(a.Hdr.Name, "test.com.") && a.A.String() == "1.1.1.1" {
+					gotReal = true
+				}
+			}
+			if !gotReal {
+				t.Fatalf("the peer with the real answer was cancelled: %v", resp.Answer)
+			}
+		})
+	}
+}
+
+// A healthy peer slower than a fixed short cutoff must still win. This is the
+// cost the grace period trades against: with half the budget it holds for a
+// congested international upstream, but a peer that never answers is cut off
+// before the full budget is spent.
+func TestGroupSlowHealthyPeerWinsInsideGrace(t *testing.T) {
+	nodata := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		_ = w.WriteMsg(m)
+	})
+	// 300ms is beyond a naive fixed 200ms cutoff but well inside half of the
+	// 2s default budget.
+	healthy := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{nodata, healthy}, 2*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(ARecordsIn(resp)) == 0 {
+		t.Fatalf("a 300ms healthy peer was discarded: rcode=%d %v", resp.Rcode, resp.Answer)
+	}
+}
+
+// negativeGrace is half the budget, capped.
+func TestNegativeGraceBoundaries(t *testing.T) {
+	tests := []struct {
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{0, negativeGraceCeiling},
+		{-time.Second, negativeGraceCeiling},
+		{2 * time.Second, time.Second},
+		{5 * time.Second, negativeGraceCeiling},
+		{400 * time.Millisecond, 200 * time.Millisecond},
+		{10 * time.Millisecond, 5 * time.Millisecond},
+	}
+	for _, tc := range tests {
+		if got := negativeGrace(tc.timeout); got != tc.want {
+			t.Errorf("negativeGrace(%v) = %v, want %v", tc.timeout, got, tc.want)
+		}
 	}
 }
