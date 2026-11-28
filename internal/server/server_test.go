@@ -2968,3 +2968,69 @@ func TestPassthroughKeepsTruncationWhenNothingComplete(t *testing.T) {
 		t.Fatalf("TC bit lost when every upstream was truncated: %v", resp.Answer)
 	}
 }
+
+// An RRSIG query and an ANY query both exercise the signature rule from a
+// different angle: the signature may be the requested data, but that must not
+// open a path for unrelated owners or for other record types.
+func TestSanitizeRRSIGQueryCannotBeUsedToInject(t *testing.T) {
+	sig := "test.com. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 1 test.com. AAAA"
+	foreignSig := "evil.example. 300 IN RRSIG A 8 2 300 20300101000000 20200101000000 1 evil.example. AAAA"
+
+	t.Run("RRSIG query", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("test.com.", dns.TypeRRSIG)
+		for _, text := range []string{sig, foreignSig, "test.com. 300 IN A 1.1.1.1"} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		out := sanitizePassthroughAnswer(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeRRSIG, Qclass: dns.ClassINET})
+		var sawOwn bool
+		for _, rr := range out.Answer {
+			switch record := rr.(type) {
+			case *dns.RRSIG:
+				if record.Hdr.Name != "test.com." {
+					t.Fatalf("signature for an unrelated owner survived: %v", record)
+				}
+				sawOwn = true
+			case *dns.A:
+				t.Fatalf("an A record survived an RRSIG query: %v", record)
+			}
+		}
+		if !sawOwn {
+			t.Fatalf("the requested signature was dropped: %v", out.Answer)
+		}
+	})
+
+	t.Run("ANY query", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("test.com.", dns.TypeANY)
+		for _, text := range []string{
+			"test.com. 300 IN A 1.1.1.1",
+			sig,
+			"test.com. 300 IN RRSIG MX 8 2 300 20300101000000 20200101000000 1 test.com. AAAA",
+			foreignSig,
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		out := sanitizePassthroughAnswer(msg, dns.Question{Name: "test.com.", Qtype: dns.TypeANY, Qclass: dns.ClassINET})
+		for _, rr := range out.Answer {
+			sigRecord, ok := rr.(*dns.RRSIG)
+			if !ok {
+				continue
+			}
+			if sigRecord.Hdr.Name != "test.com." {
+				t.Fatalf("signature for an unrelated owner survived: %v", sigRecord)
+			}
+			if sigRecord.TypeCovered == dns.TypeMX {
+				t.Fatalf("signature kept with no covered RRset: %v", sigRecord)
+			}
+		}
+	})
+}
