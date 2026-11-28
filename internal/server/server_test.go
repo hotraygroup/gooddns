@@ -6374,3 +6374,117 @@ func TestChinaFuncMustReturnAStablePointerForTheCacheToWork(t *testing.T) {
 			"the contract changed", got)
 	}
 }
+
+// The zone rule has three sources (Authority SOAs, Answer signing zones, a
+// proof's parent) and two conditional unions added across rounds 19-20. Each
+// case below pins which proofs survive, so a future tightening fails loudly
+// instead of silently dropping a legitimate proof — or quietly admitting one
+// from a zone that never answered.
+func TestSanitizeZoneRuleAcrossCases(t *testing.T) {
+	mk := func(qname string, rcode int) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion(qname, dns.TypeA)
+		msg.Response = true
+		msg.Rcode = rcode
+		return msg
+	}
+	add := func(msg *dns.Msg, toAnswer bool, texts ...string) {
+		for _, text := range texts {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			if toAnswer {
+				msg.Answer = append(msg.Answer, rr)
+			} else {
+				msg.Ns = append(msg.Ns, rr)
+			}
+		}
+	}
+	kept := func(msg *dns.Msg) map[string]bool {
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		got := make(map[string]bool, len(out.Ns))
+		for _, rr := range out.Ns {
+			got[rr.Header().Name] = true
+		}
+		return got
+	}
+
+	cases := []struct {
+		name   string
+		build  func() *dns.Msg
+		want   []string
+		reject []string
+	}{
+		{
+			name: "signed cross-zone chain with a terminal SOA",
+			build: func() *dns.Msg {
+				msg := mk("w.corp.example.", dns.RcodeNameError)
+				add(msg, true,
+					"w.corp.example. 60 IN CNAME cdn.foo.net.",
+					"w.corp.example. 60 IN RRSIG CNAME 8 3 60 20300101000000 20200101000000 1 corp.example. AAAA")
+				add(msg, false,
+					"foo.net. 60 IN SOA ns.foo.net. hm.foo.net. 1 2 3 4 60",
+					"*.foo.net. 60 IN NSEC zz.foo.net. A",
+					"*.corp.example. 60 IN NSEC zz.corp.example. A")
+				return msg
+			},
+			want: []string{"foo.net.", "*.foo.net.", "*.corp.example."},
+		},
+		{
+			name: "two signers admit both zones but not a third",
+			build: func() *dns.Msg {
+				msg := mk("w.corp.example.", dns.RcodeSuccess)
+				add(msg, true,
+					"w.corp.example. 60 IN CNAME cdn.foo.net.",
+					"w.corp.example. 60 IN RRSIG CNAME 8 3 60 20300101000000 20200101000000 1 corp.example. AAAA",
+					"cdn.foo.net. 60 IN A 1.2.3.4",
+					"cdn.foo.net. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 foo.net. AAAA")
+				add(msg, false,
+					"x.foo.net. 60 IN NSEC y.foo.net. A",
+					"x.corp.example. 60 IN NSEC y.corp.example. A",
+					"evil.net. 60 IN NSEC z.evil.net. A")
+				return msg
+			},
+			want:   []string{"x.foo.net.", "x.corp.example."},
+			reject: []string{"evil.net."},
+		},
+		{
+			name: "an unsigned reply uses its SOA zone",
+			build: func() *dns.Msg {
+				msg := mk("a.test.com.", dns.RcodeNameError)
+				add(msg, false,
+					"test.com. 60 IN SOA ns.test.com. hm.test.com. 1 2 3 4 60",
+					"x.test.com. 60 IN NSEC y.test.com. A")
+				return msg
+			},
+			want: []string{"test.com.", "x.test.com."},
+		},
+		{
+			name: "an SOA outside the qname's ancestry is ignored",
+			build: func() *dns.Msg {
+				msg := mk("a.test.com.", dns.RcodeNameError)
+				add(msg, false,
+					"other.example. 60 IN SOA ns.other.example. hm.other.example. 1 2 3 4 60",
+					"x.other.example. 60 IN NSEC y.other.example. A")
+				return msg
+			},
+			reject: []string{"other.example.", "x.other.example."},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := kept(tc.build())
+			for _, name := range tc.want {
+				if !got[name] {
+					t.Fatalf("%s was dropped: kept %v", name, got)
+				}
+			}
+			for _, name := range tc.reject {
+				if got[name] {
+					t.Fatalf("%s was admitted: kept %v", name, got)
+				}
+			}
+		})
+	}
+}
