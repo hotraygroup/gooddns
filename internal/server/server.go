@@ -170,17 +170,17 @@ func hasAAAA(records []dns.RR) bool {
 // this reply end the race, or would accepting it cancel a peer whose answer
 // survives?
 //
-// A CNAME counts as surviving. The filter keeps it, and a CNAME chain is how a
-// client learns the alias even when the address records beneath it were the
-// AAAA records that got removed — dropping it turned a resolvable name into
-// SERVFAIL. A signature alone does not count: filterIPv6Records removes the
-// signature of every RRset it rewrote, so a reply of nothing but orphaned
-// signatures has no data left to validate or use.
+// It mirrors filterIPv6Records rather than approximating it. The filter removes
+// AAAA records and strips the ipv6hint key from SVCB/HTTPS; a signature goes
+// only when the RRset it covers was one of those rewritten. Counting every
+// RRSIG as removed made an RRSIG query — whose whole answer is signatures, and
+// whose AAAA records the sanitizer had already dropped before the filter ran —
+// look emptied, so a legitimate signature RRset lost to a peer's NODATA.
 //
-// The scan covers the whole section. The previous version returned true on the
-// first record that was not an AAAA, so `RRSIG(TXT), AAAA` — an ordinary DNSSEC
-// answer — was pronounced survivable while the filter erased its only address.
-func survivesIPv6Filter(msg *dns.Msg) bool {
+// A CNAME counts as surviving: the filter keeps it, and it is how the client
+// learns the alias even when the addresses beneath it were AAAA records that
+// got removed.
+func survivesIPv6Filter(msg *dns.Msg, question dns.Question) bool {
 	if msg == nil {
 		return false
 	}
@@ -193,11 +193,27 @@ func survivesIPv6Filter(msg *dns.Msg) bool {
 		// Untouched by the filter, and a negative answer is a legitimate result.
 		return true
 	}
+	// Use the filter's own key computation rather than modelling it here. Every
+	// bug this predicate has had came from deriving the rule in a second place.
+	// The filter itself cannot be called: it rewrites SVCB/HTTPS values in
+	// place, and doing that here would strip the hints before it ever runs.
+	rewritten := ipv6Rewrites(msg.Answer)
 	for _, rr := range msg.Answer {
-		switch rr.(type) {
-		case *dns.AAAA, *dns.RRSIG:
-			// AAAA is removed; a signature is dropped with the RRset it covers.
-			// Neither keeps the reply usable on its own.
+		switch record := rr.(type) {
+		case *dns.AAAA:
+			// Removed.
+		case *dns.RRSIG:
+			// A signature survives only if the filter leaves it *and* it is the
+			// data the client asked for. For an RRSIG query the signature RRset
+			// is the answer, so it counts; for any other query a signature that
+			// outlived its RRset is not usable data.
+			key := rrKey{strings.ToLower(record.Hdr.Name), record.TypeCovered, record.Hdr.Class}
+			if _, gone := rewritten[key]; gone {
+				continue
+			}
+			if question.Qtype == dns.TypeRRSIG {
+				return true
+			}
 		default:
 			// A, CNAME, and every SVCB/HTTPS record survive — the filter
 			// rewrites the latter's value list, it does not drop the record.
@@ -389,7 +405,7 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 		// sanitizer drops (an A at an unrelated owner, an OPT, a DNAME for an
 		// address query) must not make an erased answer look survivable.
 		decisive = func(msg *dns.Msg) bool {
-			return survivesIPv6Filter(sanitizePassthroughAnswer(msg, question))
+			return survivesIPv6Filter(sanitizePassthroughAnswer(msg, question), question)
 		}
 	}
 	ch, cancel := s.startQueries(ctx, req, decisive, decisive)
@@ -1442,34 +1458,11 @@ func noUsableAnswer(records []dns.RR) bool {
 // they no longer validate against the rewritten records. The boolean reports
 // whether any answer payload was modified, not whether a signature was dropped.
 func filterIPv6Records(records []dns.RR) ([]dns.RR, bool) {
-	// Keyed by (owner, type): only the RRset that was actually rewritten loses
-	// its signature. Keying by type alone would drop the signature of every
-	// untouched RRset of that type in the section, leaving records that are
-	// still valid without a way to validate them.
-	modified := make(map[rrKey]bool, 2)
-	changed := false
-	for _, rr := range records {
-		hdr := rr.Header()
-		key := rrKey{strings.ToLower(hdr.Name), hdr.Rrtype, hdr.Class}
-		switch record := rr.(type) {
-		case *dns.AAAA:
-			modified[key] = true
-			changed = true
-		case *dns.SVCB:
-			if usesIPv6Hint(record.Value) {
-				modified[key] = true
-				changed = true
-			}
-		case *dns.HTTPS:
-			if usesIPv6Hint(record.Value) {
-				modified[key] = true
-				changed = true
-			}
-		}
-	}
+	modified := ipv6Rewrites(records)
 	if len(modified) == 0 {
 		return records, false
 	}
+	changed := true
 	filtered := make([]dns.RR, 0, len(records))
 	for _, rr := range records {
 		switch record := rr.(type) {
@@ -1480,13 +1473,44 @@ func filterIPv6Records(records []dns.RR) ([]dns.RR, bool) {
 		case *dns.HTTPS:
 			record.Value = withoutIPv6Hints(record.Value)
 		case *dns.RRSIG:
-			if modified[rrKey{strings.ToLower(record.Hdr.Name), record.TypeCovered, record.Hdr.Class}] {
+			key := rrKey{strings.ToLower(record.Hdr.Name), record.TypeCovered, record.Hdr.Class}
+			if _, gone := modified[key]; gone {
 				continue
 			}
 		}
 		filtered = append(filtered, rr)
 	}
 	return filtered, changed
+}
+
+// ipv6Rewrites returns the RRsets filterIPv6Records will rewrite, keyed by
+// (owner, type, class). It is the one place that rule lives: the filter uses it
+// to decide which signatures to drop, and survivesIPv6Filter uses it to predict
+// what the filter will leave behind.
+//
+// Keyed by the full RRset identity: only the RRset actually rewritten loses its
+// signature. Keying by type alone would drop the signature of every untouched
+// RRset of that type in the section, leaving records still valid but with no
+// way to validate them.
+func ipv6Rewrites(records []dns.RR) map[rrKey]struct{} {
+	rewritten := make(map[rrKey]struct{}, 2)
+	for _, rr := range records {
+		hdr := rr.Header()
+		key := rrKey{strings.ToLower(hdr.Name), hdr.Rrtype, hdr.Class}
+		switch record := rr.(type) {
+		case *dns.AAAA:
+			rewritten[key] = struct{}{}
+		case *dns.SVCB:
+			if usesIPv6Hint(record.Value) {
+				rewritten[key] = struct{}{}
+			}
+		case *dns.HTTPS:
+			if usesIPv6Hint(record.Value) {
+				rewritten[key] = struct{}{}
+			}
+		}
+	}
+	return rewritten
 }
 
 // usesIPv6Hint reports whether a SVCB/HTTPS value list carries an ipv6hint,

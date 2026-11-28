@@ -4875,7 +4875,7 @@ func TestSurvivesIPv6FilterMirrorsTheFilter(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := survivesIPv6Filter(tc.msg); got != tc.want {
+			if got := survivesIPv6Filter(tc.msg, tc.msg.Question[0]); got != tc.want {
 				t.Fatalf("survives = %v, want %v", got, tc.want)
 			}
 		})
@@ -5154,7 +5154,7 @@ func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 				msg.Answer = append(msg.Answer, rr)
 			}
 
-			predicted := survivesIPv6Filter(msg)
+			predicted := survivesIPv6Filter(msg, msg.Question[0])
 			filtered := msg.Copy()
 			filterIPv6Response(filtered, "t.test.")
 			// The oracle is the filter's own output, read the way the caller
@@ -5183,7 +5183,7 @@ func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 				Answer: msg.Answer,
 				Ns:     []dns.RR{},
 				Extra:  []dns.RR{},
-			}) {
+			}, msg.Question[0]) {
 				t.Fatalf("%s: prediction changed when only Authority/Additional were removed", name)
 			}
 		}
@@ -5939,6 +5939,66 @@ func TestRankNeverInvertsTheScore(t *testing.T) {
 				t.Fatalf("score inverted: %v scores %d rank %d, %v scores %d rank %d",
 					a.Answer, sa, ra, b.Answer, sb, rb)
 			}
+		}
+	}
+}
+
+// An RRSIG query's answer is signatures. The sanitizer drops the AAAA records
+// (none were asked for), so by the time the IPv6 filter runs nothing it covers
+// has been rewritten and every signature survives. The predicate counted all
+// signatures as removed, so with drop-ipv6 on a legitimate signature RRset was
+// ranked as filter-emptied and lost to a peer's NODATA — 300 ms and an empty
+// answer instead of 1 ms and the signatures.
+//
+// The predicate now shares ipv6Rewrites with the filter, so "which RRsets will
+// be rewritten" is defined once.
+func TestDropIPv6KeepsAnRRSIGAnswer(t *testing.T) {
+	// Only the RRSIG query: it is the one whose whole answer is signatures. For
+	// any other qtype a lone signature is not data the client asked for, so the
+	// sanitizer drops it and there is nothing to keep.
+	{
+		for _, drop := range []bool{true, false} {
+			t.Run(fmt.Sprintf("drop=%v", drop), func(t *testing.T) {
+				sig := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+					msg := new(dns.Msg)
+					msg.SetReply(req)
+					rr, _ := dns.NewRR("www.probe.test. 60 IN RRSIG A 8 3 60 " +
+						"20300101000000 20200101000000 1 probe.test. AAAA")
+					msg.Answer = []dns.RR{rr}
+					return msg
+				})
+				nodata := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+					time.Sleep(300 * time.Millisecond)
+					msg := new(dns.Msg)
+					msg.SetReply(req)
+					soa, _ := dns.NewRR("probe.test. 60 IN SOA ns.probe.test. hm.probe.test. 1 2 3 4 60")
+					msg.Ns = []dns.RR{soa}
+					return msg
+				})
+				s := New(Options{UpstreamTimeout: time.Second, DropIPv6: drop},
+					upstream.NewGroup([]string{sig}, time.Second),
+					upstream.NewGroup([]string{nodata}, time.Second),
+					func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+				req := new(dns.Msg)
+				req.SetQuestion("www.probe.test.", dns.TypeRRSIG)
+				start := time.Now()
+				resp := s.Handle(req)
+				elapsed := time.Since(start)
+
+				if len(resp.Answer) == 0 {
+					t.Fatalf("the answer was lost to the peer's negative: %v", resp.Ns)
+				}
+				if elapsed > 200*time.Millisecond {
+					t.Fatalf("took %v: the fast reply did not settle the race", elapsed.Round(time.Millisecond))
+				}
+				// drop-ipv6 must not have leaked anything it removes.
+				for _, rr := range resp.Answer {
+					if rr.Header().Rrtype == dns.TypeAAAA {
+						t.Fatalf("drop-ipv6 leaked an AAAA record: %v", rr)
+					}
+				}
+			})
 		}
 	}
 }
