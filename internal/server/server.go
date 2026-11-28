@@ -596,14 +596,22 @@ func classMatches(recordClass, qclass uint16) bool {
 // the chain loops or when one owner declares conflicting targets.
 func cnameChain(answer []dns.RR, qname string, qclass uint16) (chain []string, owners map[string]string, ok bool) {
 	owners = make(map[string]string, len(answer))
+	// A conflicting target only invalidates the answer when the question
+	// reaches that owner. A CNAME for an unrelated name is discarded like any
+	// other unsolicited record; letting it fail the whole reply turned a valid
+	// A record into SERVFAIL.
+	conflicts := make(map[string]struct{})
 	for _, rr := range answer {
 		cname, isCNAME := rr.(*dns.CNAME)
 		if !isCNAME || !classMatches(cname.Hdr.Class, qclass) {
 			continue
 		}
 		owner, target := strings.ToLower(cname.Hdr.Name), strings.ToLower(cname.Target)
-		if previous, exists := owners[owner]; exists && previous != target {
-			return nil, nil, false
+		if previous, exists := owners[owner]; exists {
+			if previous != target {
+				conflicts[owner] = struct{}{}
+			}
+			continue
 		}
 		owners[owner] = target
 	}
@@ -612,6 +620,9 @@ func cnameChain(answer []dns.RR, qname string, qclass uint16) (chain []string, o
 		target, exists := owners[name]
 		if !exists {
 			break
+		}
+		if _, ambiguous := conflicts[name]; ambiguous {
+			return nil, nil, false
 		}
 		if _, duplicate := seen[target]; duplicate {
 			// Also stops CNAME loops.

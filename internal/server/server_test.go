@@ -4740,3 +4740,56 @@ func TestSurvivesIPv6FilterMirrorsTheFilter(t *testing.T) {
 			resp.Rcode, dns.RcodeToString[resp.Rcode])
 	}
 }
+
+// A CNAME conflict only invalidates the answer when the question reaches that
+// owner. An unrelated CNAME for another name is unsolicited data the sanitizer
+// drops like any other; letting it fail the whole reply turned a valid A record
+// into SERVFAIL while an unrelated CNAME *loop* was already harmless —
+// an asymmetry no client could predict.
+func TestSanitizeIgnoresConflictsOutsideTheChain(t *testing.T) {
+	q := dns.Question{Name: "t.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+
+	t.Run("unrelated conflicting CNAMEs do not discard the answer", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeA)
+		msg.Response = true
+		for _, text := range []string{
+			"t.test. 60 IN A 1.2.3.4",
+			"x.example.org. 60 IN CNAME a.example.org.",
+			"x.example.org. 60 IN CNAME b.example.org.",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		out := sanitizeAResponse(msg, q)
+		if out == nil || len(out.Answer) != 1 {
+			t.Fatalf("the valid A record was discarded: %v", out)
+		}
+		if _, isA := out.Answer[0].(*dns.A); !isA {
+			t.Fatalf("kept %v, want the A record", out.Answer[0])
+		}
+	})
+
+	t.Run("a conflict on the chain still invalidates the answer", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeA)
+		msg.Response = true
+		for _, text := range []string{
+			"t.test. 60 IN CNAME a.test.",
+			"t.test. 60 IN CNAME b.test.",
+			"a.test. 60 IN A 1.2.3.4",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		if out := sanitizeAResponse(msg, q); out != nil {
+			t.Fatalf("a conflicting chain was kept: %v", out.Answer)
+		}
+	})
+}
