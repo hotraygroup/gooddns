@@ -1034,10 +1034,22 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 		return answerIsAllChina(msg, china)
 	}
 	cnResp, foreignResp := s.queryBoth(ctx, req, cnDecisive)
+	// Capture the raw answer sizes before sanitizing: a reply whose whole answer
+	// the sanitizer strips is not a NODATA, and Select needs to tell them apart.
+	// The sanitizers rewrite their arguments in place.
+	sanitizedAway := selector.Stripped{
+		CN:      strippedToNothing(cnResp),
+		Foreign: strippedToNothing(foreignResp),
+	}
 	cnResp = sanitizeAResponse(cnResp, question)
 	foreignResp = sanitizeAResponse(foreignResp, question)
+	// A reply is "stripped" only if it is still a success with an empty answer
+	// after sanitizing. strippedToNothing measured the raw side; complete the
+	// pair here, where both halves are visible.
+	sanitizedAway.CN = sanitizedAway.CN && emptySuccess(cnResp)
+	sanitizedAway.Foreign = sanitizedAway.Foreign && emptySuccess(foreignResp)
 
-	choice := selector.Select(cnResp, foreignResp, china)
+	choice := selector.Select(cnResp, foreignResp, china, sanitizedAway)
 	if choice.Response == nil {
 		return errorResponse(req, dns.RcodeServerFailure)
 	}
@@ -1846,4 +1858,16 @@ func closeServers(servers []*dns.Server) {
 		}
 		_ = srv.Shutdown()
 	}
+}
+
+// strippedToNothing reports whether msg carried answer records before the
+// sanitizer ran. Combined with emptySuccess it marks a reply whose every record
+// the sanitizer removed — junk the upstream should not have sent, not a NODATA.
+func strippedToNothing(msg *dns.Msg) bool {
+	return msg != nil && len(msg.Answer) > 0
+}
+
+// emptySuccess reports whether msg is a NOERROR with no records left.
+func emptySuccess(msg *dns.Msg) bool {
+	return msg != nil && msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0
 }

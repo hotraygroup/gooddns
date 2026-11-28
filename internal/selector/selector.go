@@ -59,7 +59,7 @@ func responded(msg *dns.Msg) bool {
 	}
 }
 
-func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
+func Select(cn, foreign *dns.Msg, china *chnroute.Set, stripped Stripped) Choice {
 	// A message that is not a response is not a candidate at all. Every branch
 	// below reasons about the records it carries, and a query echoed back with
 	// an answer section would otherwise pass for an answer — the A-records
@@ -76,11 +76,13 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 	// moment's failure, not a better answer, and must not demote a truncated
 	// reply that at least carries records. When nothing complete exists,
 	// forwarding TC=1 is the honest reply: the client retries over TCP.
-	complete := func(m *dns.Msg) bool { return m != nil && !m.Truncated && responded(m) }
+	complete := func(m *dns.Msg, stripped bool) bool {
+		return m != nil && !m.Truncated && responded(m) && !stripped
+	}
 	switch {
-	case truncated(cn) && complete(foreign):
+	case truncated(cn) && complete(foreign, stripped.Foreign):
 		cn = nil
-	case truncated(foreign) && complete(cn):
+	case truncated(foreign) && complete(cn, stripped.CN):
 		foreign = nil
 	}
 	cnIPs, foreignIPs := ARecords(cn), ARecords(foreign)
@@ -117,7 +119,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
 	default:
 		// No group returned an A record. Preserve a negative or CNAME-only
 		// answer instead of turning every NXDOMAIN/NODATA into SERVFAIL.
-		cnScore, foreignScore := negativeScore(cn), negativeScore(foreign)
+		cnScore, foreignScore := negativeScore(cn, stripped.CN), negativeScore(foreign, stripped.Foreign)
 		switch {
 		case cnScore >= 0 && cnScore >= foreignScore:
 			choice.Response = cn
@@ -184,18 +186,36 @@ func hasARecord(msg *dns.Msg) bool {
 // must answer SERVFAIL rather than relay an upstream's refusal as if it were a
 // statement about the domain. A refusal describes the configured server, not
 // the name, and telling the client otherwise is misleading.
-func negativeScore(msg *dns.Msg) int {
+func negativeScore(msg *dns.Msg, stripped bool) int {
 	if msg == nil {
 		return -1
 	}
 	switch msg.Rcode {
 	case dns.RcodeSuccess:
+		if stripped {
+			// The sanitizer removed every record. The upstream sent data it had
+			// no business sending, and the client would get an empty answer with
+			// no SOA — not a statement about the name. Below even an NXDOMAIN,
+			// which at least tells the client something true and can be cached.
+			return 0
+		}
 		return 2
 	case dns.RcodeNameError:
 		return 1
 	default:
 		return -1
 	}
+}
+
+// Stripped marks a group whose reply the sanitizer emptied of records it never
+// asked for. Select needs this to tell junk from a genuine NODATA: both arrive
+// as a NOERROR with an empty Answer, and only the caller saw the raw reply.
+//
+// Without it a broken or compromised upstream could mask the peer's NXDOMAIN
+// and install a false cached NODATA for the SOA's lifetime.
+type Stripped struct {
+	CN      bool
+	Foreign bool
 }
 
 // NegativeTTL returns how long a negative answer may be cached, following RFC

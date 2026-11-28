@@ -43,7 +43,7 @@ func msgWithCNAMEAndA(cname, ip string) *dns.Msg {
 
 func TestSelectAllChina(t *testing.T) {
 	cn := msgWithA("1.1.1.1", "223.5.5.5")
-	got := Select(cn, msgWithA("8.8.8.8"), testChinaSet(t))
+	got := Select(cn, msgWithA("8.8.8.8"), testChinaSet(t), Stripped{})
 	if got.Source != SourceCN || got.Response != cn {
 		t.Fatalf("got %+v", got)
 	}
@@ -51,41 +51,41 @@ func TestSelectAllChina(t *testing.T) {
 func TestSelectNilChinaSetTreatsCNAnswerAsForeign(t *testing.T) {
 	cn := msgWithA("1.1.1.1")
 	foreign := msgWithA("9.9.9.9")
-	got := Select(cn, foreign, nil)
+	got := Select(cn, foreign, nil, Stripped{})
 	if got.Source != SourceForeign || got.Response != foreign {
 		t.Fatalf("got %+v, want foreign response without China data", got)
 	}
 }
 func TestSelectMixedRejectsCN(t *testing.T) {
 	cn, foreign := msgWithA("1.1.1.1", "8.8.8.8"), msgWithA("9.9.9.9")
-	got := Select(cn, foreign, testChinaSet(t))
+	got := Select(cn, foreign, testChinaSet(t), Stripped{})
 	if got.Source != SourceForeign || got.Response != foreign {
 		t.Fatalf("got %+v", got)
 	}
 }
 func TestSelectCNFailedUsesForeign(t *testing.T) {
 	foreign := msgWithA("9.9.9.9")
-	got := Select(nil, foreign, testChinaSet(t))
+	got := Select(nil, foreign, testChinaSet(t), Stripped{})
 	if got.Source != SourceForeign || got.Response != foreign {
 		t.Fatalf("got %+v", got)
 	}
 }
 func TestSelectForeignFailedFallsBackToCN(t *testing.T) {
 	cn := msgWithA("1.1.1.1")
-	got := Select(cn, nil, testChinaSet(t))
+	got := Select(cn, nil, testChinaSet(t), Stripped{})
 	if got.Source != SourceCN || got.Response != cn {
 		t.Fatalf("got %+v", got)
 	}
 }
 func TestSelectBothFailed(t *testing.T) {
-	got := Select(nil, nil, testChinaSet(t))
+	got := Select(nil, nil, testChinaSet(t), Stripped{})
 	if got.Response != nil || got.Source != "" {
 		t.Fatalf("got %+v", got)
 	}
 }
 func TestSelectCNMixedForeignFailedFallsBackToCN(t *testing.T) {
 	cn := msgWithA("1.1.1.1", "8.8.8.8")
-	got := Select(cn, nil, testChinaSet(t))
+	got := Select(cn, nil, testChinaSet(t), Stripped{})
 	if got.Source != SourceCN || got.Response != cn {
 		t.Fatalf("got %+v", got)
 	}
@@ -97,14 +97,14 @@ func TestSelectCNWithoutARecords(t *testing.T) {
 	rr, _ := dns.NewRR("example.com. 300 IN CNAME alias.example.com.")
 	cn.Answer = append(cn.Answer, rr)
 	foreign := msgWithA("9.9.9.9")
-	got := Select(cn, foreign, testChinaSet(t))
+	got := Select(cn, foreign, testChinaSet(t), Stripped{})
 	if got.Source != SourceForeign || got.Response != foreign {
 		t.Fatalf("got %+v", got)
 	}
 }
 func TestSelectZeroIPSkipped(t *testing.T) {
 	cn := msgWithA("0.0.0.0", "1.1.1.1")
-	got := Select(cn, nil, testChinaSet(t))
+	got := Select(cn, nil, testChinaSet(t), Stripped{})
 	if got.Source != SourceCN || got.Response != cn {
 		t.Fatalf("got %+v", got)
 	}
@@ -112,14 +112,14 @@ func TestSelectZeroIPSkipped(t *testing.T) {
 func TestSelectOnlyZeroIPIsNoARecords(t *testing.T) {
 	cn := msgWithA("0.0.0.0")
 	foreign := msgWithA("9.9.9.9")
-	got := Select(cn, foreign, testChinaSet(t))
+	got := Select(cn, foreign, testChinaSet(t), Stripped{})
 	if got.Source != SourceForeign || got.Response != foreign {
 		t.Fatalf("got %+v", got)
 	}
 }
 func TestSelectCNAMECounted(t *testing.T) {
 	cn := msgWithCNAMEAndA("alias.example.com.", "1.1.1.1")
-	got := Select(cn, nil, testChinaSet(t))
+	got := Select(cn, nil, testChinaSet(t), Stripped{})
 	if got.Source != SourceCN || got.Response != cn {
 		t.Fatalf("got %+v", got)
 	}
@@ -128,7 +128,7 @@ func TestSelectTTLMatchesResponse(t *testing.T) {
 	cn, foreign := msgWithA("1.1.1.1"), msgWithA("9.9.9.9")
 	cn.Answer[0].Header().Ttl = 120
 	foreign.Answer[0].Header().Ttl = 300
-	got := Select(cn, foreign, testChinaSet(t))
+	got := Select(cn, foreign, testChinaSet(t), Stripped{})
 	if got.TTL != 120*time.Second {
 		t.Fatalf("TTL = %v", got.TTL)
 	}
@@ -142,7 +142,7 @@ func TestSelectTTLFollowsTheChosenGroup(t *testing.T) {
 	cn, foreign := msgWithA("1.1.1.1"), msgWithA("9.9.9.9")
 	cn.Answer[0].Header().Ttl = 300
 	foreign.Answer[0].Header().Ttl = 60
-	got := Select(cn, foreign, testChinaSet(t))
+	got := Select(cn, foreign, testChinaSet(t), Stripped{})
 	if got.Source != SourceCN {
 		t.Fatalf("Source = %v, want cn", got.Source)
 	}
@@ -154,7 +154,7 @@ func TestSelectTTLFollowsTheChosenGroup(t *testing.T) {
 	mixed := msgWithA("1.1.1.1", "8.8.8.8")
 	mixed.Answer[0].Header().Ttl = 300
 	mixed.Answer[1].Header().Ttl = 300
-	chosen := Select(mixed, foreign, testChinaSet(t))
+	chosen := Select(mixed, foreign, testChinaSet(t), Stripped{})
 	if chosen.Source != SourceForeign {
 		t.Fatalf("Source = %v, want foreign", chosen.Source)
 	}
@@ -175,7 +175,7 @@ func TestSelectNegativeChoiceHasNoAnswerTTL(t *testing.T) {
 	nxdomain.Response = true
 	nxdomain.Rcode = dns.RcodeNameError
 
-	got := Select(mixed, nxdomain, testChinaSet(t))
+	got := Select(mixed, nxdomain, testChinaSet(t), Stripped{})
 	if got.Source != SourceForeign {
 		t.Fatalf("Source = %v, want foreign's negative", got.Source)
 	}
@@ -187,12 +187,12 @@ func TestSelectNegativeChoiceHasNoAnswerTTL(t *testing.T) {
 func TestSelectTTLUsesTheOnlySuccessfulGroup(t *testing.T) {
 	cn := msgWithA("1.1.1.1")
 	cn.Answer[0].Header().Ttl = 300
-	if got := Select(cn, nil, testChinaSet(t)); got.TTL != 300*time.Second {
+	if got := Select(cn, nil, testChinaSet(t), Stripped{}); got.TTL != 300*time.Second {
 		t.Fatalf("CN-only TTL = %v, want 300s", got.TTL)
 	}
 	foreign := msgWithA("9.9.9.9")
 	foreign.Answer[0].Header().Ttl = 60
-	if got := Select(nil, foreign, testChinaSet(t)); got.TTL != 60*time.Second {
+	if got := Select(nil, foreign, testChinaSet(t), Stripped{}); got.TTL != 60*time.Second {
 		t.Fatalf("foreign-only TTL = %v, want 60s", got.TTL)
 	}
 }
@@ -271,7 +271,7 @@ func TestSelectIgnoresTruncatedAnswer(t *testing.T) {
 	cn.Truncated = true
 	foreign := msgWithA("8.8.8.8")
 
-	choice := Select(cn, foreign, testChinaSet(t))
+	choice := Select(cn, foreign, testChinaSet(t), Stripped{})
 	if choice.Response == nil {
 		t.Fatal("no response selected")
 	}
@@ -289,7 +289,7 @@ func TestSelectKeepsTruncationWhenNoCompleteAnswerExists(t *testing.T) {
 	foreign := msgWithA("8.8.8.8")
 	foreign.Truncated = true
 
-	choice := Select(cn, foreign, testChinaSet(t))
+	choice := Select(cn, foreign, testChinaSet(t), Stripped{})
 	if choice.Response == nil {
 		t.Fatal("dropped both truncated answers; the client cannot learn to retry over TCP")
 	}
@@ -307,17 +307,17 @@ func TestSelectFallsBackToNegativeAnswers(t *testing.T) {
 	nodata.SetQuestion("empty.example.", dns.TypeA)
 	nodata.Response = true
 
-	got := Select(nxdomain, nxdomain.Copy(), testChinaSet(t))
+	got := Select(nxdomain, nxdomain.Copy(), testChinaSet(t), Stripped{})
 	if got.Response != nxdomain || got.Source != SourceCN {
 		t.Fatalf("both NXDOMAIN: got %+v, want CN NXDOMAIN", got)
 	}
 
-	got = Select(nxdomain, nodata, testChinaSet(t))
+	got = Select(nxdomain, nodata, testChinaSet(t), Stripped{})
 	if got.Response != nodata || got.Source != SourceForeign {
 		t.Fatalf("CN NXDOMAIN vs foreign NODATA: got %+v, want foreign NODATA", got)
 	}
 
-	got = Select(nodata, nxdomain, testChinaSet(t))
+	got = Select(nodata, nxdomain, testChinaSet(t), Stripped{})
 	if got.Response != nodata || got.Source != SourceCN {
 		t.Fatalf("CN NODATA vs foreign NXDOMAIN: got %+v, want CN NODATA", got)
 	}
@@ -334,7 +334,7 @@ func TestSelectOnlyNonAnswerCNAMEUsesItAsFallback(t *testing.T) {
 	foreign.Response = true
 	foreign.Rcode = dns.RcodeNameError
 
-	got := Select(cn, foreign, testChinaSet(t))
+	got := Select(cn, foreign, testChinaSet(t), Stripped{})
 	if got.Response != cn || got.Source != SourceCN {
 		t.Fatalf("got %+v, want the CN CNAME answer", got)
 	}
@@ -406,7 +406,7 @@ func TestSelectKeepsTruncatedAnswerWhenOtherGroupFailed(t *testing.T) {
 		return m
 	}
 
-	choice := Select(truncatedWithA("1.1.1.1"), nil, testChinaSet(t))
+	choice := Select(truncatedWithA("1.1.1.1"), nil, testChinaSet(t), Stripped{})
 	if choice.Response == nil {
 		t.Fatal("discarded the only available answer because the foreign group failed")
 	}
@@ -414,7 +414,7 @@ func TestSelectKeepsTruncatedAnswerWhenOtherGroupFailed(t *testing.T) {
 		t.Fatal("kept answer lost its TC bit")
 	}
 
-	choice = Select(nil, truncatedWithA("8.8.8.8"), testChinaSet(t))
+	choice = Select(nil, truncatedWithA("8.8.8.8"), testChinaSet(t), Stripped{})
 	if choice.Response == nil {
 		t.Fatal("discarded the only available answer because the cn group failed")
 	}
@@ -453,7 +453,7 @@ func TestSelectTruncationIsNilSafe(t *testing.T) {
 					t.Fatalf("Select panicked: %v", r)
 				}
 			}()
-			Select(tc.cn, tc.foreign, testChinaSet(t))
+			Select(tc.cn, tc.foreign, testChinaSet(t), Stripped{})
 		})
 	}
 }
@@ -487,7 +487,7 @@ func TestSelectPolicyMatchesStatedRules(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Select(tc.cn, tc.foreign, china); got.Source != tc.want {
+			if got := Select(tc.cn, tc.foreign, china, Stripped{}); got.Source != tc.want {
 				t.Fatalf("source = %s, want %s", got.Source, tc.want)
 			}
 		})
@@ -523,7 +523,7 @@ func TestSelectRejectsMixedCNEvenWhenForeignAnswered(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			choice := Select(mixedCN, tc.foreign, testChinaSet(t))
+			choice := Select(mixedCN, tc.foreign, testChinaSet(t), Stripped{})
 			if choice.Response == nil {
 				return // SERVFAIL is a defensible outcome here
 			}
@@ -538,7 +538,7 @@ func TestSelectRejectsMixedCNEvenWhenForeignAnswered(t *testing.T) {
 // is: the fallback rule still applies, mixed or not.
 func TestSelectUsesMixedCNWhenForeignFailedEntirely(t *testing.T) {
 	mixedCN := msgWithA("1.1.1.1", "8.8.8.8")
-	choice := Select(mixedCN, nil, testChinaSet(t))
+	choice := Select(mixedCN, nil, testChinaSet(t), Stripped{})
 	if choice.Response == nil || choice.Source != SourceCN {
 		t.Fatalf("source = %s, want the only answer available", choice.Source)
 	}
@@ -555,7 +555,7 @@ func TestSelectFailureDoesNotDemoteTruncated(t *testing.T) {
 		foreign.Response = true
 		foreign.Rcode = rcode
 
-		choice := Select(truncatedCN, foreign, testChinaSet(t))
+		choice := Select(truncatedCN, foreign, testChinaSet(t), Stripped{})
 		if choice.Response == nil {
 			t.Fatalf("%s: no response selected", dns.RcodeToString[rcode])
 		}
@@ -587,14 +587,14 @@ func TestChosenTTLShapes(t *testing.T) {
 			t.Fatalf("parse: %v", err)
 		}
 		m.Answer = []dns.RR{rr}
-		if got := Select(m, nil, china); got.TTL != 300*time.Second {
+		if got := Select(m, nil, china, Stripped{}); got.TTL != 300*time.Second {
 			t.Fatalf("TTL = %v, want 300s", got.TTL)
 		}
 	})
 
 	t.Run("foreign choice uses the foreign group's TTL", func(t *testing.T) {
 		foreign := withTTL(msgWithA("9.9.9.9"), 60)
-		if got := Select(nil, foreign, china); got.TTL != 60*time.Second {
+		if got := Select(nil, foreign, china, Stripped{}); got.TTL != 60*time.Second {
 			t.Fatalf("TTL = %v, want 60s", got.TTL)
 		}
 	})
@@ -605,7 +605,7 @@ func TestChosenTTLShapes(t *testing.T) {
 		nxdomain.SetQuestion("x.example.", dns.TypeA)
 		nxdomain.Response = true
 		nxdomain.Rcode = dns.RcodeNameError
-		got := Select(mixed, nxdomain, china)
+		got := Select(mixed, nxdomain, china, Stripped{})
 		if got.Source != SourceForeign || got.TTL != 0 {
 			t.Fatalf("source=%s TTL=%v, want foreign with TTL 0", got.Source, got.TTL)
 		}
@@ -628,14 +628,14 @@ func TestSelectIgnoresMessagesThatAreNotResponses(t *testing.T) {
 	foreign := msgWithA("9.9.9.9")
 	foreign.Answer[0].Header().Ttl = 60
 
-	got := Select(query, foreign, china)
+	got := Select(query, foreign, china, Stripped{})
 	if got.Source != SourceForeign {
 		t.Fatalf("Source = %v, want the real reply: a QR=0 message is not an answer", got.Source)
 	}
 
 	// With no real reply available it must produce nothing at all, not echo the
 	// query back to the caller.
-	if got := Select(query, nil, china); got.Response != nil {
+	if got := Select(query, nil, china, Stripped{}); got.Response != nil {
 		t.Fatalf("Select returned a QR=0 message as the answer: %v", got.Response)
 	}
 }

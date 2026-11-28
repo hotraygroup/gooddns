@@ -3808,7 +3808,7 @@ func TestAnswerIsAllChinaMatchesSelect(t *testing.T) {
 			sanitized := sanitizeAResponse(msg.Copy(), question)
 			selectsCN := false
 			if sanitized != nil {
-				selectsCN = selector.Select(sanitized, foreignWithA.Copy(), china).Source == selector.SourceCN
+				selectsCN = selector.Select(sanitized, foreignWithA.Copy(), china, selector.Stripped{}).Source == selector.SourceCN
 			}
 			if predicate != selectsCN {
 				t.Fatalf("predicate=%v, Select picks cn=%v: the early exit would skip a group that matters", predicate, selectsCN)
@@ -4072,7 +4072,7 @@ func TestAnswerIsAllChinaFollowsChainOrder(t *testing.T) {
 				}
 				return
 			}
-			selectsCN := selector.Select(sanitized, foreignWithA.Copy(), china).Source == selector.SourceCN
+			selectsCN := selector.Select(sanitized, foreignWithA.Copy(), china, selector.Stripped{}).Source == selector.SourceCN
 			if predicate != selectsCN {
 				t.Fatalf("predicate=%v but Select picks cn=%v", predicate, selectsCN)
 			}
@@ -5426,7 +5426,7 @@ func TestEarlyExitAgreesWithFullSelection(t *testing.T) {
 		for _, foreignShape := range shapes {
 			cn := sanitizeAResponse(build(cnShape), q)
 			foreign := sanitizeAResponse(build(foreignShape), q)
-			choice := selector.Select(cn, foreign, china)
+			choice := selector.Select(cn, foreign, china, selector.Stripped{})
 			if choice.Source != selector.SourceCN || choice.Response != cn {
 				t.Fatalf("answerIsAllChina(cn=%s) held, so the early exit serves cn, "+
 					"but Select(cn=%s, foreign=%s) chose %v",
@@ -6000,5 +6000,77 @@ func TestDropIPv6KeepsAnRRSIGAnswer(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The A path sanitizes both replies and then ranks them, so a NOERROR whose
+// whole answer the sanitizer stripped looked exactly like a real NODATA — and
+// outranked the other group's NXDOMAIN. A broken or compromised upstream could
+// therefore mask the peer's NXDOMAIN and install a false cached NODATA for the
+// SOA's lifetime.
+//
+// Round 19 fixed this shape on the passthrough path and left the A path alone.
+// Select now takes the flags, and the server computes them where the raw replies
+// are still visible.
+func TestSanitizedAwayJunkDoesNotOutrankAGenuineNegativeOnTheAPath(t *testing.T) {
+	junk := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR(`other.test. 60 IN TXT "junk"`)
+		soa, _ := dns.NewRR("probe.test. 60 IN SOA ns.probe.test. hm.probe.test. 1 2 3 4 60")
+		msg.Answer = []dns.RR{rr}
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	nx := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("probe.test. 120 IN SOA ns.probe.test. hm.probe.test. 1 2 3 4 120")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	realNodata := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		soa, _ := dns.NewRR("probe.test. 60 IN SOA ns.probe.test. hm.probe.test. 1 2 3 4 60")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	realAnswer := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("probe.test. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+
+	cases := []struct {
+		name   string
+		cn, fo func(*dns.Msg) *dns.Msg
+		want   int
+	}{
+		{"junk beside a genuine NXDOMAIN", junk, nx, dns.RcodeNameError},
+		{"a genuine NXDOMAIN beside junk", nx, junk, dns.RcodeNameError},
+		{"junk beside a real NODATA", junk, realNodata, dns.RcodeSuccess},
+		{"junk beside a real answer", junk, realAnswer, dns.RcodeSuccess},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(Options{UpstreamTimeout: time.Second},
+				upstream.NewGroup([]string{listenFakeUpstream(t, tc.cn)}, time.Second),
+				upstream.NewGroup([]string{listenFakeUpstream(t, tc.fo)}, time.Second),
+				func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+			req := new(dns.Msg)
+			req.SetQuestion("probe.test.", dns.TypeA)
+			resp := s.Handle(req)
+			if resp.Rcode != tc.want {
+				t.Fatalf("rcode = %s, want %s", dns.RcodeToString[resp.Rcode], dns.RcodeToString[tc.want])
+			}
+			// A negative must keep its SOA so the client can cache it.
+			if resp.Rcode == dns.RcodeNameError && len(resp.Ns) == 0 {
+				t.Fatalf("the NXDOMAIN lost its SOA: %v", resp)
+			}
+		})
 	}
 }
