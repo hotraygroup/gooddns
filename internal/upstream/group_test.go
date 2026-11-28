@@ -1252,3 +1252,75 @@ func TestValidCNAMEChainAcceptsLegitimateAnswers(t *testing.T) {
 		})
 	}
 }
+
+// Fallback interaction with the policy predicate: a policy-rejected answer is
+// still a candidate. A later reply the predicate accepts settles immediately;
+// a later negative does not displace it.
+func TestGroupPolicyRejectedFallbackRanking(t *testing.T) {
+	mixed := func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, ip := range []string{"1.1.1.1", "8.8.8.8"} {
+			rr, _ := dns.NewRR("test.com. 60 IN A " + ip)
+			m.Answer = append(m.Answer, rr)
+		}
+		_ = w.WriteMsg(m)
+	}
+	onlyChina := func(predicateAccepts *dns.Msg) {}
+
+	t.Run("acceptable answer settles at once", func(t *testing.T) {
+		first := fakeUpstream(t, mixed)
+		acceptable := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			time.Sleep(100 * time.Millisecond)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+			m.Answer = []dns.RR{rr}
+			_ = w.WriteMsg(m)
+		})
+		g := NewGroup([]string{first, acceptable}, 2*time.Second)
+		g.SetDecisive(allChinaPredicate)
+		req := new(dns.Msg)
+		req.SetQuestion("test.com.", dns.TypeA)
+		resp, err := g.Query(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		if len(resp.Answer) != 1 {
+			t.Fatalf("the acceptable answer did not win: %v", resp.Answer)
+		}
+	})
+
+	t.Run("later negative does not displace it", func(t *testing.T) {
+		first := fakeUpstream(t, mixed)
+		nx := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			time.Sleep(100 * time.Millisecond)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Rcode = dns.RcodeNameError
+			_ = w.WriteMsg(m)
+		})
+		g := NewGroup([]string{first, nx}, 2*time.Second)
+		g.SetDecisive(allChinaPredicate)
+		req := new(dns.Msg)
+		req.SetQuestion("test.com.", dns.TypeA)
+		resp, err := g.Query(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 2 {
+			t.Fatalf("a negative displaced the record-bearing fallback: rcode=%d %v", resp.Rcode, resp.Answer)
+		}
+	})
+	_ = onlyChina
+}
+
+// allChinaPredicate accepts an answer only when every A address is 1.1.1.1.
+func allChinaPredicate(m *dns.Msg) bool {
+	for _, rr := range m.Answer {
+		if a, ok := rr.(*dns.A); ok && a.A.String() != "1.1.1.1" {
+			return false
+		}
+	}
+	return true
+}

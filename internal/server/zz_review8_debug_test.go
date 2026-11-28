@@ -5,14 +5,17 @@ import (
 	"testing"
 	"time"
 
+	"net"
+
 	"github.com/miekg/dns"
+	"gooddns/internal/chnroute"
 	"gooddns/internal/upstream"
 )
 
 func TestZZ8DebugMixedTiming(t *testing.T) {
 	var start time.Time
 	mk := func(name string, delay time.Duration, answers ...string) string {
-		pc, err := net_ListenPacket(t)
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
