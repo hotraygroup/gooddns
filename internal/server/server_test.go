@@ -5647,3 +5647,111 @@ func TestSanitizedAwayJunkDoesNotOutrankAGenuineNegative(t *testing.T) {
 		})
 	}
 }
+
+// The upstream package decides which reply wins a group's race; the server
+// decides what reaches the client. They share the rule "a chain lives in one
+// class" but implement it twice, in two packages, and rounds 13–19 were a long
+// lesson in what happens when such a pair drifts. This checks the property that
+// matters rather than the two implementations' internals: whenever the group
+// hands back a reply, the server's sanitizer must keep something from it.
+//
+// A group that settles on a reply the sanitizer empties is the exact failure the
+// round-19 fixes were for — the client receives nothing after the race was
+// decided.
+func TestGroupDeliveryAgreesWithWhatTheSanitizerKeeps(t *testing.T) {
+	shapes := map[string][]string{
+		"plain address":         {"t.test. 60 IN A 1.1.1.1"},
+		"chain wholly in IN":    {"t.test. 60 IN CNAME a.test.", "a.test. 60 IN A 1.1.1.1"},
+		"chain switching class": {"t.test. 60 IN CNAME a.test.", "a.test. 60 CH CNAME b.test."},
+		"address in CHAOS":      {"t.test. 60 IN CNAME a.test.", "a.test. 60 CH A 6.6.6.6"},
+		"chain wholly in CHAOS": {"t.test. 60 CH CNAME a.test.", "a.test. 60 CH A 6.6.6.6"},
+		"conflicting targets":   {"t.test. 60 IN CNAME a.test.", "t.test. 60 IN CNAME b.test."},
+		"loop":                  {"t.test. 60 IN CNAME a.test.", "a.test. 60 IN CNAME t.test."},
+		"self reference":        {"t.test. 60 IN CNAME t.test."},
+		"unrelated chain":       {"x.test. 60 IN CNAME y.test."},
+		"deep class switch": {"t.test. 60 IN CNAME a.test.", "a.test. 60 IN CNAME b.test.",
+			"b.test. 60 CH CNAME c.test."},
+	}
+
+	for name, texts := range shapes {
+		for _, qclass := range []uint16{dns.ClassINET, dns.ClassANY} {
+			t.Run(fmt.Sprintf("%s/qclass=%d", name, qclass), func(t *testing.T) {
+				addr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+					msg := new(dns.Msg)
+					msg.SetReply(req)
+					msg.Question[0].Qclass = qclass
+					for _, text := range texts {
+						rr, err := dns.NewRR(text)
+						if err != nil {
+							t.Errorf("parse %q: %v", text, err)
+							return msg
+						}
+						msg.Answer = append(msg.Answer, rr)
+					}
+					return msg
+				})
+				g := upstream.NewGroup([]string{addr}, 2*time.Second)
+
+				req := new(dns.Msg)
+				req.SetQuestion("t.test.", dns.TypeA)
+				req.Question[0].Qclass = qclass
+				delivered, err := g.Query(context.Background(), req)
+
+				question := dns.Question{Name: "t.test.", Qtype: dns.TypeA, Qclass: qclass}
+				kept := sanitizePassthroughAnswer(delivered, question)
+				if err != nil {
+					if kept != nil && len(kept.Answer) > 0 {
+						t.Fatalf("the group reported failure yet the sanitizer keeps %v", kept.Answer)
+					}
+					return
+				}
+				if kept != nil && len(kept.Answer) > 0 {
+					return // agreement: something reaches the client
+				}
+				// The sanitizer empties it. Acceptable only when there was
+				// nothing it could legitimately have kept: every record was
+				// junk, or the chain itself is malformed. Otherwise the group
+				// handed back a reply the client will never see, which is the
+				// drift this test hunts.
+				if deliverableIn(delivered, question) {
+					t.Fatalf("the group delivered a reply carrying a record the "+
+						"client asked for, but the sanitizer empties it: %v", delivered.Answer)
+				}
+			})
+		}
+	}
+}
+
+// deliverableIn reports whether msg carries, anywhere in its answer, a record
+// of the question's type at the qname or a name it reaches by CNAME, in the
+// question's class. It is deliberately permissive: anything it accepts is a
+// record the sanitizer must keep, so a false positive here means the sanitizer
+// is dropping data the client asked for.
+func deliverableIn(msg *dns.Msg, question dns.Question) bool {
+	if msg == nil || !msg.Response || msg.Rcode != dns.RcodeSuccess {
+		return false
+	}
+	qname := strings.ToLower(dns.Fqdn(question.Name))
+	reachable := map[string]struct{}{qname: {}}
+	for _, rr := range msg.Answer {
+		if cname, ok := rr.(*dns.CNAME); ok && classMatches(cname.Hdr.Class, question.Qclass) {
+			if _, seen := reachable[strings.ToLower(cname.Hdr.Name)]; seen {
+				reachable[strings.ToLower(cname.Target)] = struct{}{}
+			}
+		}
+	}
+	for _, rr := range msg.Answer {
+		hdr := rr.Header()
+		if !classMatches(hdr.Class, question.Qclass) || hdr.Rrtype != question.Qtype {
+			continue
+		}
+		if _, ok := reachable[strings.ToLower(hdr.Name)]; !ok {
+			continue
+		}
+		if a, isA := rr.(*dns.A); isA && a.A.IsUnspecified() {
+			continue
+		}
+		return true
+	}
+	return false
+}
