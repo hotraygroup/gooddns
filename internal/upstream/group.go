@@ -162,7 +162,12 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 			if replyRank(r.msg) > replyRank(fallback) {
 				fallback = r.msg
 			}
-			if graceCh == nil {
+			// Only a reply that says something about the name starts the short
+			// window. A protocol failure (SERVFAIL, REFUSED, FORMERR) says
+			// nothing about the name and is not a negative: cutting the race
+			// short on one cancels a peer that can still answer inside the
+			// budget. Keep it as a fallback and wait.
+			if graceCh == nil && usableResponse(r.msg) {
 				graceCh = time.After(negativeGrace(g.timeout))
 			}
 		}
@@ -265,6 +270,12 @@ func answered(msg, req *dns.Msg) bool {
 				return true
 			}
 		case hdr.Rrtype == question.Qtype:
+			// An unspecified address is not an answer: the policy filters it
+			// out of the address set, so a reply carrying only 0.0.0.0 must not
+			// settle a race against a peer that has a real address.
+			if a, isA := rr.(*dns.A); isA && a.A.IsUnspecified() {
+				continue
+			}
 			return true
 		}
 	}

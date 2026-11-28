@@ -1436,3 +1436,74 @@ func TestDecisivePredicateReceivesUnspecifiedAddress(t *testing.T) {
 		t.Fatalf("the race waited %v although the predicate accepted", elapsed)
 	}
 }
+
+// A 0.0.0.0-only reply is not an answer: the policy filters unspecified
+// addresses out of the address set, so settling on one cancels a peer that has
+// a real address and the client receives a block for a name that resolves.
+func TestGroupUnspecifiedOnlyDoesNotSettle(t *testing.T) {
+	blocking := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("test.com. 60 IN A 0.0.0.0")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	real := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(100 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("test.com. 60 IN A 9.9.9.9")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{blocking, real}, time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(ARecordsIn(resp)) == 0 {
+		t.Fatalf("a 0.0.0.0-only reply settled the race: %v", resp.Answer)
+	}
+	if a := ARecordsIn(resp)[0]; a.A.IsUnspecified() {
+		t.Fatalf("the client received the blocking address instead of the real one: %v", resp.Answer)
+	}
+}
+
+// A protocol failure says nothing about the name, so it must not start the
+// negative grace: doing so cancels a peer that can still answer inside the
+// budget.
+func TestGroupProtocolFailureDoesNotStartGrace(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeFormatError} {
+		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
+			failing := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				m.Rcode = rcode
+				_ = w.WriteMsg(m)
+			})
+			// Answers after the 1s grace but inside the 2s budget.
+			healthy := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				time.Sleep(1200 * time.Millisecond)
+				m := new(dns.Msg)
+				m.SetReply(r)
+				rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+				m.Answer = []dns.RR{rr}
+				_ = w.WriteMsg(m)
+			})
+			g := NewGroup([]string{failing, healthy}, 2*time.Second)
+
+			req := new(dns.Msg)
+			req.SetQuestion("test.com.", dns.TypeA)
+			resp, err := g.Query(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			if len(ARecordsIn(resp)) == 0 {
+				t.Fatalf("rcode %d cut the race short and lost the peer's answer", rcode)
+			}
+		})
+	}
+}
