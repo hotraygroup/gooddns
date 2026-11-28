@@ -529,6 +529,136 @@ func TestDropIPv6DoesNotRewriteNonAAAAQueries(t *testing.T) {
 	}
 }
 
+func TestDropIPv6StripsANYAndSVCBHints(t *testing.T) {
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"test.com. 60 IN A 1.1.1.1",
+			"test.com. 60 IN AAAA 2001:db8::1",
+			"test.com. 60 IN HTTPS 1 . ipv4hint=1.1.1.1 ipv6hint=2001:db8::2",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeANY))
+
+	sawHTTPS := false
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype == dns.TypeAAAA {
+			t.Fatalf("AAAA survived drop-ipv6 on ANY: %v", rr)
+		}
+		https, ok := rr.(*dns.HTTPS)
+		if !ok {
+			continue
+		}
+		sawHTTPS = true
+		sawIPv4 := false
+		for _, kv := range https.Value {
+			if kv.Key() == dns.SVCB_IPV6HINT {
+				t.Fatalf("ipv6hint survived drop-ipv6: %v", rr)
+			}
+			if kv.Key() == dns.SVCB_IPV4HINT {
+				sawIPv4 = true
+			}
+		}
+		if !sawIPv4 {
+			t.Fatal("ipv4hint was removed along with ipv6hint")
+		}
+	}
+	if !sawHTTPS {
+		t.Fatal("HTTPS record missing from the ANY answer")
+	}
+}
+
+func TestDropIPv6SynthesizedSOAFitsWireLimit(t *testing.T) {
+	// Four 61-byte labels plus the root keep the name within the 255-octet
+	// wire limit; prefixing "hostmaster." then exceeds it.
+	name := strings.Repeat(strings.Repeat("a", 61)+".", 4)
+	handler := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, err := dns.NewRR(name + " 60 IN AAAA 2001:db8::1")
+		if err != nil {
+			t.Fatalf("parse long AAAA: %v", err)
+		}
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, handler)
+	foreign, _ := fakeGroupHandler(t, handler)
+	req := new(dns.Msg)
+	req.SetQuestion(name, dns.TypeAAAA)
+	resp := testServer(t, cn, foreign, true).Handle(req)
+
+	packed, err := resp.Pack()
+	if err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+	var parsed dns.Msg
+	if err := parsed.Unpack(packed); err != nil {
+		t.Fatalf("unpack synthesized response: %v", err)
+	}
+	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
+		t.Fatalf("authority = %v, want a synthesized SOA", resp.Ns)
+	}
+}
+
+func TestNftWriteNeededDeduplicates(t *testing.T) {
+	s := &Server{}
+	one := []net.IP{net.ParseIP("1.1.1.1")}
+	two := []net.IP{net.ParseIP("8.8.8.8")}
+	if !s.nftWriteNeeded(one, nil) {
+		t.Fatal("first write of an IP set must not be skipped")
+	}
+	if s.nftWriteNeeded(one, nil) {
+		t.Fatal("repeated write of the same IP set must be skipped")
+	}
+	if !s.nftWriteNeeded(nil, two) {
+		t.Fatal("a different IP set must be written")
+	}
+	if s.nftWriteNeeded(nil, nil) {
+		t.Fatal("an empty IP set must not trigger a write")
+	}
+}
+
+func TestHandleCapsUDPResponseToAdvertisedSize(t *testing.T) {
+	answers := make([]string, 0, 300)
+	for i := range 300 {
+		answers = append(answers, fmt.Sprintf("test.com. 60 IN A 1.1.%d.%d", i/254, i%254+1))
+	}
+	cn, cnRequests := fakeGroup(t, answers...)
+	foreign, _ := fakeGroup(t, answers...)
+	s := testServer(t, cn, foreign, false)
+	req := request(dns.TypeA)
+	req.SetEdns0(65535, false)
+
+	first := s.Handle(req)
+	cached := s.Handle(req)
+	if got := cnRequests.Load(); got != 1 {
+		t.Fatalf("upstream queries = %d, want 1 (second answer must come from the cache)", got)
+	}
+	for name, resp := range map[string]*dns.Msg{"first": first, "cached": cached} {
+		packed, err := resp.Pack()
+		if err != nil {
+			t.Fatalf("%s: pack: %v", name, err)
+		}
+		if len(packed) > ednsUDPSize {
+			t.Fatalf("%s: response is %d bytes, want at most %d", name, len(packed), ednsUDPSize)
+		}
+		if !resp.Truncated {
+			t.Fatalf("%s: oversized answer must set TC so the client retries over TCP", name)
+		}
+	}
+}
+
 func TestHandlePassesThroughNegativeAResponses(t *testing.T) {
 	negative := func(rcode int, soa bool) *upstream.Group {
 		g, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {

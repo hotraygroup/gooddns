@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -52,6 +53,9 @@ type Server struct {
 
 	nftLogMu sync.Mutex
 	nftLogAt time.Time
+
+	nftMu   sync.Mutex
+	nftSeen map[[32]byte]time.Time
 }
 
 func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.Set, answerCache *cache.Cache, nft *nftset.Writer) *Server {
@@ -300,6 +304,12 @@ func buildResponse(req, upstreamMsg *dns.Msg, limit int) *dns.Msg {
 		if opt := req.IsEdns0(); opt != nil && int(opt.UDPSize()) > limit {
 			limit = int(opt.UDPSize())
 		}
+		// Never send more than we advertise. Honouring a client's 65535-byte
+		// advertisement would let a tiny query produce a ~64 KiB fragmented
+		// UDP reply, turning the resolver into a reflector.
+		if limit > ednsUDPSize {
+			limit = ednsUDPSize
+		}
 	}
 
 	// Truncate accounts for the OPT record it pops and restores, so let it
@@ -383,7 +393,10 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 		if resp == nil {
 			return errorResponse(req, dns.RcodeServerFailure)
 		}
-		if s.opts.DropIPv6 && question.Qtype == dns.TypeAAAA {
+		if s.opts.DropIPv6 {
+			// Strip IPv6 endpoints from every passthrough type. Checking only
+			// AAAA would let ANY and HTTPS/SVCB (ipv6hint) answers bypass the
+			// policy.
 			resp = resp.Copy()
 			filterIPv6Response(resp, question.Name)
 		}
@@ -617,35 +630,78 @@ func requestDO(req *dns.Msg) bool {
 }
 
 func filterIPv6Response(msg *dns.Msg, qname string) {
-	msg.Answer = filterAAAA(msg.Answer)
+	answer, removed := filterIPv6Records(msg.Answer)
+	msg.Answer = answer
+
 	authority := make([]dns.RR, 0, len(msg.Ns)+1)
+	hasSOA := false
 	for _, rr := range msg.Ns {
-		if rr.Header().Rrtype == dns.TypeSOA {
-			authority = append(authority, rr)
+		filtered, _ := filterIPv6Records([]dns.RR{rr})
+		for _, kept := range filtered {
+			if kept.Header().Rrtype == dns.TypeSOA {
+				hasSOA = true
+			}
+			authority = append(authority, kept)
 		}
 	}
-	if len(authority) == 0 {
+	// A positive answer that only lost its IPv6 records becomes NODATA; give
+	// it a SOA so clients apply negative caching. Unrelated types are never
+	// rewritten.
+	if removed && !hasSOA {
 		authority = append(authority, minimalSOA(qname))
 	}
 	msg.Ns = authority
-	msg.Extra = filterAAAA(msg.Extra)
+	msg.Extra, _ = filterIPv6Records(msg.Extra)
 }
 
-func filterAAAA(records []dns.RR) []dns.RR {
+// filterIPv6Records removes IPv6 endpoints: AAAA records and SVCB/HTTPS
+// ipv6hint values. The boolean reports whether anything was removed.
+func filterIPv6Records(records []dns.RR) ([]dns.RR, bool) {
 	filtered := make([]dns.RR, 0, len(records))
+	removed := false
 	for _, rr := range records {
-		if rr.Header().Rrtype != dns.TypeAAAA {
-			filtered = append(filtered, rr)
+		switch record := rr.(type) {
+		case *dns.AAAA:
+			removed = true
+			continue
+		case *dns.SVCB:
+			var dropped bool
+			record.Value, dropped = withoutIPv6Hints(record.Value)
+			removed = removed || dropped
+		case *dns.HTTPS:
+			var dropped bool
+			record.Value, dropped = withoutIPv6Hints(record.Value)
+			removed = removed || dropped
 		}
+		filtered = append(filtered, rr)
 	}
-	return filtered
+	return filtered, removed
+}
+
+// withoutIPv6Hints removes SVCB ipv6hint values, which are IPv6 endpoints
+// embedded in an HTTPS/SVCB record.
+func withoutIPv6Hints(values []dns.SVCBKeyValue) ([]dns.SVCBKeyValue, bool) {
+	out := values[:0]
+	dropped := false
+	for _, value := range values {
+		if value.Key() == dns.SVCB_IPV6HINT {
+			dropped = true
+			continue
+		}
+		out = append(out, value)
+	}
+	return out, dropped
 }
 
 func minimalSOA(qname string) *dns.SOA {
 	name := dns.Fqdn(qname)
 	mailbox := "hostmaster."
 	if name != "." {
-		mailbox = "hostmaster." + name
+		// Prepending "hostmaster." to a near-maximum-length name would exceed
+		// the 255-octet wire limit and make the whole response unparsable.
+		if _, ok := dns.IsDomainName("hostmaster." + name); ok {
+			mailbox = "hostmaster." + name
+		}
 	}
 	return &dns.SOA{
 		Hdr:     dns.RR_Header{Name: name, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
@@ -679,6 +735,9 @@ func (s *Server) writeNFT(msg *dns.Msg, china *chnroute.Set) {
 		return
 	}
 	cn, foreign := splitByChina(msg, china)
+	if !s.nftWriteNeeded(cn, foreign) {
+		return
+	}
 	if err := s.nft.AddIPs(cn, foreign); err != nil {
 		s.nftLogMu.Lock()
 		shouldLog := time.Since(s.nftLogAt) >= nftLogInterval
@@ -690,6 +749,45 @@ func (s *Server) writeNFT(msg *dns.Msg, china *chnroute.Set) {
 			slog.Warn("failed to write nftables DNS address sets", "error", err)
 		}
 	}
+}
+
+// nftDedupInterval suppresses repeated nftables writes of the same IP set.
+// Elements are permanent, so re-adding them on every cache hit only burns
+// netlink sockets and lets a client flood the resolver with writes.
+const nftDedupInterval = time.Minute
+
+func (s *Server) nftWriteNeeded(cn, foreign []net.IP) bool {
+	if len(cn) == 0 && len(foreign) == 0 {
+		return false
+	}
+	h := sha256.New()
+	for _, ip := range cn {
+		_, _ = h.Write(ip.To4())
+		_, _ = h.Write([]byte{'c'})
+	}
+	for _, ip := range foreign {
+		_, _ = h.Write(ip.To4())
+		_, _ = h.Write([]byte{'f'})
+	}
+	var key [32]byte
+	copy(key[:], h.Sum(nil))
+
+	now := time.Now()
+	s.nftMu.Lock()
+	defer s.nftMu.Unlock()
+	if s.nftSeen == nil {
+		s.nftSeen = make(map[[32]byte]time.Time)
+	}
+	if last, ok := s.nftSeen[key]; ok && now.Sub(last) < nftDedupInterval {
+		return false
+	}
+	for seen, at := range s.nftSeen {
+		if now.Sub(at) >= nftDedupInterval {
+			delete(s.nftSeen, seen)
+		}
+	}
+	s.nftSeen[key] = now
+	return true
 }
 
 func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {
