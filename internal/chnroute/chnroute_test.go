@@ -55,7 +55,7 @@ func TestAtomicUpdateWritesTmpThenRenames(t *testing.T) {
 		t.Fatal("tmp remains")
 	}
 }
-func TestAtomicUpdateFollowsSymlink(t *testing.T) {
+func TestAtomicUpdateDoesNotFollowSymlinkTarget(t *testing.T) {
 	dir := t.TempDir()
 	realPath := filepath.Join(dir, "real")
 	linkPath := filepath.Join(dir, "link")
@@ -71,13 +71,20 @@ func TestAtomicUpdateFollowsSymlink(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(linkPath)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("link was replaced by a regular file: info=%v err=%v", info, err)
+	// A refresh may run as root. It must never write through a symlink planted
+	// at the configured path, so the link is replaced rather than followed.
+	if b, _ := os.ReadFile(realPath); string(b) != "old" {
+		t.Fatalf("symlink target was overwritten: %q", b)
 	}
-	b, _ := os.ReadFile(realPath)
-	if string(b) != "new" {
-		t.Fatalf("symlink target = %q, want new", b)
+	info, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("symlink should have been replaced by a regular file")
+	}
+	if b, _ := os.ReadFile(linkPath); string(b) != "new" {
+		t.Fatalf("link path = %q, want new", b)
 	}
 }
 
