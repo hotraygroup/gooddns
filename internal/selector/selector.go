@@ -101,12 +101,17 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set, stripped Stripped) Choice
 	case len(foreignIPs) > 0:
 		choice.Response = foreign
 		choice.Source = SourceForeign
-	case len(cnIPs) > 0 && responded(foreign):
+	case len(cnIPs) > 0 && responded(foreign) && !stripped.Foreign:
 		// The cn group answered, but not with Chinese-only addresses, and the
 		// foreign group answered too (positively, NXDOMAIN or NODATA). Between
 		// a mixed answer — part of which the policy exists to keep out of the
 		// foreign routing path — and the foreign group's own statement about
 		// this name, take the latter.
+		//
+		// A stripped reply is not such a statement: it is junk the sanitizer
+		// removed. Counting it let a foreign junk NOERROR displace the cn
+		// group's truncated reply, which at least carried an address and told
+		// the client to retry over TCP.
 		choice.Response = foreign
 		choice.Source = SourceForeign
 	case len(cnIPs) > 0:

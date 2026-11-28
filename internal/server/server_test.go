@@ -6260,3 +6260,75 @@ func TestServeCapsTCPConnections(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+// A stripped reply is junk the sanitizer removed, so it is not "a statement
+// about the name" for any branch of Select — including the one that prefers a
+// foreign negative over a mixed cn answer. Counting it there let a foreign junk
+// NOERROR displace the cn group's truncated reply, discarding an address and the
+// TC bit that told the client to retry over TCP. Round 20 fixed the score and
+// missed this branch; the table pins every truncated interaction now.
+func TestStrippedJunkNeverDisplacesATruncatedReply(t *testing.T) {
+	truncWithA := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Truncated = true
+		rr, _ := dns.NewRR("probe.test. 60 IN A 3.3.3.3")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	junk := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR(`other.test. 60 IN TXT "junk"`)
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	realAnswer := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("probe.test. 60 IN A 9.9.9.9")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	nx := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		return msg
+	}
+
+	cases := []struct {
+		name        string
+		cn, fo      func(*dns.Msg) *dns.Msg
+		wantTrunc   bool
+		wantAnswers int
+		wantRcode   int
+	}{
+		{"truncated cn beside foreign junk", truncWithA, junk, true, 1, dns.RcodeSuccess},
+		{"foreign truncated beside cn junk", junk, truncWithA, true, 1, dns.RcodeSuccess},
+		{"truncated cn beside a foreign answer", truncWithA, realAnswer, false, 1, dns.RcodeSuccess},
+		{"truncated cn beside a foreign NXDOMAIN", truncWithA, nx, false, 0, dns.RcodeNameError},
+		{"cn junk beside a foreign NXDOMAIN", junk, nx, false, 0, dns.RcodeNameError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(Options{UpstreamTimeout: time.Second},
+				upstream.NewGroup([]string{listenFakeUpstream(t, tc.cn)}, time.Second),
+				upstream.NewGroup([]string{listenFakeUpstream(t, tc.fo)}, time.Second),
+				func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+			req := new(dns.Msg)
+			req.SetQuestion("probe.test.", dns.TypeA)
+			resp := s.Handle(req)
+			if resp.Rcode != tc.wantRcode {
+				t.Fatalf("rcode = %s, want %s", dns.RcodeToString[resp.Rcode], dns.RcodeToString[tc.wantRcode])
+			}
+			if len(resp.Answer) != tc.wantAnswers {
+				t.Fatalf("answer = %v, want %d records", resp.Answer, tc.wantAnswers)
+			}
+			if resp.Truncated != tc.wantTrunc {
+				t.Fatalf("TC = %v, want %v: the truncated reply must keep telling "+
+					"the client to retry", resp.Truncated, tc.wantTrunc)
+			}
+		})
+	}
+}
