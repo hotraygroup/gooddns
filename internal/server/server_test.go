@@ -6074,3 +6074,79 @@ func TestSanitizedAwayJunkDoesNotOutrankAGenuineNegativeOnTheAPath(t *testing.T)
 		})
 	}
 }
+
+// A CNAME may cross into a zone whose apex no Answer signature names: the proof
+// for a wildcard expansion there sits under the terminal zone's own SOA. Keeping
+// only signer zones dropped it; keeping every SOA zone let `com. SOA` vouch for
+// `evil.com.` The rule has to be narrower than both.
+//
+// Only the deepest SOA zone containing the chain's terminal name may be added,
+// and only when no Answer signer already covers that name — a signature is the
+// authority on which zone answered, and an SOA cannot widen it.
+func TestSanitizeKeepsBothZonesWhenAChainCrossesAndAnSOAIsPresent(t *testing.T) {
+	mk := func(qname string, rcode int) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion(qname, dns.TypeA)
+		msg.Response = true
+		msg.Rcode = rcode
+		return msg
+	}
+	add := func(msg *dns.Msg, toAnswer bool, texts ...string) {
+		for _, text := range texts {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			if toAnswer {
+				msg.Answer = append(msg.Answer, rr)
+			} else {
+				msg.Ns = append(msg.Ns, rr)
+			}
+		}
+	}
+
+	t.Run("both zones' proofs survive a cross-zone NXDOMAIN with an SOA", func(t *testing.T) {
+		msg := mk("www.corp.example.", dns.RcodeNameError)
+		add(msg, true,
+			"www.corp.example. 60 IN CNAME cdn.foo.net.",
+			"www.corp.example. 60 IN RRSIG CNAME 8 3 60 20300101000000 20200101000000 1 corp.example. AAAA")
+		add(msg, false,
+			"foo.net. 60 IN SOA ns.foo.net. hm.foo.net. 1 2 3 4 60",
+			"*.foo.net. 60 IN NSEC zz.foo.net. A",
+			"*.foo.net. 60 IN RRSIG NSEC 8 2 60 20300101000000 20200101000000 1 foo.net. AAAA",
+			"*.corp.example. 60 IN NSEC zz.corp.example. A",
+			"*.corp.example. 60 IN RRSIG NSEC 8 2 60 20300101000000 20200101000000 1 corp.example. AAAA")
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		var source, terminal bool
+		for _, rr := range out.Ns {
+			switch rr.Header().Name {
+			case "*.corp.example.":
+				source = true
+			case "*.foo.net.":
+				terminal = true
+			}
+		}
+		if !source {
+			t.Fatalf("the source zone's proof was dropped: %v", out.Ns)
+		}
+		if !terminal {
+			t.Fatalf("the terminal zone's proof was dropped: %v", out.Ns)
+		}
+	})
+
+	t.Run("an ancestor SOA still cannot vouch for a sibling", func(t *testing.T) {
+		msg := mk("foo.test.com.", dns.RcodeSuccess)
+		add(msg, true,
+			"foo.test.com. 60 IN A 1.2.3.4",
+			"foo.test.com. 60 IN RRSIG A 8 3 60 20300101000000 20200101000000 1 test.com. AAAA")
+		add(msg, false,
+			"com. 60 IN SOA ns.com. hm.com. 1 2 3 4 60",
+			"evil.com. 60 IN NSEC zzz.evil.com. A")
+		out := sanitizePassthroughAnswer(msg, msg.Question[0])
+		for _, rr := range out.Ns {
+			if rr.Header().Name == "evil.com." {
+				t.Fatalf("an ancestor SOA admitted a sibling proof: %v", out.Ns)
+			}
+		}
+	})
+}

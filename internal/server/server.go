@@ -1178,6 +1178,13 @@ func sanitizeAResponse(msg *dns.Msg, question dns.Question) *dns.Msg {
 	return msg
 }
 
+// zoneKey identifies a DNS zone by apex name and class. A zone's authority is
+// only ever valid within one class.
+type zoneKey struct {
+	name  string
+	class uint16
+}
+
 // rrKey identifies an RRset by owner, type and class. Both sanitizers use it to
 // decide whether an RRSIG has an RRset left to cover.
 //
@@ -1217,10 +1224,6 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	//
 	// Each candidate is still bounded by `ancestors`: a zone must be the qname's
 	// ancestor or one the Answer's own signatures name.
-	type zoneKey struct {
-		name  string
-		class uint16
-	}
 	zones := make(map[zoneKey]struct{}, 2)
 	// soaZones are the zones that proved themselves by owning an SOA; a SOA in
 	// Authority must sit exactly at one of them.
@@ -1252,7 +1255,7 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	// When the answer carries no signature, fall back to the SOA zones derived
 	// above: an unsigned reply has no better anchor, and the SOA at least names
 	// a zone the qname sits in.
-	signerZones := make(map[zoneKey]struct{}, 1)
+	signerZones := make(map[zoneKey]struct{}, 2)
 	for _, rr := range msg.Answer {
 		sig, isSig := rr.(*dns.RRSIG)
 		if !isSig || !classMatches(sig.Hdr.Class, qclass) {
@@ -1261,6 +1264,40 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 		signer := strings.ToLower(dns.Fqdn(sig.SignerName))
 		if withinAncestors(ancestors, signer) {
 			signerZones[zoneKey{signer, sig.Hdr.Class}] = struct{}{}
+		}
+	}
+	// A CNAME may cross into a zone whose apex no Answer signature names: the
+	// proof for a wildcard expansion there sits under that zone's own SOA. Admit
+	// an SOA zone only when the chain's *terminal* name lies inside it, which is
+	// the name that zone answered for.
+	//
+	// Testing every chain member would reopen the hole 2e4ee01 closed: `com.` is
+	// an ancestor of `www.corp.example.`, so `com. SOA` would vouch for a proof
+	// about a sibling of the question. The terminal name is the one the reply
+	// actually made a statement about.
+	if terminal := terminalName(qname, chain); terminal != "" {
+		// Only the deepest SOA zone containing the terminal name can have
+		// answered it. A shallower one — `com.` for `foo.test.com.` — is an
+		// ancestor that proves nothing about this name.
+		//
+		// And only when the Answer named no signer for that name: when a
+		// signature is present it is the authority on which zone answered, and
+		// an SOA cannot widen it. Without this guard `com. SOA` beside an answer
+		// signed by `test.com.` put `com.` into the set and admitted a proof for
+		// `evil.com.`
+		if !anySignerCovers(signerZones, terminal) {
+			var deepest zoneKey
+			for key := range soaZones {
+				if key.name == "." || !withinZone(terminal, key.name) {
+					continue
+				}
+				if len(key.name) > len(deepest.name) {
+					deepest = key
+				}
+			}
+			if deepest.name != "" {
+				signerZones[deepest] = struct{}{}
+			}
 		}
 	}
 	if len(signerZones) > 0 {
@@ -1870,4 +1907,24 @@ func strippedToNothing(msg *dns.Msg) bool {
 // emptySuccess reports whether msg is a NOERROR with no records left.
 func emptySuccess(msg *dns.Msg) bool {
 	return msg != nil && msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0
+}
+
+// terminalName returns the last name a CNAME chain reaches, or qname when the
+// chain is empty. It is the name the reply made a statement about.
+func terminalName(qname string, chain []string) string {
+	if len(chain) == 0 {
+		return qname
+	}
+	return chain[len(chain)-1]
+}
+
+// anySignerCovers reports whether any zone in the set contains name — that is,
+// whether an Answer signature already named the zone that answered for it.
+func anySignerCovers(zones map[zoneKey]struct{}, name string) bool {
+	for key := range zones {
+		if withinZone(name, key.name) {
+			return true
+		}
+	}
+	return false
 }
