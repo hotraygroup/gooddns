@@ -4621,3 +4621,48 @@ func TestPassthroughKeepsNegatives(t *testing.T) {
 		})
 	}
 }
+
+// With drop-ipv6 on, a reply the filter will empty delivers nothing: it must
+// not settle the race, and it must not win the passthrough ranking over a peer
+// whose answer survives. Otherwise the client receives an empty answer while a
+// CNAME chain was available.
+func TestDropIPv6DoesNotLetAnEmptiedReplyWin(t *testing.T) {
+	aaaaOnly := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::dead")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	chain := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(100 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"t.test. 60 IN CNAME edge.test.",
+			"edge.test. 60 IN AAAA 2001:db8::1",
+		} {
+			rr, _ := dns.NewRR(text)
+			msg.Answer = append(msg.Answer, rr)
+		}
+		return msg
+	})
+	s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
+		upstream.NewGroup([]string{aaaaOnly}, time.Second),
+		upstream.NewGroup([]string{chain}, time.Second),
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+
+	resp := s.Handle(requestForName("t.test.", dns.TypeAAAA))
+	var sawCNAME bool
+	for _, rr := range resp.Answer {
+		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
+			sawCNAME = true
+		}
+		if _, isAAAA := rr.(*dns.AAAA); isAAAA {
+			t.Fatalf("drop-ipv6 leaked an AAAA record: %v", rr)
+		}
+	}
+	if !sawCNAME {
+		t.Fatalf("the CNAME chain was lost to a reply the filter erases: %v", resp.Answer)
+	}
+}

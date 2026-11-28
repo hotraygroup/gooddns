@@ -155,6 +155,36 @@ func answerIsAllChina(msg *dns.Msg, china *chnroute.Set) bool {
 	return usable > 0
 }
 
+// survivesIPv6Filter reports whether msg carries at least one record that
+// filterIPv6Response will keep. Without it a reply of nothing but AAAA records
+// — or an HTTPS/SVCB record whose only value is ipv6hint — settles the race,
+// the filter then strips it, and the client receives an empty answer while a
+// peer whose answer would have survived was cancelled.
+func survivesIPv6Filter(msg *dns.Msg) bool {
+	if msg == nil {
+		return false
+	}
+	for _, rr := range msg.Answer {
+		switch record := rr.(type) {
+		case *dns.AAAA, *dns.RRSIG:
+			// Removed by the filter, or covering a record it removed.
+		case *dns.SVCB:
+			if !usesIPv6Hint(record.Value) {
+				return true
+			}
+		case *dns.HTTPS:
+			if !usesIPv6Hint(record.Value) {
+				return true
+			}
+		default:
+			// A and CNAME survive; a CNAME alone still tells the client where
+			// to look next, and an SOA describes the zone.
+			return true
+		}
+	}
+	return false
+}
+
 // sanitisableARecords returns the addresses an A/IN answer would deliver after
 // sanitizing: A records of the question class whose owner is the qname or a name
 // on its CNAME chain, and not a CNAME owner itself. The decisive predicate must
@@ -257,7 +287,7 @@ func upstreamRequest(req *dns.Msg) *dns.Msg {
 	return out
 }
 
-func (s *Server) startQueries(ctx context.Context, req *dns.Msg, cnDecisive func(*dns.Msg) bool) (<-chan upstreamResult, context.CancelFunc) {
+func (s *Server) startQueries(ctx context.Context, req *dns.Msg, cnDecisive, foreignDecisive func(*dns.Msg) bool) (<-chan upstreamResult, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
 	out := upstreamRequest(req)
 	ch := make(chan upstreamResult, 2)
@@ -283,7 +313,7 @@ func (s *Server) startQueries(ctx context.Context, req *dns.Msg, cnDecisive func
 	// Only the cn group is subject to the China policy; the foreign reply has
 	// no address test.
 	go queryGroup(0, s.cn, cnDecisive)
-	go queryGroup(1, s.foreign, nil)
+	go queryGroup(1, s.foreign, foreignDecisive)
 	return ch, cancel
 }
 
@@ -292,7 +322,7 @@ func (s *Server) startQueries(ctx context.Context, req *dns.Msg, cnDecisive func
 // then depends on the foreign group, so waiting for a slow one only adds its
 // latency to every such lookup.
 func (s *Server) queryBoth(ctx context.Context, req *dns.Msg, cnDecisive func(*dns.Msg) bool) (*dns.Msg, *dns.Msg) {
-	ch, cancel := s.startQueries(ctx, req, cnDecisive)
+	ch, cancel := s.startQueries(ctx, req, cnDecisive, nil)
 	defer cancel()
 
 	var cn, foreign *dns.Msg
@@ -317,9 +347,15 @@ func (s *Server) queryBoth(ctx context.Context, req *dns.Msg, cnDecisive func(*d
 // broken group cannot delay a usable response, and otherwise picks the most
 // useful response (an answer beats NODATA/NXDOMAIN/REFUSED).
 func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dns.Question) *dns.Msg {
-	// Passthrough answers are not subject to the China/foreign policy, so the
-	// cn group needs no decisive predicate here.
-	ch, cancel := s.startQueries(ctx, req, nil)
+	// Passthrough answers are not subject to the China/foreign policy. When
+	// drop-ipv6 is on they ARE subject to the filter, though: a reply that the
+	// filter will empty must not settle the race, or it cancels a peer whose
+	// answer would have survived.
+	var decisive func(*dns.Msg) bool
+	if s.opts.DropIPv6 {
+		decisive = survivesIPv6Filter
+	}
+	ch, cancel := s.startQueries(ctx, req, decisive, decisive)
 	defer cancel()
 
 	var best *dns.Msg
@@ -341,11 +377,28 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 				// the name, so it cannot become the answer even as a fallback.
 				continue
 			}
+			filteredOut := decisive != nil && !decisive(result.msg)
+			if filteredOut {
+				// The filter will empty this reply, so it delivers nothing.
+				// Rank it below every reply the filter keeps — including one
+				// that only carries a CNAME — or it displaces a peer whose
+				// answer would have survived.
+				score = -1
+				if result.group == 0 && best == nil {
+					// Still usable as a last resort if nothing else arrives.
+					score = 0
+				}
+				if score < 0 {
+					continue
+				}
+			}
 			if score > bestScore || (score == bestScore && result.group == 0) {
 				best, bestScore = msg, score
 			}
 			// Only a complete answer ends the race early; a negative or a
-			// truncated reply still lets the other group finish.
+			// truncated reply still lets the other group finish. With
+			// drop-ipv6 on, "complete" also means the filter will keep
+			// something: a reply it empties must not cut the peer short.
 			if score >= 3 {
 				return msg
 			}
