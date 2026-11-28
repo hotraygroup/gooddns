@@ -55,11 +55,12 @@ func New(size int, maxTTL time.Duration) *Cache {
 // Key identifies a cached answer. The DO and CD bits are part of the key
 // because both change what a validating upstream is allowed to return: DO asks
 // for RRSIGs, and CD asks the upstream to hand back data it could not validate.
-func Key(name string, qtype, qclass uint16, do, cd bool) string {
+func Key(name string, qtype, qclass uint16, do, cd bool, generation uint64) string {
 	return strings.ToLower(name) + "|" +
 		strconv.Itoa(int(qtype)) + "|" +
 		strconv.Itoa(int(qclass)) + "|" +
-		boolDigit(do) + boolDigit(cd)
+		boolDigit(do) + boolDigit(cd) + "|" +
+		strconv.FormatUint(generation, 10)
 }
 
 func boolDigit(v bool) string {

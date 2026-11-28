@@ -18,30 +18,30 @@ func testMsg(ttl uint32) *dns.Msg {
 	return m
 }
 func TestKeyNormalizesCase(t *testing.T) {
-	if Key("ExAmPlE.com.", dns.TypeA, dns.ClassINET, false, false) != Key("example.com.", dns.TypeA, dns.ClassINET, false, false) {
+	if Key("ExAmPlE.com.", dns.TypeA, dns.ClassINET, false, false, 1) != Key("example.com.", dns.TypeA, dns.ClassINET, false, false, 1) {
 		t.Error("keys should be case-insensitive")
 	}
-	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false) == Key("example.com.", dns.TypeAAAA, dns.ClassINET, false, false) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false, 1) == Key("example.com.", dns.TypeAAAA, dns.ClassINET, false, false, 1) {
 		t.Error("different qtypes must produce different keys")
 	}
-	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false) == Key("example.com.", dns.TypeA, dns.ClassCHAOS, false, false) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false, 1) == Key("example.com.", dns.TypeA, dns.ClassCHAOS, false, false, 1) {
 		t.Error("different qclasses must produce different keys")
 	}
 	// The DO bit changes whether the upstream returns RRSIG records, so a
 	// cached non-DNSSEC answer must not be replayed to a DNSSEC-aware client.
-	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false) == Key("example.com.", dns.TypeA, dns.ClassINET, true, false) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false, 1) == Key("example.com.", dns.TypeA, dns.ClassINET, true, false, 1) {
 		t.Error("different DO bits must produce different keys")
 	}
 	// CD asks a validating upstream to return data it could not validate, so
 	// the two modes must not share an entry either.
-	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false) == Key("example.com.", dns.TypeA, dns.ClassINET, false, true) {
+	if Key("example.com.", dns.TypeA, dns.ClassINET, false, false, 1) == Key("example.com.", dns.TypeA, dns.ClassINET, false, true, 1) {
 		t.Error("different CD bits must produce different keys")
 	}
 }
 func TestGetSetHit(t *testing.T) {
 	c := New(10, 600*time.Second)
-	c.Set(Key("a.com.", dns.TypeA, dns.ClassINET, false, false), testMsg(60), 60*time.Second)
-	got, ok := c.Get(Key("a.com.", dns.TypeA, dns.ClassINET, false, false))
+	c.Set(Key("a.com.", dns.TypeA, dns.ClassINET, false, false, 1), testMsg(60), 60*time.Second)
+	got, ok := c.Get(Key("a.com.", dns.TypeA, dns.ClassINET, false, false, 1))
 	if !ok || len(got.Answer) != 1 {
 		t.Fatal("expected hit")
 	}
@@ -182,5 +182,15 @@ func TestGetAgesAndClampsTTL(t *testing.T) {
 	ttl := got.Answer[0].Header().Ttl
 	if ttl == 0 || ttl > 30 {
 		t.Fatalf("TTL = %d, want a positive value no greater than cache-max-ttl (30)", ttl)
+	}
+}
+
+// The route-table generation is part of the key: an answer selected against one
+// table must not be replayed after a refresh changes it.
+func TestKeySeparatesRouteTableGenerations(t *testing.T) {
+	one := Key("example.com.", dns.TypeA, dns.ClassINET, false, false, 1)
+	two := Key("example.com.", dns.TypeA, dns.ClassINET, false, false, 2)
+	if one == two {
+		t.Fatal("two route-table generations produced the same key")
 	}
 }

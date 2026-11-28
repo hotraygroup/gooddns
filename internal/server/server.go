@@ -62,6 +62,36 @@ type Server struct {
 	nftMu    sync.Mutex
 	nftSeen  map[[32]byte]time.Time
 	nftSwept time.Time
+
+	// chinaGen is bumped whenever the route table changes identity, and it is
+	// part of the cache key. A cached answer was selected against the table of
+	// its own generation; serving it after a refresh would apply the old
+	// policy to a new table, which is the one promise the cache must not
+	// break.
+	chinaGenMu sync.Mutex
+	chinaLast  *chnroute.Set
+	chinaGen   uint64
+}
+
+// currentChinaGeneration returns the generation of the current route table
+// without holding on to the table itself.
+func (s *Server) currentChinaGeneration() uint64 {
+	_, gen := s.chinaSnapshot()
+	return gen
+}
+
+// chinaSnapshot returns the current route table together with its generation.
+// The generation changes when the table pointer changes, so callers can key
+// work on which policy produced it.
+func (s *Server) chinaSnapshot() (*chnroute.Set, uint64) {
+	set := s.china()
+	s.chinaGenMu.Lock()
+	defer s.chinaGenMu.Unlock()
+	if s.chinaLast != set {
+		s.chinaLast = set
+		s.chinaGen++
+	}
+	return set, s.chinaGen
 }
 
 func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.Set, answerCache *cache.Cache, nft *nftset.Writer) *Server {
@@ -682,8 +712,12 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	// each makes the answer client-specific. Keying on them would let a client
 	// flood the cache with tailored entries; bypass it instead.
 	cacheAllowed := isA && cacheSafe
+	// The cache key carries the route-table generation. The A path captures one
+	// snapshot below; this read only decides the key, and a refresh between the
+	// two merely costs one extra miss rather than serving a stale selection.
+	gen := s.currentChinaGeneration()
 	if cacheAllowed {
-		key := cache.Key(question.Name, question.Qtype, question.Qclass, do, cd)
+		key := cache.Key(question.Name, question.Qtype, question.Qclass, do, cd, gen)
 		if cached, ok := s.cache.Get(key); ok {
 			return s.respond(req, cached, limit, s.opts.CacheMaxTTL, s.china())
 		}
@@ -749,7 +783,7 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 			ttl = selector.NegativeTTL(choice.Response)
 		}
 		if ttl > 0 {
-			s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do, cd), choice.Response, min(ttl, s.opts.CacheMaxTTL))
+			s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do, cd, gen), choice.Response, min(ttl, s.opts.CacheMaxTTL))
 		}
 	}
 	return s.respond(req, choice.Response, limit, s.opts.CacheMaxTTL, china)

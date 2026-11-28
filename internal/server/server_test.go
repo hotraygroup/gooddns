@@ -4075,3 +4075,57 @@ func TestHandleDoesNotCacheQueriesWithAnswerChangingOptions(t *testing.T) {
 		})
 	}
 }
+
+// The cache key carries the route-table generation, so an answer selected
+// against one China table is not replayed after a refresh. Without it a
+// selection made under the old policy survives for cache-max-ttl, which breaks
+// the one rule the whole program exists for.
+func TestCacheDoesNotSurviveRouteTableRefresh(t *testing.T) {
+	oldSet, err := chnroute.ParseAPNIC(strings.NewReader("apnic|CN|ipv4|1.0.0.0|16777216|20110414|allocated\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	newSet, err := chnroute.ParseAPNIC(strings.NewReader("apnic|CN|ipv4|9.0.0.0|16777216|20110414|allocated\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	var current atomic.Pointer[chnroute.Set]
+	current.Store(oldSet)
+
+	cnAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("t.test. 300 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	foreignAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("t.test. 300 IN A 9.9.9.9")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: 5 * time.Minute},
+		upstream.NewGroup([]string{cnAddr}, time.Second),
+		upstream.NewGroup([]string{foreignAddr}, time.Second),
+		func() *chnroute.Set { return current.Load() }, cache.New(8, 5*time.Minute), nil)
+
+	firstIP := func(m *dns.Msg) string {
+		for _, rr := range m.Answer {
+			if a, ok := rr.(*dns.A); ok {
+				return a.A.String()
+			}
+		}
+		return ""
+	}
+	if got := firstIP(s.Handle(requestForName("t.test.", dns.TypeA))); got != "1.1.1.1" {
+		t.Fatalf("before refresh = %s, want the cn answer", got)
+	}
+
+	// 1.1.1.1 is no longer Chinese; 9.9.9.9 is.
+	current.Store(newSet)
+	if got := firstIP(s.Handle(requestForName("t.test.", dns.TypeA))); got != "9.9.9.9" {
+		t.Fatalf("after refresh = %s, want the newly-correct selection", got)
+	}
+}
