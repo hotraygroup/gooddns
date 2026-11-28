@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,7 +79,13 @@ func (c *Cache) Get(key string) (*dns.Msg, bool) {
 // cache-max-ttl. OPT records carry flags in their TTL field, so they are left
 // untouched.
 func ageTTLs(msg *dns.Msg, elapsed, remaining time.Duration) {
-	maxTTL := uint32(remaining / time.Second)
+	// RR TTLs are uint32 seconds; clamp so a very large cache-max-ttl cannot
+	// wrap the conversion.
+	maxTTLSec := int64(remaining / time.Second)
+	if maxTTLSec > math.MaxUint32 {
+		maxTTLSec = math.MaxUint32
+	}
+	maxTTL := uint32(maxTTLSec)
 	elapsedSec := uint32(elapsed / time.Second)
 	for _, section := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
 		for _, rr := range section {
