@@ -2375,3 +2375,56 @@ func TestClassifyContract(t *testing.T) {
 		t.Fatalf("a non-QUERY opcode classified %v", got)
 	}
 }
+
+// `replyRank` is a projection of `classify`, so shapes within one kind tie and
+// the call site's strict `>` keeps whichever arrived first. That is sound only
+// because the shapes that tie are interchangeable to a client: two NXDOMAINs
+// differ only by the chain that led to the missing name, two NODATAs only by
+// the chain that led to the missing type, and two garbage replies say nothing
+// either way. This pins that reasoning so a future split into different kinds
+// has to justify itself.
+func TestRankingTiesAreInterchangeable(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeA)
+
+	build := func(rcode int, answers ...string) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetReply(req)
+		m.Rcode = rcode
+		for _, text := range answers {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			m.Answer = append(m.Answer, rr)
+		}
+		return m
+	}
+
+	t.Run("NXDOMAIN shapes tie", func(t *testing.T) {
+		plain := replyRank(build(dns.RcodeNameError), req)
+		chained := replyRank(build(dns.RcodeNameError, "t.test. 60 IN CNAME gone.test."), req)
+		if plain != chained {
+			t.Fatalf("NXDOMAIN %d vs NXDOMAIN+CNAME %d", plain, chained)
+		}
+		if got := classify(build(dns.RcodeNameError, "t.test. 60 IN CNAME gone.test."), req); got != kindNXDOMAIN {
+			t.Fatalf("NXDOMAIN with a chain classified %v", got)
+		}
+	})
+
+	t.Run("NODATA shapes tie", func(t *testing.T) {
+		bare := replyRank(build(dns.RcodeSuccess), req)
+		chained := replyRank(build(dns.RcodeSuccess, "t.test. 60 IN CNAME a.test."), req)
+		if bare != chained {
+			t.Fatalf("NODATA %d vs CNAME-only %d", bare, chained)
+		}
+	})
+
+	t.Run("garbage shapes tie at the bottom", func(t *testing.T) {
+		zero := replyRank(build(dns.RcodeSuccess, "t.test. 60 IN A 0.0.0.0"), req)
+		unrelated := replyRank(build(dns.RcodeSuccess, "evil.test. 60 IN A 1.1.1.1"), req)
+		if zero != unrelated || zero != 0 {
+			t.Fatalf("garbage ranks %d and %d, want 0 and 0", zero, unrelated)
+		}
+	})
+}
