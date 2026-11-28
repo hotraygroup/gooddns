@@ -352,16 +352,22 @@ func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
 func chainClassOf(msg *dns.Msg, qname string, qclass uint16) uint16 {
 	targets := make(map[string]string)
 	classes := make(map[string]uint16)
+	conflicts := make(map[string]struct{})
 	for _, rr := range msg.Answer {
 		cname, ok := rr.(*dns.CNAME)
 		if !ok || (cname.Hdr.Class != qclass && qclass != dns.ClassANY) {
 			continue
 		}
 		owner := strings.ToLower(cname.Hdr.Name)
-		if _, exists := targets[owner]; !exists {
-			targets[owner] = strings.ToLower(cname.Target)
-			classes[owner] = cname.Hdr.Class
+		target := strings.ToLower(cname.Target)
+		if previous, exists := targets[owner]; exists {
+			if previous != target || classes[owner] != cname.Hdr.Class {
+				conflicts[owner] = struct{}{}
+			}
+			continue
 		}
+		targets[owner] = target
+		classes[owner] = cname.Hdr.Class
 	}
 	seen := map[string]struct{}{qname: {}}
 	var chainClass uint16
@@ -370,15 +376,20 @@ func chainClassOf(msg *dns.Msg, qname string, qclass uint16) uint16 {
 		if !ok {
 			return chainClass
 		}
+		// A conflict or a loop makes the sanitizer discard the whole answer, so
+		// nothing on the chain is deliverable. Returning 0 here is what keeps
+		// this function from reporting a class for a chain that never reaches
+		// the client — the server's cnameChain says ok=false in the same cases.
+		if _, ambiguous := conflicts[name]; ambiguous {
+			return 0
+		}
 		if chainClass == 0 {
 			chainClass = classes[name]
 		} else if classes[name] != chainClass {
-			// The sanitizer discards a chain that switches class, so no record
-			// on it is deliverable.
 			return 0
 		}
 		if _, dup := seen[target]; dup {
-			return chainClass
+			return 0
 		}
 		seen[target] = struct{}{}
 		name = target

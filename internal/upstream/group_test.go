@@ -2866,3 +2866,61 @@ func TestGroupOPTInAnswerIsNotDeliverable(t *testing.T) {
 		}
 	}
 }
+
+// chainClassOf mirrors the server's cnameChain, including its verdict on an
+// unusable chain. It once kept the first target of a conflicting owner and
+// reported that owner's class, so a caller could count a record on a chain the
+// sanitizer discards whole.
+func TestChainClassOfRejectsWhatTheSanitizerDiscards(t *testing.T) {
+	unusable := map[string][]string{
+		"conflicting targets in different classes": {
+			"t.test. 60 IN CNAME a.test.",
+			"t.test. 60 CH CNAME b.test.",
+		},
+		"a loop": {
+			"t.test. 60 IN CNAME a.test.",
+			"a.test. 60 IN CNAME t.test.",
+		},
+		"a self reference": {"t.test. 60 IN CNAME t.test."},
+		"a chain that switches class": {
+			"t.test. 60 IN CNAME a.test.",
+			"a.test. 60 CH CNAME b.test.",
+		},
+	}
+	for name, texts := range unusable {
+		t.Run(name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("t.test.", dns.TypeA)
+			msg.Question[0].Qclass = dns.ClassANY
+			for _, text := range texts {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+			if got := chainClassOf(msg, "t.test.", dns.ClassANY); got != 0 {
+				t.Fatalf("chainClassOf = %d, want 0: the sanitizer discards this chain", got)
+			}
+			if discardableCNAMEChain(msg, "t.test.", dns.ClassANY) {
+				t.Fatal("discardableCNAMEChain accepted a chain the sanitizer rejects")
+			}
+		})
+	}
+
+	t.Run("a usable chain reports its class", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeA)
+		msg.Question[0].Qclass = dns.ClassANY
+		for _, text := range []string{
+			"t.test. 60 IN CNAME a.test.",
+			"a.test. 60 IN CNAME b.test.",
+		} {
+			rr, _ := dns.NewRR(text)
+			msg.Answer = append(msg.Answer, rr)
+		}
+		if got := chainClassOf(msg, "t.test.", dns.ClassANY); got != dns.ClassINET {
+			t.Fatalf("chainClassOf = %d, want IN (%d)", got, dns.ClassINET)
+		}
+	})
+}
