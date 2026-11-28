@@ -732,3 +732,29 @@ func TestGroupGracePicksUpMidWindowAnswer(t *testing.T) {
 		t.Fatalf("the answer that arrived inside the window was dropped: rcode=%d %v", resp.Rcode, resp.Answer)
 	}
 }
+
+// The grace period only exists because peers might answer. A single-address
+// group has no peer to wait for, so a negative answer must return at once.
+func TestGroupSingleAddressNegativeIsImmediate(t *testing.T) {
+	nx := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{nx}, 5*time.Second)
+
+	req := new(dns.Msg)
+	req.SetQuestion("x.test.", dns.TypeA)
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("single-address NXDOMAIN took %v", elapsed)
+	}
+	if resp.Rcode != dns.RcodeNameError {
+		t.Fatalf("rcode = %d, want NXDOMAIN", resp.Rcode)
+	}
+}
