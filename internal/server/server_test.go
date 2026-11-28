@@ -6488,3 +6488,65 @@ func TestSanitizeZoneRuleAcrossCases(t *testing.T) {
 		})
 	}
 }
+
+// survivesIPv6Filter must judge every qtype correctly, not only the ones the
+// earlier tests happened to use. For each requested type beside an AAAA the
+// filter removes, the reply survives iff something the client can use is left:
+// the requested record itself, or — for AAAA and for an ANY carrying only AAAA —
+// nothing at all.
+func TestSurvivesIPv6FilterAcrossQtypes(t *testing.T) {
+	requested := map[uint16]string{
+		dns.TypeA:     "t.test. 60 IN A 1.1.1.1",
+		dns.TypeMX:    "t.test. 60 IN MX 10 mail.t.test.",
+		dns.TypeTXT:   `t.test. 60 IN TXT "x"`,
+		dns.TypeNS:    "t.test. 60 IN NS ns.t.test.",
+		dns.TypeSOA:   "t.test. 60 IN SOA ns.t.test. hm.t.test. 1 2 3 4 60",
+		dns.TypeCNAME: "t.test. 60 IN CNAME a.test.",
+		dns.TypeRRSIG: "t.test. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 t.test. AAAA",
+		dns.TypeHTTPS: `t.test. 60 IN HTTPS 1 . alpn="h2"`,
+		dns.TypeSVCB:  `t.test. 60 IN SVCB 1 . alpn="h2"`,
+		dns.TypePTR:   "t.test. 60 IN PTR a.test.",
+		dns.TypeSRV:   "t.test. 60 IN SRV 0 0 80 a.test.",
+		dns.TypeCAA:   `t.test. 60 IN CAA 0 issue "x"`,
+	}
+	for qtype, text := range requested {
+		t.Run(dns.TypeToString[qtype], func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("t.test.", qtype)
+			msg.Response = true
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			aaaa, _ := dns.NewRR("u.test. 60 IN AAAA 2001:db8::9")
+			msg.Answer = []dns.RR{rr, aaaa}
+			if !survivesIPv6Filter(msg, msg.Question[0]) {
+				t.Fatalf("the requested %s record survives the filter, but the "+
+					"predicate judged the reply unusable", dns.TypeToString[qtype])
+			}
+		})
+	}
+
+	// The two shapes that genuinely cannot survive.
+	for _, qtype := range []uint16{dns.TypeAAAA, dns.TypeANY} {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", qtype)
+		msg.Response = true
+		aaaa, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
+		msg.Answer = []dns.RR{aaaa}
+		if survivesIPv6Filter(msg, msg.Question[0]) {
+			t.Fatalf("%s with only an AAAA must not survive", dns.TypeToString[qtype])
+		}
+	}
+
+	// ANY carrying anything else does survive.
+	msg := new(dns.Msg)
+	msg.SetQuestion("t.test.", dns.TypeANY)
+	msg.Response = true
+	a, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+	aaaa, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
+	msg.Answer = []dns.RR{a, aaaa}
+	if !survivesIPv6Filter(msg, msg.Question[0]) {
+		t.Fatal("an ANY answer carrying an A record must survive")
+	}
+}
