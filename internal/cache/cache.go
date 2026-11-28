@@ -11,6 +11,12 @@ import (
 	"github.com/miekg/dns"
 )
 
+// maxMessageLen bounds one cached answer. Without it a hostile zone can make
+// each of the cache-size entries hold tens of kilobytes of A records, turning
+// the entry-count-bounded cache into a remote memory exhaustion vector. Large
+// answers are still served, just not cached.
+const maxMessageLen = 8 << 10
+
 type entry struct {
 	msg       *dns.Msg
 	storedAt  time.Time
@@ -113,7 +119,7 @@ func (c *Cache) Set(key string, msg *dns.Msg, ttl time.Duration) {
 	if ttl > c.maxTTL {
 		ttl = c.maxTTL
 	}
-	if ttl <= 0 {
+	if ttl <= 0 || msg.Len() > maxMessageLen {
 		return
 	}
 	now := time.Now()

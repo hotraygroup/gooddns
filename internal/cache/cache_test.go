@@ -106,6 +106,30 @@ func TestNegativeTTLNotCached(t *testing.T) {
 	}
 }
 
+func TestSetSkipsOversizedMessages(t *testing.T) {
+	c := New(4, time.Minute)
+	big := testMsg(60)
+	for range 500 {
+		rr, err := dns.NewRR("other.example. 60 IN A 1.1.1.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		big.Answer = append(big.Answer, rr)
+	}
+	if big.Len() <= maxMessageLen {
+		t.Fatalf("test message is only %d bytes, want over %d", big.Len(), maxMessageLen)
+	}
+	c.Set("big", big, time.Minute)
+	if _, ok := c.Get("big"); ok {
+		t.Fatal("oversized answer was cached")
+	}
+	// Small answers still use the cache.
+	c.Set("small", testMsg(60), time.Minute)
+	if _, ok := c.Get("small"); !ok {
+		t.Fatal("small answer was not cached")
+	}
+}
+
 func TestZeroMaxTTLNotCached(t *testing.T) {
 	c := New(10, 0)
 	c.Set("zero-max", testMsg(1), time.Hour)
