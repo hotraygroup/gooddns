@@ -413,7 +413,7 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 	// client could have followed. The earlier code collapsed the middle three
 	// into one rank and broke ties by group number, which is how a foreign-only
 	// AAAA became SERVFAIL and a cn NODATA beat a real answer.
-	rank := func(msg *dns.Msg, score int, filterEmptied bool) int {
+	rank := func(msg *dns.Msg, score int, filterEmptied, sanitizedAway bool) int {
 		// filterEmptied is checked first: a reply the filter empties delivers
 		// nothing, whatever its raw records were.
 		if filterEmptied {
@@ -425,10 +425,18 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 		if score != 2 {
 			return 2 * score // truncated 1 -> 2, failure 0 -> 0
 		}
-		if msg.Rcode == dns.RcodeNameError {
+		switch {
+		case sanitizedAway:
+			// The sanitizer removed every record: the upstream sent data it
+			// should not have, and the client would receive an empty answer
+			// with no SOA. Below even an NXDOMAIN, which at least tells the
+			// client something true about the name and can be cached.
+			return 1
+		case msg.Rcode == dns.RcodeNameError:
 			return 3
+		default:
+			return 5
 		}
-		return 5
 	}
 	var best *dns.Msg
 	bestRank := -1
@@ -441,11 +449,17 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 			// Without this, a reply ready at the deadline lost to SERVFAIL.
 			select {
 			case result := <-ch:
+				rawAnswerLen := 0
+				if result.msg != nil {
+					rawAnswerLen = len(result.msg.Answer)
+				}
 				if msg := sanitizePassthroughAnswer(result.msg, question); msg != nil {
 					if score := passthroughScore(msg, question); score >= 0 {
 						filterEmptied := decisive != nil &&
 							msg.Rcode == dns.RcodeSuccess && !decisive(msg)
-						if r := rank(msg, score, filterEmptied); r > bestRank {
+						sanitizedAway := msg.Rcode == dns.RcodeSuccess &&
+							len(msg.Answer) == 0 && rawAnswerLen > 0
+						if r := rank(msg, score, filterEmptied, sanitizedAway); r > bestRank {
 							best = msg
 						}
 					}
@@ -454,6 +468,12 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 			}
 			return best
 		case result := <-ch:
+			// The sanitizer rewrites its argument in place, so the raw answer
+			// length has to be captured first.
+			rawAnswerLen := 0
+			if result.msg != nil {
+				rawAnswerLen = len(result.msg.Answer)
+			}
 			// Sanitize before ranking so unrelated records can neither win
 			// the race nor reach the client.
 			msg := sanitizePassthroughAnswer(result.msg, question)
@@ -467,7 +487,12 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 				continue
 			}
 			filterEmptied := decisive != nil && msg.Rcode == dns.RcodeSuccess && !decisive(msg)
-			r := rank(msg, score, filterEmptied)
+			// A NOERROR the sanitizer emptied of records it never asked for is
+			// not a NODATA: the upstream answered with junk. Scoring it as one
+			// let a hostile cn upstream turn a peer's genuine NXDOMAIN into a
+			// "name exists, no data" and strip the SOA with it.
+			sanitizedAway := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && rawAnswerLen > 0
+			r := rank(msg, score, filterEmptied, sanitizedAway)
 			switch {
 			case r > bestRank:
 				best, bestRank = msg, r

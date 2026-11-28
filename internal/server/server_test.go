@@ -5575,3 +5575,75 @@ func TestSanitizeKeepsProofOfTheTerminalZone(t *testing.T) {
 		t.Fatalf("answer = %v, want the chain, the address and both signatures", out.Answer)
 	}
 }
+
+// A NOERROR whose records the sanitizer removed is not a NODATA. The upstream
+// answered with data it had no business sending; the client receives an empty
+// answer and, unlike a real NODATA, no SOA to cache it with. Scoring it as a
+// NODATA let a hostile cn upstream turn a peer's genuine NXDOMAIN into "the
+// name exists, this type does not", losing the negative-caching information
+// with it.
+func TestSanitizedAwayJunkDoesNotOutrankAGenuineNegative(t *testing.T) {
+	junk := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR(`other.test. 60 IN TXT "junk"`)
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	nx := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hm.test.com. 1 2 3 4 60")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	nodata := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hm.test.com. 1 2 3 4 60")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	}
+	real := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR(`test.com. 60 IN TXT "real"`)
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+
+	cases := []struct {
+		name    string
+		cn, fo  func(*dns.Msg) *dns.Msg
+		want    int
+		wantSOA bool
+	}{
+		{"junk beside an NXDOMAIN", junk, nx, dns.RcodeNameError, true},
+		{"an NXDOMAIN beside a NODATA", nx, nodata, dns.RcodeSuccess, true},
+		{"junk beside a real answer", junk, real, dns.RcodeSuccess, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(Options{UpstreamTimeout: time.Second},
+				upstream.NewGroup([]string{listenFakeUpstream(t, tc.cn)}, time.Second),
+				upstream.NewGroup([]string{listenFakeUpstream(t, tc.fo)}, time.Second),
+				func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+			req := new(dns.Msg)
+			req.SetQuestion("test.com.", dns.TypeTXT)
+			resp := s.Handle(req)
+			if resp.Rcode != tc.want {
+				t.Fatalf("rcode = %s, want %s", dns.RcodeToString[resp.Rcode], dns.RcodeToString[tc.want])
+			}
+			var sawSOA bool
+			for _, rr := range resp.Ns {
+				if rr.Header().Rrtype == dns.TypeSOA {
+					sawSOA = true
+				}
+			}
+			if sawSOA != tc.wantSOA {
+				t.Fatalf("authority = %v, want SOA present = %v", resp.Ns, tc.wantSOA)
+			}
+		})
+	}
+}
