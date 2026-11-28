@@ -1125,3 +1125,77 @@ func TestGroupDuplicateCNAMESettles(t *testing.T) {
 		t.Fatalf("identical duplicate CNAMEs were treated as a conflict (%v)", elapsed)
 	}
 }
+
+// A reply that answers the question but fails the caller's policy is not a
+// negative one. It must not start the short negative window: the peer that
+// could satisfy the policy deserves the full per-upstream budget. Only a
+// genuinely negative reply takes the short window.
+func TestGroupPolicyRejectedAnswerWaitsFullBudget(t *testing.T) {
+	mixed := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, ip := range []string{"1.1.1.1", "8.8.8.8"} {
+			rr, _ := dns.NewRR("test.com. 60 IN A " + ip)
+			m.Answer = append(m.Answer, rr)
+		}
+		_ = w.WriteMsg(m)
+	})
+	// Later than negativeGrace(3s) == 1s, but inside the 3s budget.
+	allChina := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(1500 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{mixed, allChina}, 3*time.Second)
+	g.SetDecisive(func(m *dns.Msg) bool {
+		for _, rr := range m.Answer {
+			if a, ok := rr.(*dns.A); ok && a.A.String() != "1.1.1.1" {
+				return false
+			}
+		}
+		return true
+	})
+
+	req := new(dns.Msg)
+	req.SetQuestion("test.com.", dns.TypeA)
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("the policy-rejected answer came back, cancelling the peer at 1.5s: %v", resp.Answer)
+	}
+}
+
+// With the predicate installed, a genuinely negative reply keeps the short
+// window; the change above must not slow every NXDOMAIN down.
+func TestGroupNegativeWithPredicateStillUsesGrace(t *testing.T) {
+	nx := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		_ = w.WriteMsg(m)
+	})
+	silent := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(5 * time.Second)
+	})
+	g := NewGroup([]string{nx, silent}, 3*time.Second)
+	g.SetDecisive(func(*dns.Msg) bool { return true })
+
+	req := new(dns.Msg)
+	req.SetQuestion("x.test.", dns.TypeA)
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if resp.Rcode != dns.RcodeNameError {
+		t.Fatalf("rcode = %d", resp.Rcode)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("a negative reply took %v; it must use the grace, not the full budget", elapsed)
+	}
+}

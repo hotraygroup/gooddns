@@ -132,6 +132,21 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 			// peer that is about to deliver the real answer. Ranking so a
 			// better negative replaces a worse one (NOERROR/NXDOMAIN over
 			// REFUSED over SERVFAIL) decides what is returned.
+			//
+			// A reply that answered the question but failed the caller's
+			// policy (a mixed China/foreign answer, say) is not a negative: it
+			// carries records, and the peer that may satisfy the policy is
+			// worth the full budget. Only a genuinely negative reply takes the
+			// short window.
+			if answered(r.msg, msg) && !g.acceptable(r.msg) {
+				// Policy-rejected, not negative: keep it as a candidate but do
+				// not start the short window. The peer that could satisfy the
+				// policy deserves the full budget.
+				if replyRank(r.msg) > replyRank(fallback) {
+					fallback = r.msg
+				}
+				continue
+			}
 			if replyRank(r.msg) > replyRank(fallback) {
 				fallback = r.msg
 			}
