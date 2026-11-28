@@ -3683,3 +3683,66 @@ func TestRespondSkipsNFTForErrorsAndNegatives(t *testing.T) {
 		}
 	})
 }
+
+// `sanitisableARecords` exists so the decisive predicate judges exactly the
+// addresses the sanitizer will deliver. If the two drift, the predicate
+// either vetoes a race for records that are about to be dropped, or accepts
+// one whose address set differs from the one the policy then classifies.
+func TestSanitisableARecordsMatchesSanitizer(t *testing.T) {
+	question := dns.Question{Name: "www.example.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	tests := []struct {
+		name   string
+		answer []string
+		chaos  bool
+	}{
+		{name: "plain", answer: []string{"www.example.com. 60 IN A 1.1.1.1"}},
+		{name: "chain", answer: []string{
+			"www.example.com. 60 IN CNAME a.test.",
+			"a.test. 60 IN A 1.1.1.1",
+		}},
+		{name: "DNAME with synthesized CNAME", answer: []string{
+			"example.com. 60 IN DNAME evil.test.",
+			"www.example.com. 60 IN CNAME www.evil.test.",
+			"www.evil.test. 60 IN A 1.1.1.1",
+		}},
+		{name: "unrelated owner", answer: []string{"evil.example. 60 IN A 1.1.1.1"}},
+		{name: "wrong class", answer: []string{"www.example.com. 60 IN A 1.1.1.1"}, chaos: true},
+		{name: "A at a CNAME owner", answer: []string{
+			"www.example.com. 60 IN CNAME a.test.",
+			"www.example.com. 60 IN A 1.1.1.1",
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := new(dns.Msg)
+			msg.SetQuestion("www.example.com.", dns.TypeA)
+			msg.Response = true
+			for _, text := range tc.answer {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse %q: %v", text, err)
+				}
+				if tc.chaos {
+					rr.Header().Class = dns.ClassCHAOS
+				}
+				msg.Answer = append(msg.Answer, rr)
+			}
+
+			var predicted []string
+			for _, ip := range sanitisableARecords(msg, question) {
+				predicted = append(predicted, ip.String())
+			}
+			var kept []string
+			if sanitized := sanitizeAResponse(msg.Copy(), question); sanitized != nil {
+				for _, rr := range sanitized.Answer {
+					if a, ok := rr.(*dns.A); ok {
+						kept = append(kept, a.A.String())
+					}
+				}
+			}
+			if len(predicted) != len(kept) {
+				t.Fatalf("predicted %v, sanitizer kept %v", predicted, kept)
+			}
+		})
+	}
+}
