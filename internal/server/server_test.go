@@ -4228,3 +4228,66 @@ func TestHandleRejectsUnsupportedEDNSVersion(t *testing.T) {
 		t.Fatalf("a version-1 query received answer data: %v", resp.Answer)
 	}
 }
+
+// A query carries no data in Additional either. Non-OPT records there would be
+// forwarded to every upstream — a client-chosen payload multiplied across the
+// group — and SIG(0) is one instance whose response this daemon cannot
+// preserve, like TSIG.
+func TestHandleRejectsDataInAdditional(t *testing.T) {
+	t.Run("non-OPT record", func(t *testing.T) {
+		var sawData int
+		handler := func(req *dns.Msg) *dns.Msg {
+			for _, rr := range req.Extra {
+				if rr.Header().Rrtype != dns.TypeOPT {
+					sawData++
+				}
+			}
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+			msg.Answer = []dns.RR{rr}
+			return msg
+		}
+		cn, _ := fakeGroupHandler(t, handler)
+		foreign, _ := fakeGroupHandler(t, handler)
+		s := testServer(t, cn, foreign, false)
+
+		req := request(dns.TypeA)
+		txt, err := dns.NewRR(`junk.example. 60 IN TXT "smuggled"`)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		req.Extra = append(req.Extra, txt)
+
+		if resp := s.Handle(req); resp.Rcode != dns.RcodeFormatError {
+			t.Fatalf("rcode = %d, want FORMERR", resp.Rcode)
+		}
+		if sawData != 0 {
+			t.Fatalf("%d client-supplied Additional records reached the upstream", sawData)
+		}
+	})
+
+	t.Run("SIG(0)", func(t *testing.T) {
+		cn, _ := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
+		foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
+		s := testServer(t, cn, foreign, false)
+
+		req := request(dns.TypeA)
+		sig := &dns.SIG{}
+		sig.Hdr = dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeSIG, Class: dns.ClassINET}
+		sig.TypeCovered = dns.TypeA
+		sig.Algorithm = dns.RSASHA256
+		sig.Labels = 2
+		sig.OrigTtl = 60
+		sig.SignerName = "test.com."
+		sig.Signature = "AAAA"
+		req.Extra = append(req.Extra, sig)
+
+		// SIG(0) cannot survive the same header/EDNS rewrite that makes TSIG
+		// unrepresentable, so it is refused like TSIG rather than answered
+		// without its signature.
+		if resp := s.Handle(req); resp.Rcode != dns.RcodeNotImplemented {
+			t.Fatalf("rcode = %d, want NOTIMP", resp.Rcode)
+		}
+	})
+}

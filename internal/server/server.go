@@ -708,9 +708,22 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 		return errorResponse(req, dns.RcodeFormatError)
 	}
 	// gooddns rewrites the response header and EDNS section, so it cannot
-	// preserve a TSIG signature. Reject rather than return an invalid one.
+	// preserve a transaction signature. Reject rather than return an unsigned
+	// reply to a client that asked for one: TSIG and SIG(0) are both affected.
 	if req.IsTsig() != nil {
 		return errorResponse(req, dns.RcodeNotImplemented)
+	}
+	for _, rr := range req.Extra {
+		switch rr.Header().Rrtype {
+		case dns.TypeOPT:
+			continue
+		case dns.TypeSIG:
+			return errorResponse(req, dns.RcodeNotImplemented)
+		default:
+			// A query carries no data in Additional. Forwarding a client-chosen
+			// record would multiply it across every upstream in both groups.
+			return errorResponse(req, dns.RcodeFormatError)
+		}
 	}
 
 	question := req.Question[0]
