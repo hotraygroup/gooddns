@@ -21,6 +21,9 @@ func testChinaSet(t *testing.T) *chnroute.Set {
 func msgWithA(ips ...string) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetQuestion("example.com.", dns.TypeA)
+	// A reply, not a query: responded rejects QR=0, and these fixtures stand
+	// for what a group returns.
+	m.Response = true
 	for _, ip := range ips {
 		rr, _ := dns.NewRR("example.com. 300 IN A " + ip)
 		m.Answer = append(m.Answer, rr)
@@ -30,6 +33,7 @@ func msgWithA(ips ...string) *dns.Msg {
 func msgWithCNAMEAndA(cname, ip string) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetQuestion("example.com.", dns.TypeA)
+	m.Response = true
 	c, _ := dns.NewRR("example.com. 300 IN CNAME " + cname)
 	m.Answer = append(m.Answer, c)
 	a, _ := dns.NewRR(cname + " 300 IN A " + ip)
@@ -89,6 +93,7 @@ func TestSelectCNMixedForeignFailedFallsBackToCN(t *testing.T) {
 func TestSelectCNWithoutARecords(t *testing.T) {
 	cn := new(dns.Msg)
 	cn.SetQuestion("example.com.", dns.TypeA)
+	cn.Response = true
 	rr, _ := dns.NewRR("example.com. 300 IN CNAME alias.example.com.")
 	cn.Answer = append(cn.Answer, rr)
 	foreign := msgWithA("9.9.9.9")
@@ -167,6 +172,7 @@ func TestSelectNegativeChoiceHasNoAnswerTTL(t *testing.T) {
 	mixed.Answer[1].Header().Ttl = 600
 	nxdomain := new(dns.Msg)
 	nxdomain.SetQuestion("example.com.", dns.TypeA)
+	nxdomain.Response = true
 	nxdomain.Rcode = dns.RcodeNameError
 
 	got := Select(mixed, nxdomain, testChinaSet(t))
@@ -202,6 +208,7 @@ func TestARecordsOnlyReturnsA(t *testing.T) {
 func TestMinTTLMultipleRecords(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("example.com.", dns.TypeA)
+	msg.Response = true
 	for _, rrText := range []string{
 		"example.com. 300 IN A 1.1.1.1",
 		"example.com. 120 IN A 1.1.1.2",
@@ -240,6 +247,7 @@ func TestARecordsNilMessage(t *testing.T) {
 func TestMinTTLIgnoresNonAnswerSections(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("example.com.", dns.TypeA)
+	msg.Response = true
 	answer, err := dns.NewRR("example.com. 300 IN A 1.1.1.1")
 	if err != nil {
 		t.Fatal(err)
@@ -293,9 +301,11 @@ func TestSelectKeepsTruncationWhenNoCompleteAnswerExists(t *testing.T) {
 func TestSelectFallsBackToNegativeAnswers(t *testing.T) {
 	nxdomain := new(dns.Msg)
 	nxdomain.SetQuestion("missing.example.", dns.TypeA)
+	nxdomain.Response = true
 	nxdomain.Rcode = dns.RcodeNameError
 	nodata := new(dns.Msg)
 	nodata.SetQuestion("empty.example.", dns.TypeA)
+	nodata.Response = true
 
 	got := Select(nxdomain, nxdomain.Copy(), testChinaSet(t))
 	if got.Response != nxdomain || got.Source != SourceCN {
@@ -316,10 +326,12 @@ func TestSelectFallsBackToNegativeAnswers(t *testing.T) {
 func TestSelectOnlyNonAnswerCNAMEUsesItAsFallback(t *testing.T) {
 	cn := new(dns.Msg)
 	cn.SetQuestion("example.com.", dns.TypeA)
+	cn.Response = true
 	rr, _ := dns.NewRR("example.com. 300 IN CNAME alias.example.com.")
 	cn.Answer = append(cn.Answer, rr)
 	foreign := new(dns.Msg)
 	foreign.SetQuestion("example.com.", dns.TypeA)
+	foreign.Response = true
 	foreign.Rcode = dns.RcodeNameError
 
 	got := Select(cn, foreign, testChinaSet(t))
@@ -492,12 +504,14 @@ func TestSelectRejectsMixedCNEvenWhenForeignAnswered(t *testing.T) {
 	nxdomain := func() *dns.Msg {
 		m := new(dns.Msg)
 		m.SetQuestion("example.com.", dns.TypeA)
+		m.Response = true
 		m.Rcode = dns.RcodeNameError
 		return m
 	}
 	nodata := func() *dns.Msg {
 		m := new(dns.Msg)
 		m.SetQuestion("example.com.", dns.TypeA)
+		m.Response = true
 		return m
 	}
 	tests := []struct {
@@ -567,6 +581,7 @@ func TestChosenTTLShapes(t *testing.T) {
 	t.Run("0.0.0.0-only answer uses its own TTL", func(t *testing.T) {
 		m := new(dns.Msg)
 		m.SetQuestion("x.example.", dns.TypeA)
+		m.Response = true
 		rr, err := dns.NewRR("x.example. 300 IN A 0.0.0.0")
 		if err != nil {
 			t.Fatalf("parse: %v", err)
@@ -588,10 +603,39 @@ func TestChosenTTLShapes(t *testing.T) {
 		mixed := withTTL(msgWithA("1.1.1.1", "8.8.8.8"), 600)
 		nxdomain := new(dns.Msg)
 		nxdomain.SetQuestion("x.example.", dns.TypeA)
+		nxdomain.Response = true
 		nxdomain.Rcode = dns.RcodeNameError
 		got := Select(mixed, nxdomain, china)
 		if got.Source != SourceForeign || got.TTL != 0 {
 			t.Fatalf("source=%s TTL=%v, want foreign with TTL 0", got.Source, got.TTL)
 		}
 	})
+}
+
+// responded answers "is this a response", so the QR bit belongs in it rather
+// than only in the server's guard. A direct caller of Select must not treat a
+// query echoed back as an answer.
+func TestSelectIgnoresMessagesThatAreNotResponses(t *testing.T) {
+	china := testChinaSet(t)
+	query := new(dns.Msg)
+	query.SetQuestion("example.com.", dns.TypeA)
+	rr, _ := dns.NewRR("example.com. 300 IN A 1.1.1.1")
+	query.Answer = []dns.RR{rr}
+	if query.Response {
+		t.Fatal("SetQuestion built a response; the fixture is wrong")
+	}
+
+	foreign := msgWithA("9.9.9.9")
+	foreign.Answer[0].Header().Ttl = 60
+
+	got := Select(query, foreign, china)
+	if got.Source != SourceForeign {
+		t.Fatalf("Source = %v, want the real reply: a QR=0 message is not an answer", got.Source)
+	}
+
+	// With no real reply available it must produce nothing at all, not echo the
+	// query back to the caller.
+	if got := Select(query, nil, china); got.Response != nil {
+		t.Fatalf("Select returned a QR=0 message as the answer: %v", got.Response)
+	}
 }

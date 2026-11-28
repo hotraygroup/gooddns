@@ -43,8 +43,12 @@ func truncated(msg *dns.Msg) bool { return msg != nil && msg.Truncated }
 // NOERROR (with or without records) or NXDOMAIN. A protocol failure — SERVFAIL,
 // REFUSED, FORMERR — describes this moment's trouble, not the name, so it is
 // not a response the policy can rely on.
+//
+// The QR bit must be set. The server rejects a QR=0 message before Select sees
+// it, so this only bites a direct caller, but "is this a response" belongs in
+// the predicate that claims to answer it rather than in one caller's guard.
 func responded(msg *dns.Msg) bool {
-	if msg == nil {
+	if msg == nil || !msg.Response {
 		return false
 	}
 	switch msg.Rcode {
@@ -56,6 +60,17 @@ func responded(msg *dns.Msg) bool {
 }
 
 func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice {
+	// A message that is not a response is not a candidate at all. Every branch
+	// below reasons about the records it carries, and a query echoed back with
+	// an answer section would otherwise pass for an answer — the A-records
+	// branches never consult `responded`. The server rejects QR=0 before this
+	// point, so only a direct caller sees the difference.
+	if cn != nil && !cn.Response {
+		cn = nil
+	}
+	if foreign != nil && !foreign.Response {
+		foreign = nil
+	}
 	// A truncated answer must lose to a complete one. "Complete" means the
 	// group actually answered the question — a SERVFAIL or REFUSED is this
 	// moment's failure, not a better answer, and must not demote a truncated
