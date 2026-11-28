@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/miekg/dns"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -69,6 +70,42 @@ func TestGroupRaceTakesFastest(t *testing.T) {
 		t.Errorf("answer: %v", resp.Answer)
 	}
 }
+func TestGroupRandomizesUpstreamTransactionID(t *testing.T) {
+	var seen atomic.Uint32
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		seen.Store(uint32(r.Id))
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("test.com. 60 IN A 1.1.1.1")
+		m.Answer = append(m.Answer, rr)
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{addr}, time.Second)
+	m := new(dns.Msg)
+	m.SetQuestion("test.com.", dns.TypeA)
+	const clientID = 0x4242
+	m.Id = clientID
+
+	// One random draw could coincide with the client's ID by chance, so query
+	// a few times: forwarding the client ID unchanged makes every draw match.
+	same := 0
+	for range 8 {
+		seen.Store(0)
+		if _, err := g.Query(context.Background(), m); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if seen.Load() == clientID {
+			same++
+		}
+	}
+	if same == 8 {
+		t.Fatal("every upstream query reused the client transaction ID")
+	}
+	if m.Id != clientID {
+		t.Fatalf("client message ID changed to 0x%x", m.Id)
+	}
+}
+
 func TestGroupAllFailed(t *testing.T) {
 	g := NewGroup([]string{"127.0.0.1:1"}, 500*time.Millisecond)
 	m := new(dns.Msg)

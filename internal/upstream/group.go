@@ -43,6 +43,10 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	for _, addr := range g.addrs {
 		go func(a string) {
 			m := msg.Copy()
+			// Do not forward the client's transaction ID: doing so would leave
+			// only the ephemeral source port to defend against off-path
+			// forged replies. validateResponse checks the random ID.
+			m.Id = dns.Id()
 			r, e := g.queryOne(ctx, a, m)
 			if ctx.Err() != nil {
 				return
