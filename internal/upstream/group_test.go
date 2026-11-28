@@ -1849,35 +1849,48 @@ func TestDiscardableCNAMEChainMatchesSanitizer(t *testing.T) {
 	req := new(dns.Msg)
 	req.SetQuestion("test.com.", dns.TypeA)
 
+	// qclass is a dimension: under QCLASS=ANY the sanitizer admits records of
+	// any class, so a chain that changes class midway is discarded whole and
+	// this predicate must say so too.
 	tests := []struct {
 		name   string
 		answer []string
+		qclass uint16
 		want   bool
 	}{
-		{"plain A", []string{"test.com. 60 IN A 1.1.1.1"}, true},
+		{"plain A", []string{"test.com. 60 IN A 1.1.1.1"}, dns.ClassINET, true},
 		{"simple chain", []string{
 			"test.com. 60 IN CNAME a.test.",
 			"a.test. 60 IN A 1.1.1.1",
-		}, true},
+		}, dns.ClassINET, true},
 		{"CNAME owner carrying an A", []string{
 			"test.com. 60 IN CNAME target.test.",
 			"test.com. 60 IN A 8.8.8.8",
 			"target.test. 60 IN A 1.1.1.1",
-		}, true},
+		}, dns.ClassINET, true},
 		{"conflicting targets", []string{
 			"test.com. 60 IN CNAME a.test.",
 			"test.com. 60 IN CNAME b.test.",
-		}, false},
+		}, dns.ClassINET, false},
 		{"loop", []string{
 			"test.com. 60 IN CNAME loop.test.",
 			"loop.test. 60 IN CNAME test.com.",
-		}, false},
-		{"self reference", []string{"test.com. 60 IN CNAME test.com."}, false},
+		}, dns.ClassINET, false},
+		{"self reference", []string{"test.com. 60 IN CNAME test.com."}, dns.ClassINET, false},
+		{"ANY: chain that switches class", []string{
+			"test.com. 60 IN CNAME a.test.",
+			"a.test. 60 CH CNAME b.test.",
+		}, dns.ClassANY, false},
+		{"ANY: single-class chain is fine", []string{
+			"test.com. 60 IN CNAME a.test.",
+			"a.test. 60 IN CNAME b.test.",
+		}, dns.ClassANY, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			msg := new(dns.Msg)
 			msg.SetReply(req)
+			msg.Question[0].Qclass = tc.qclass
 			for _, text := range tc.answer {
 				rr, err := dns.NewRR(text)
 				if err != nil {
@@ -1885,7 +1898,7 @@ func TestDiscardableCNAMEChainMatchesSanitizer(t *testing.T) {
 				}
 				msg.Answer = append(msg.Answer, rr)
 			}
-			if got := discardableCNAMEChain(msg, "test.com.", dns.ClassINET); got != tc.want {
+			if got := discardableCNAMEChain(msg, "test.com.", tc.qclass); got != tc.want {
 				t.Fatalf("discardable = %v, want %v", got, tc.want)
 			}
 		})

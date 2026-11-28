@@ -470,6 +470,7 @@ func structurallyValid(msg, req *dns.Msg) bool {
 // still usable and must not be ranked alongside a protocol failure.
 func discardableCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
 	targets := make(map[string]string)
+	classes := make(map[string]uint16)
 	// A conflict is only fatal when the walk from the qname reaches that
 	// owner. The server sanitizer keeps a valid answer beside a conflicting
 	// CNAME for an unrelated name, so treating every conflict as fatal would
@@ -482,13 +483,18 @@ func discardableCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
 		}
 		owner := strings.ToLower(cname.Hdr.Name)
 		if previous, exists := targets[owner]; exists {
-			if previous != target2(cname) {
+			if previous != target2(cname) || classes[owner] != cname.Hdr.Class {
 				conflicts[owner] = struct{}{}
 			}
 			continue
 		}
 		targets[owner] = target2(cname)
+		classes[owner] = cname.Hdr.Class
 	}
+	// The server rejects a chain that changes class midway, so this predicate
+	// must too: reporting such an answer as usable would let it settle a race
+	// and then reach the client as nil.
+	var chainClass uint16
 	seen := map[string]struct{}{qname: {}}
 	for name := qname; ; {
 		target, ok := targets[name]
@@ -496,6 +502,11 @@ func discardableCNAMEChain(msg *dns.Msg, qname string, qclass uint16) bool {
 			return true
 		}
 		if _, ambiguous := conflicts[name]; ambiguous {
+			return false
+		}
+		if chainClass == 0 {
+			chainClass = classes[name]
+		} else if classes[name] != chainClass {
 			return false
 		}
 		if _, duplicate := seen[target]; duplicate {
