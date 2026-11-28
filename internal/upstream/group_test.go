@@ -2540,6 +2540,81 @@ func TestDeliveryDifferential(t *testing.T) {
 	}
 }
 
+// The delivery differential above asks the IN question. QCLASS=ANY is a second
+// input dimension: classMatches admits any class, so a reply can be internally
+// well formed and still describe a chain no resolver may follow. Seven defects
+// of that shape appeared in round 19, so the invariant is asserted end to end
+// here too rather than only against the predicates.
+func TestDeliveryDifferentialAcrossClasses(t *testing.T) {
+	type shape struct {
+		name       string
+		answers    []string
+		legitimate bool
+	}
+	shapes := []shape{
+		{name: "chain wholly in IN", legitimate: true, answers: []string{
+			"t.test. 60 IN CNAME a.test.",
+			"a.test. 60 IN A 1.1.1.1",
+		}},
+		{name: "chain that switches class", answers: []string{
+			"t.test. 60 IN CNAME a.test.",
+			"a.test. 60 CH CNAME b.test.",
+		}},
+		// The CHAOS address is dropped, but the IN CNAME is a real statement
+		// about the name, so the client receives a genuine NODATA-of-A answer.
+		// That is the same shape as "CNAME-only chain" above and ranks with it.
+		{name: "address in another class, chain in IN", legitimate: true, answers: []string{
+			"t.test. 60 IN CNAME a.test.",
+			"a.test. 60 CH A 6.6.6.6",
+		}},
+		{name: "CNAME and address both in CHAOS", legitimate: true, answers: []string{
+			"t.test. 60 CH CNAME a.test.",
+			"a.test. 60 CH A 6.6.6.6",
+		}},
+	}
+	for _, sh := range shapes {
+		t.Run(sh.name, func(t *testing.T) {
+			fast := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				for _, text := range sh.answers {
+					rr, err := dns.NewRR(text)
+					if err != nil {
+						t.Errorf("parse %q: %v", text, err)
+						return
+					}
+					m.Answer = append(m.Answer, rr)
+				}
+				_ = w.WriteMsg(m)
+			})
+			healthy := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				time.Sleep(1200 * time.Millisecond)
+				m := new(dns.Msg)
+				m.SetReply(r)
+				rr, _ := dns.NewRR("t.test. 60 IN A 9.9.9.9")
+				m.Answer = []dns.RR{rr}
+				_ = w.WriteMsg(m)
+			})
+			g := NewGroup([]string{fast, healthy}, 2*time.Second)
+
+			req := new(dns.Msg)
+			req.SetQuestion("t.test.", dns.TypeA)
+			req.Question[0].Qclass = dns.ClassANY
+			resp, err := g.Query(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			gotHealthy := len(ARecordsIn(resp)) == 1 && ARecordsIn(resp)[0].A.String() == "9.9.9.9"
+			switch {
+			case sh.legitimate && gotHealthy:
+				t.Fatalf("%s is a legitimate statement but the healthy peer won", sh.name)
+			case !sh.legitimate && !gotHealthy:
+				t.Fatalf("%s delivers nothing but won: %v", sh.name, resp.Answer)
+			}
+		})
+	}
+}
+
 // The contract above covers an A question. These cover the shapes that only
 // appear for other qtypes or with signatures whose covered RRset is absent —
 // each was a place where `classify` once accepted data the sanitizer drops.
