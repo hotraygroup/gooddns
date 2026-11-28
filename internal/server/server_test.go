@@ -3642,3 +3642,44 @@ func TestSelectableAsChinaOnlyMatchesSelect(t *testing.T) {
 		})
 	}
 }
+
+// `respond` runs writeNFT after buildResponse on every path that returns an
+// answer. Error and negative responses must still write nothing: they carry no
+// address, so splitByChina yields nothing and no claim is taken.
+func TestRespondSkipsNFTForErrorsAndNegatives(t *testing.T) {
+	t.Run("malformed requests", func(t *testing.T) {
+		s := testServer(t, nil, nil, false)
+		bad := []*dns.Msg{
+			nil,
+			func() *dns.Msg { m := new(dns.Msg); m.Id = 1; return m }(),
+			func() *dns.Msg { m := request(dns.TypeA); m.Response = true; return m }(),
+		}
+		for _, req := range bad {
+			if resp := s.Handle(req); resp.Rcode != dns.RcodeFormatError {
+				t.Fatalf("rcode = %d, want FORMERR", resp.Rcode)
+			}
+		}
+		if len(s.nftSeen) != 0 {
+			t.Fatalf("%d nft claims from malformed requests", len(s.nftSeen))
+		}
+	})
+
+	t.Run("NXDOMAIN", func(t *testing.T) {
+		handler := func(req *dns.Msg) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			msg.Rcode = dns.RcodeNameError
+			soa, _ := dns.NewRR("com. 300 IN SOA ns.com. hostmaster.com. 1 2 3 4 300")
+			msg.Ns = []dns.RR{soa}
+			return msg
+		}
+		cn, _ := fakeGroupHandler(t, handler)
+		foreign, _ := fakeGroupHandler(t, handler)
+		s := testServer(t, cn, foreign, false)
+
+		s.Handle(request(dns.TypeA))
+		if len(s.nftSeen) != 0 {
+			t.Fatalf("a negative answer took %d nft claims", len(s.nftSeen))
+		}
+	})
+}
