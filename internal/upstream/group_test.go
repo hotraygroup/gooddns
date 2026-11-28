@@ -2541,3 +2541,67 @@ func TestDeliveryDifferential(t *testing.T) {
 		})
 	}
 }
+
+// The contract above covers an A question. These cover the shapes that only
+// appear for other qtypes or with signatures whose covered RRset is absent —
+// each was a place where `classify` once accepted data the sanitizer drops.
+func TestClassifyContractAcrossQtypes(t *testing.T) {
+	t.Run("orphan signature alone is garbage", func(t *testing.T) {
+		req := new(dns.Msg)
+		req.SetQuestion("t.test.", dns.TypeA)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, err := dns.NewRR("t.test. 60 IN RRSIG MX 8 2 60 20300101000000 20200101000000 1 t.test. AAAA")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		msg.Answer = []dns.RR{rr}
+		if got := classify(msg, req); got != kindGarbage {
+			t.Fatalf("an orphan signature classified %v", got)
+		}
+	})
+
+	t.Run("a deliverable record beside an orphan signature stays deliverable", func(t *testing.T) {
+		req := new(dns.Msg)
+		req.SetQuestion("t.test.", dns.TypeA)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"t.test. 60 IN A 1.1.1.1",
+			"t.test. 60 IN RRSIG MX 8 2 60 20300101000000 20200101000000 1 t.test. AAAA",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		if got := classify(msg, req); got != kindDeliverable {
+			t.Fatalf("classified %v", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		qtype  uint16
+		qname  string
+		record string
+	}{
+		{dns.TypePTR, "1.0.0.127.in-addr.arpa.", "1.0.0.127.in-addr.arpa. 60 IN PTR host.test."},
+		{dns.TypeSRV, "_s._tcp.test.", "_s._tcp.test. 60 IN SRV 1 1 80 host.test."},
+		{dns.TypeHTTPS, "t.test.", `t.test. 60 IN HTTPS 1 . alpn="h2"`},
+		{dns.TypeDNAME, "t.test.", "t.test. 60 IN DNAME real.example."},
+	} {
+		req := new(dns.Msg)
+		req.SetQuestion(tc.qname, tc.qtype)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, err := dns.NewRR(tc.record)
+		if err != nil {
+			t.Fatalf("parse %q: %v", tc.record, err)
+		}
+		msg.Answer = []dns.RR{rr}
+		if got := classify(msg, req); got != kindDeliverable {
+			t.Fatalf("%s answered by its own type classified %v", dns.TypeToString[tc.qtype], got)
+		}
+	}
+}
