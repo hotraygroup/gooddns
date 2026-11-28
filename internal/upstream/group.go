@@ -323,22 +323,20 @@ func chainOnlyAnswer(msg *dns.Msg, question dns.Question, qname string) bool {
 	sawCNAME := false
 	for _, rr := range msg.Answer {
 		hdr := rr.Header()
+		// A record outside the question's class or owners is data the
+		// sanitizer drops; it does not make a real chain unreal.
 		if hdr.Class != question.Qclass && question.Qclass != dns.ClassANY {
-			return false
+			continue
 		}
 		if _, ok := owners[strings.ToLower(hdr.Name)]; !ok {
-			return false
+			continue
 		}
-		switch rr.(type) {
-		case *dns.CNAME:
+		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
 			sawCNAME = true
-		case *dns.RRSIG:
-			// A signature alone is not an answer: without a CNAME there is no
-			// chain here, and the sanitizer drops a signature whose RRset did
-			// not survive.
-		default:
-			return false
 		}
+		// Anything else on the chain is either the requested type (handled
+		// before this call) or a signature, whose survival the sanitizer
+		// decides. The chain is what makes this a statement about the name.
 	}
 	return sawCNAME
 }
@@ -386,9 +384,13 @@ func carriesDeliverableRecord(msg *dns.Msg, question dns.Question, qname string)
 				return true
 			}
 		case *dns.DNAME:
-			// The passthrough sanitizer keeps a DNAME only at the qname itself;
-			// one at a chain target is dropped, so it must not make a reply
-			// look deliverable.
+			// A DNAME is the answer only to a DNAME (or ANY) query, and the
+			// passthrough sanitizer keeps it only at the qname itself. Anywhere
+			// else — a chain target, or a different qtype — it is dropped, so
+			// it must not make a reply look deliverable.
+			if question.Qtype != dns.TypeDNAME && question.Qtype != dns.TypeANY {
+				continue
+			}
 			if strings.EqualFold(record.Hdr.Name, qname) {
 				return true
 			}

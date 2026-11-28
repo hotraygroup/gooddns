@@ -2489,7 +2489,10 @@ func TestDeliveryDifferential(t *testing.T) {
 			"t.test. 60 IN CNAME loop.test.",
 			"loop.test. 60 IN CNAME t.test.",
 		}},
-		{name: "A at a CNAME owner", answers: []string{
+		// A CNAME at the qname plus an A the sanitizer drops: the client
+		// receives the chain, which is the NODATA of the requested type. The
+		// chain is real, so this is a statement about the name.
+		{name: "A at a CNAME owner", legitimate: true, answers: []string{
 			"t.test. 60 IN CNAME target.test.",
 			"t.test. 60 IN A 8.8.8.8",
 		}},
@@ -2558,6 +2561,55 @@ func TestClassifyContractAcrossQtypes(t *testing.T) {
 		msg.Answer = []dns.RR{rr}
 		if got := classify(msg, req); got != kindGarbage {
 			t.Fatalf("an orphan signature classified %v", got)
+		}
+	})
+
+	t.Run("a DNAME answers only a DNAME or ANY query", func(t *testing.T) {
+		for _, tc := range []struct {
+			qtype uint16
+			want  kind
+		}{
+			{dns.TypeDNAME, kindDeliverable},
+			{dns.TypeANY, kindDeliverable},
+			// The passthrough sanitizer drops a DNAME from any other qtype, so
+			// a reply carrying only one would reach the client empty.
+			{dns.TypeA, kindGarbage},
+			{dns.TypeAAAA, kindGarbage},
+		} {
+			req := new(dns.Msg)
+			req.SetQuestion("t.test.", tc.qtype)
+			msg := new(dns.Msg)
+			msg.SetReply(req)
+			rr, err := dns.NewRR("t.test. 60 IN DNAME target.example.")
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			msg.Answer = []dns.RR{rr}
+			if got := classify(msg, req); got != tc.want {
+				t.Fatalf("DNAME for %s classified %v, want %v", dns.TypeToString[tc.qtype], got, tc.want)
+			}
+		}
+	})
+
+	t.Run("a real chain survives unrelated records beside it", func(t *testing.T) {
+		req := new(dns.Msg)
+		req.SetQuestion("t.test.", dns.TypeA)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		for _, text := range []string{
+			"t.test. 60 IN CNAME a.test.",
+			"junk.test. 60 IN CNAME elsewhere.test.",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Answer = append(msg.Answer, rr)
+		}
+		// The sanitizer keeps the chain and drops the unrelated record, so the
+		// reply is the NODATA of the requested type — not garbage.
+		if got := classify(msg, req); got != kindNODATA {
+			t.Fatalf("a real chain beside an unrelated record classified %v", got)
 		}
 	})
 
