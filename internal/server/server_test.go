@@ -6652,9 +6652,11 @@ func TestStrippedRepliesAreNeverCached(t *testing.T) {
 	}
 
 	t.Run("both groups returning junk", func(t *testing.T) {
-		var hits int
+		// Two upstream servers call this concurrently; a plain int would be a
+		// data race under -race, which is the test's problem, not the product's.
+		var hits atomic.Int32
 		wrapped := func(req *dns.Msg) *dns.Msg {
-			hits++
+			hits.Add(1)
 			return junkWithSOA(req)
 		}
 		answerCache := cache.New(8, time.Minute)
@@ -6670,9 +6672,9 @@ func TestStrippedRepliesAreNeverCached(t *testing.T) {
 		if answerCache.Len() != 0 {
 			t.Fatalf("a stripped reply was cached: %d entries", answerCache.Len())
 		}
-		if hits != 4 {
+		if hits.Load() != 4 {
 			t.Fatalf("%d upstream queries for two requests, want 4: the reply must "+
-				"be re-queried, not replayed from cache", hits)
+				"be re-queried, not replayed from cache", hits.Load())
 		}
 	})
 

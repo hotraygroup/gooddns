@@ -732,7 +732,7 @@ func (g *Group) queryOne(ctx context.Context, addr string, msg *dns.Msg) (*dns.M
 	if g.timeout > 0 {
 		udpCtx, cancelUDP = context.WithTimeout(attemptCtx, g.timeout*2/3)
 	}
-	r, _, e := g.udp.ExchangeContext(udpCtx, msg, addr)
+	r, e := g.exchange(udpCtx, "udp", msg, addr)
 	cancelUDP()
 	if e != nil {
 		return g.tcpQuery(attemptCtx, msg, addr, e)
@@ -753,8 +753,67 @@ func (g *Group) queryOne(ctx context.Context, addr string, msg *dns.Msg) (*dns.M
 	}
 	return r, nil
 }
+
+// exchange performs one query on a connection it dials itself, so the context
+// can actually interrupt it.
+//
+// dns.Client.ExchangeContext derives socket deadlines from ctx.Deadline() but
+// does not watch ctx.Done(): a cancelled exchange keeps blocking until its
+// deadline. That turned cancellation into a delayed close — the caller returns,
+// its max-inflight slot is released, and the loser's goroutine and socket live on
+// for the rest of the attempt. Under sustained load the retained goroutines
+// scaled with QPS × timeout and escaped the in-flight quota entirely; at 33k
+// queries in two seconds they reached 17k.
+//
+// Dialing here and closing the conn from ctx gives cancellation the meaning it
+// claims: the read unblocks immediately and the socket is released.
+func (g *Group) exchange(ctx context.Context, network string, msg *dns.Msg, addr string) (*dns.Msg, error) {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	dnsConn := &dns.Conn{Conn: conn}
+	// Closing the connection is what unblocks a read in flight; the AfterFunc
+	// fires on cancellation, and stop() removes the hook on the normal path so
+	// it cannot close a connection we still need.
+	stop := context.AfterFunc(ctx, func() { _ = dnsConn.Close() })
+	defer func() {
+		stop()
+		_ = dnsConn.Close()
+	}()
+
+	client := g.udp
+	if network == "tcp" {
+		client = g.tcp
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = dnsConn.SetDeadline(deadline)
+	} else if client.Timeout > 0 {
+		_ = dnsConn.SetDeadline(time.Now().Add(client.Timeout))
+	}
+
+	if err := dnsConn.WriteMsg(msg); err != nil {
+		return nil, err
+	}
+	r, err := dnsConn.ReadMsg()
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 func (g *Group) tcpQuery(ctx context.Context, msg *dns.Msg, addr string, prior error) (*dns.Msg, error) {
-	r, _, e := g.tcp.ExchangeContext(ctx, msg.Copy(), addr)
+	// Same reason as the UDP attempt: ExchangeContext ignores cancellation, so a
+	// cancelled TCP retry would hold a connection and a goroutine until its
+	// deadline.
+	if ctx.Err() != nil {
+		if prior != nil {
+			return nil, fmt.Errorf("udp: %v; tcp: %w", prior, ctx.Err())
+		}
+		return nil, ctx.Err()
+	}
+	r, e := g.exchange(ctx, "tcp", msg.Copy(), addr)
 	if e != nil {
 		if prior != nil {
 			return nil, fmt.Errorf("udp: %v; tcp: %w", prior, e)

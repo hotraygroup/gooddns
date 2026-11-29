@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/miekg/dns"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -2930,4 +2931,121 @@ func TestChainClassOfRejectsWhatTheSanitizerDiscards(t *testing.T) {
 			t.Fatalf("chainClassOf = %d, want IN (%d)", got, dns.ClassINET)
 		}
 	})
+}
+
+// dualUpstream serves the same handler over UDP and TCP on one address, so a
+// test can answer differently per transport — which the TCP-retry path needs.
+func dualUpstream(t *testing.T, h dns.HandlerFunc) string {
+	t.Helper()
+	mux := dns.NewServeMux()
+	mux.HandleFunc(".", h)
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := pc.LocalAddr().String()
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		pc.Close()
+		t.Fatal(err)
+	}
+	us := &dns.Server{PacketConn: pc, Handler: mux}
+	ts := &dns.Server{Listener: l, Handler: mux}
+	go us.ActivateAndServe()
+	go ts.ActivateAndServe()
+	t.Cleanup(func() { us.Shutdown(); ts.Shutdown() })
+	return addr
+}
+
+// A cancelled exchange must stop, not run to its deadline.
+//
+// dns.Client.ExchangeContext derives socket deadlines from ctx.Deadline() but
+// does not watch ctx.Done(), so a cancelled read kept blocking for the rest of
+// the attempt. Every early return in the server — the cn-decisive shortcut, the
+// negative grace, the passthrough race — cancels a group whose loser is still
+// blocked, and those losers escaped max-inflight entirely: at 33k queries in two
+// seconds they reached 17k goroutines and as many sockets.
+//
+// exchange dials the connection itself and closes it on cancellation, which is
+// what actually unblocks the read. The measurement is the goroutine's lifetime,
+// not Query's return: QueryWith returns as soon as one attempt reports, so the
+// caller has its answer while the loser is still blocked. That gap is the defect.
+func TestCancelledExchangeStopsPromptly(t *testing.T) {
+	// A UDP socket that reads but never replies.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		buf := make([]byte, 4096)
+		for {
+			if _, _, e := pc.ReadFrom(buf); e != nil {
+				return
+			}
+		}
+	}()
+	g := NewGroup([]string{pc.LocalAddr().String()}, 2*time.Second)
+
+	time.Sleep(20 * time.Millisecond)
+	before := runtime.NumGoroutine()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeA)
+	_, queryErr := g.Query(ctx, req)
+	cancel()
+	if queryErr == nil {
+		t.Fatal("a query against a silent upstream must not succeed")
+	}
+
+	// The attempt budget is 2s and UDP gets two thirds of it. A read that
+	// honours cancellation frees its goroutine in milliseconds; one that waits
+	// for the socket deadline sits for ~1.33s. Polling to 600ms separates them.
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > before {
+		t.Fatalf("%d goroutines still alive 600ms after cancellation (was %d): "+
+			"the cancelled read is blocked until its deadline", n, before)
+	}
+}
+
+// The exchange rewrite replaced ExchangeContext on both transports, so the TCP
+// retry for a truncated reply is re-asserted here.
+func TestTCPRetryReturnsTheFullAnswer(t *testing.T) {
+	addr := dualUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		if _, isTCP := w.RemoteAddr().(*net.TCPAddr); isTCP {
+			for i := 0; i < 5; i++ {
+				rr, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+				m.Answer = append(m.Answer, rr)
+			}
+		} else {
+			m.Truncated = true
+			rr, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+			m.Answer = []dns.RR{rr}
+		}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{addr}, 2*time.Second)
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeA)
+	r, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(r.Answer) != 5 {
+		t.Fatalf("TCP retry returned %d records, want 5", len(r.Answer))
+	}
+	if r.Truncated {
+		t.Fatal("the complete TCP answer is still marked truncated")
+	}
 }
