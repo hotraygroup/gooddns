@@ -1322,24 +1322,29 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 		// answered it. A shallower one — `com.` for `foo.test.com.` — is an
 		// ancestor that proves nothing about this name.
 		//
-		// And only when the Answer named no signer for that name: when a
-		// signature is present it is the authority on which zone answered, and
-		// an SOA cannot widen it. Without this guard `com. SOA` beside an answer
-		// signed by `test.com.` put `com.` into the set and admitted a proof for
-		// `evil.com.`
-		if !anySignerCovers(signerZones, terminal) {
-			var deepest zoneKey
-			for key := range soaZones {
-				if key.name == "." || !withinZone(terminal, key.name) {
-					continue
-				}
-				if len(key.name) > len(deepest.name) {
-					deepest = key
-				}
+		// The SOA zone is suppressed only when a signer zone covers the terminal
+		// *and is at least as deep*. A deeper signer answered for the name itself,
+		// so an ancestor's SOA proves nothing — that is what closed the
+		// `com. SOA` beside a `test.com.` signer hole. A shallower signer only
+		// proves the alias: a chain from example.com. into a delegated
+		// sub.example.com. arrives signed by example.com., and the child's own SOA
+		// is still the statement about the terminal. Suppressing it there lost the
+		// negative-caching lifetime for a name the child had answered.
+		//
+		// The deepest SOA zone containing the terminal is the only candidate; a
+		// shallower one — `com.` for `foo.test.com.` — is an ancestor that proves
+		// nothing about this name.
+		var deepest zoneKey
+		for key := range soaZones {
+			if key.name == "." || !withinZone(terminal, key.name) {
+				continue
 			}
-			if deepest.name != "" {
-				signerZones[deepest] = struct{}{}
+			if len(key.name) > len(deepest.name) {
+				deepest = key
 			}
+		}
+		if deepest.name != "" && !signerAtLeastAsDeep(signerZones, terminal, deepest.name) {
+			signerZones[deepest] = struct{}{}
 		}
 	}
 	if len(signerZones) > 0 {
@@ -1975,11 +1980,17 @@ func terminalName(qname string, chain []string) string {
 	return chain[len(chain)-1]
 }
 
-// anySignerCovers reports whether any zone in the set contains name — that is,
-// whether an Answer signature already named the zone that answered for it.
-func anySignerCovers(zones map[zoneKey]struct{}, name string) bool {
+// signerAtLeastAsDeep reports whether a signer zone covers name *and* is at
+// least as deep as soaZone.
+//
+// Depth is what distinguishes the two cases the rule has to tell apart. A signer
+// deeper than the SOA zone answered for the name itself, so the SOA is an
+// ancestor's and proves nothing. A signer shallower than it only proves the
+// alias — a chain crossing into a delegated child arrives signed by the parent —
+// and the child's SOA is still the statement about the terminal.
+func signerAtLeastAsDeep(zones map[zoneKey]struct{}, name, soaZone string) bool {
 	for key := range zones {
-		if withinZone(name, key.name) {
+		if withinZone(name, key.name) && len(key.name) >= len(soaZone) {
 			return true
 		}
 	}

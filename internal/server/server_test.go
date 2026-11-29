@@ -6739,3 +6739,84 @@ func TestNFTSeesOnlySanitizedAddresses(t *testing.T) {
 	})
 
 }
+
+// A signer deeper than an SOA zone means the signature answered for the name
+// itself, so the SOA is an ancestor's and proves nothing. A signer *shallower*
+// only proves the alias: a chain from example.com. into a delegated
+// sub.example.com. arrives signed by the parent, and the child's own SOA is
+// still the statement about the terminal.
+//
+// Suppressing the SOA whenever any covering signer existed lost the
+// negative-caching lifetime for a name the child had answered — RFC 2308 puts
+// the SOA at the child's apex.
+func TestSanitizeKeepsADelegatedChildsSOABehindAParentSigner(t *testing.T) {
+	build := func() *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion("www.example.com.", dns.TypeA)
+		msg.Response = true
+		msg.Rcode = dns.RcodeNameError
+		add := func(toAnswer bool, text string) {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			if toAnswer {
+				msg.Answer = append(msg.Answer, rr)
+			} else {
+				msg.Ns = append(msg.Ns, rr)
+			}
+		}
+		add(true, "www.example.com. 60 IN CNAME target.sub.example.com.")
+		add(true, "www.example.com. 60 IN RRSIG CNAME 8 3 60 20300101000000 20200101000000 1 example.com. AAAA")
+		add(false, "sub.example.com. 60 IN SOA ns.sub.example.com. hm.sub.example.com. 1 2 3 4 60")
+		add(false, "9vq.example.com. 60 IN NSEC3 1 0 0 - abc A")
+		add(false, "9vq.example.com. 60 IN RRSIG NSEC3 8 2 60 20300101000000 20200101000000 1 sub.example.com. AAAA")
+		return msg
+	}
+	msg := build()
+	out := sanitizePassthroughAnswer(msg, msg.Question[0])
+	var sawSOA, sawNSEC3 bool
+	for _, rr := range out.Ns {
+		switch rr.Header().Rrtype {
+		case dns.TypeSOA:
+			sawSOA = true
+			if rr.Header().Name != "sub.example.com." {
+				t.Fatalf("the wrong SOA survived: %v", rr)
+			}
+		case dns.TypeNSEC3:
+			sawNSEC3 = true
+		}
+	}
+	if !sawSOA {
+		t.Fatalf("the delegated child's SOA was dropped: %v", out.Ns)
+	}
+	if !sawNSEC3 {
+		t.Fatalf("the denial proof was dropped: %v", out.Ns)
+	}
+
+	// The shallower-signer rule must not reopen the hole a deeper signer closed:
+	// `com. SOA` beside a `test.com.` signature still admits no sibling proof.
+	other := new(dns.Msg)
+	other.SetQuestion("foo.test.com.", dns.TypeA)
+	other.Response = true
+	for _, text := range []string{
+		"foo.test.com. 60 IN A 1.2.3.4",
+		"foo.test.com. 60 IN RRSIG A 8 3 60 20300101000000 20200101000000 1 test.com. AAAA",
+	} {
+		rr, _ := dns.NewRR(text)
+		other.Answer = append(other.Answer, rr)
+	}
+	for _, text := range []string{
+		"com. 60 IN SOA ns.com. hm.com. 1 2 3 4 60",
+		"evil.com. 60 IN NSEC zzz.evil.com. A",
+	} {
+		rr, _ := dns.NewRR(text)
+		other.Ns = append(other.Ns, rr)
+	}
+	sanitized := sanitizePassthroughAnswer(other, other.Question[0])
+	for _, rr := range sanitized.Ns {
+		if rr.Header().Name == "evil.com." {
+			t.Fatalf("a shallower signer let an ancestor SOA admit a sibling: %v", sanitized.Ns)
+		}
+	}
+}
