@@ -1415,20 +1415,6 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	msg.Extra = nil
 }
 
-// directParent returns the name with its leftmost label removed, and false when
-// name is the root.
-func directParent(name string) (string, bool) {
-	name = strings.ToLower(dns.Fqdn(name))
-	if name == "." {
-		return "", false
-	}
-	offsets := dns.Split(name)
-	if len(offsets) < 2 {
-		return ".", true
-	}
-	return strings.ToLower(name[offsets[1]:]), true
-}
-
 // ancestorOf returns name and every suffix of it, ending at the root. dns.Split
 // is escape-aware, so an escaped dot inside a label is not a separator.
 func ancestorOf(name string) []string {
