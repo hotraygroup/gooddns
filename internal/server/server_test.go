@@ -6693,3 +6693,49 @@ func TestStrippedRepliesAreNeverCached(t *testing.T) {
 		}
 	})
 }
+
+// The nftables sets must contain exactly the addresses the client received and
+// the policy judged — no more. Two routes are checked here: an A at an unrelated
+// owner, which the sanitizer drops before the split sees it, and an A in
+// Additional, which must not survive sanitizing at all.
+//
+// The other two routes were checked by probe and needed no test: the cache stores
+// choice.Response, which is already sanitized, so a replay cannot carry anything
+// new; and respond passes the truncated response to writeNFT, so nothing cut for
+// a small UDP client is written. The truncated route is worth a test if the
+// ordering in respond ever changes.
+func TestNFTSeesOnlySanitizedAddresses(t *testing.T) {
+	china := chinaSet(t)
+
+	t.Run("an A at an unrelated owner never reaches the split", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeA)
+		msg.Response = true
+		a, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+		bad, _ := dns.NewRR("evil.test. 60 IN A 8.8.8.8")
+		cname, _ := dns.NewRR("t.test. 60 IN CNAME x.test.")
+		msg.Answer = []dns.RR{a, bad, cname}
+		out := sanitizeAResponse(msg, msg.Question[0])
+		_, foreign := splitByChina(out, china)
+		for _, ip := range foreign {
+			if ip.String() == "8.8.8.8" {
+				t.Fatalf("an unrelated owner's address reached the nft split: %v", out.Answer)
+			}
+		}
+	})
+
+	t.Run("an A in Additional never reaches the client at all", func(t *testing.T) {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeA)
+		msg.Response = true
+		a, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+		extra, _ := dns.NewRR("glue.test. 60 IN A 9.9.9.9")
+		msg.Answer = []dns.RR{a}
+		msg.Extra = []dns.RR{extra}
+		out := sanitizeAResponse(msg, msg.Question[0])
+		if len(out.Extra) != 0 {
+			t.Fatalf("Additional survived sanitizing: %v", out.Extra)
+		}
+	})
+
+}
