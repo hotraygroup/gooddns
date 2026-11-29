@@ -1388,30 +1388,30 @@ func TestNftWriteClaimDeduplicatesAndReleases(t *testing.T) {
 	s := &Server{}
 	one := []net.IP{net.ParseIP("1.1.1.1")}
 	two := []net.IP{net.ParseIP("8.8.8.8")}
-	key, ok := s.nftWriteClaim(one, nil)
+	key, claimedAt, ok := s.nftWriteClaim(one, nil)
 	if !ok {
 		t.Fatal("first write of an IP set must not be skipped")
 	}
-	if _, ok := s.nftWriteClaim(one, nil); ok {
+	if _, _, ok := s.nftWriteClaim(one, nil); ok {
 		t.Fatal("repeated write of the same IP set must be skipped")
 	}
 	// A failed write releases the claim so the next answer retries.
-	s.nftWriteRelease(key)
-	if _, ok := s.nftWriteClaim(one, nil); !ok {
+	s.nftWriteRelease(key, claimedAt)
+	if _, _, ok := s.nftWriteClaim(one, nil); !ok {
 		t.Fatal("released claim must be retried")
 	}
-	if _, ok := s.nftWriteClaim(nil, two); !ok {
+	if _, _, ok := s.nftWriteClaim(nil, two); !ok {
 		t.Fatal("a different IP set must be written")
 	}
-	if _, ok := s.nftWriteClaim(nil, nil); ok {
+	if _, _, ok := s.nftWriteClaim(nil, nil); ok {
 		t.Fatal("an empty IP set must not trigger a write")
 	}
 	// The same IP on the other side is a different target.
 	other := &Server{}
-	if _, ok := other.nftWriteClaim(one, nil); !ok {
+	if _, _, ok := other.nftWriteClaim(one, nil); !ok {
 		t.Fatal("cn set claim")
 	}
-	if _, ok := other.nftWriteClaim(nil, one); !ok {
+	if _, _, ok := other.nftWriteClaim(nil, one); !ok {
 		t.Fatal("foreign set must not share the cn claim")
 	}
 }
@@ -1420,13 +1420,13 @@ func TestNftWriteClaimCanonicalizesIPOrder(t *testing.T) {
 	s := &Server{}
 	one := net.ParseIP("1.1.1.1")
 	two := net.ParseIP("8.8.8.8")
-	if _, ok := s.nftWriteClaim([]net.IP{one, two}, nil); !ok {
+	if _, _, ok := s.nftWriteClaim([]net.IP{one, two}, nil); !ok {
 		t.Fatal("first write")
 	}
-	if _, ok := s.nftWriteClaim([]net.IP{two, one}, nil); ok {
+	if _, _, ok := s.nftWriteClaim([]net.IP{two, one}, nil); ok {
 		t.Fatal("a permuted IP set produced a different dedup key")
 	}
-	if _, ok := s.nftWriteClaim([]net.IP{one, one, two}, nil); ok {
+	if _, _, ok := s.nftWriteClaim([]net.IP{one, one, two}, nil); ok {
 		t.Fatal("a duplicated IP produced a different dedup key")
 	}
 }
@@ -6924,5 +6924,67 @@ func TestBuildResponseNeverExceedsTheLimit(t *testing.T) {
 			// dns.Msg.Truncate enforces the same bound — and removing it changes
 			// no output, so no assertion can distinguish the two.
 		})
+	}
+}
+
+// Two nft write-claim races, both found by Codex's round-23 review.
+//
+// A stale release must not delete a newer claim: the dedup map is cleared when
+// it fills, so a write can still be in flight while another request claims the
+// same key. A key-only delete then dropped that claim, and a third request
+// started a duplicate write.
+//
+// And a failed write must leave the key claimable: a request that saw the claim
+// and skipped has already finished, so the set stays unwritten until something
+// retries. That is inherent — a request that skipped cannot know a peer failed —
+// but the release must at least make the next request retry, including when it
+// carries a stale stamp.
+func TestNftWriteClaimStampsSurviveAStaleRelease(t *testing.T) {
+	s := &Server{}
+	one := []net.IP{net.ParseIP("1.1.1.1")}
+
+	key, firstAt, ok := s.nftWriteClaim(one, nil)
+	if !ok {
+		t.Fatal("first claim must succeed")
+	}
+	// Simulate the map being cleared while the first write is in flight.
+	s.nftMu.Lock()
+	clear(s.nftSeen)
+	s.nftMu.Unlock()
+
+	_, secondAt, ok := s.nftWriteClaim(one, nil)
+	if !ok {
+		t.Fatal("a claim after the map was cleared must succeed")
+	}
+	if !secondAt.After(firstAt) {
+		t.Fatal("the second claim must carry a later stamp")
+	}
+
+	// The stale release must not remove the newer claim.
+	s.nftWriteRelease(key, firstAt)
+	if _, _, ok := s.nftWriteClaim(one, nil); ok {
+		t.Fatal("a stale release deleted a newer claim, so a duplicate write could start")
+	}
+
+	// The matching release does remove it.
+	s.nftWriteRelease(key, secondAt)
+	if _, _, ok := s.nftWriteClaim(one, nil); !ok {
+		t.Fatal("the owning release must let the next answer retry")
+	}
+}
+
+// A release whose claim was already replaced is a no-op, so a failed write
+// followed by a successful one cannot leave the key permanently unclaimable.
+func TestNftWriteReleaseIsIdempotent(t *testing.T) {
+	s := &Server{}
+	one := []net.IP{net.ParseIP("1.1.1.1")}
+	key, at, ok := s.nftWriteClaim(one, nil)
+	if !ok {
+		t.Fatal("claim")
+	}
+	s.nftWriteRelease(key, at)
+	s.nftWriteRelease(key, at) // second release: the entry is already gone
+	if _, _, ok := s.nftWriteClaim(one, nil); !ok {
+		t.Fatal("a repeated release left the key unclaimable")
 	}
 }

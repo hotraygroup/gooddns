@@ -1702,7 +1702,7 @@ func (s *Server) writeNFT(msg *dns.Msg, china *chnroute.Set) {
 	if !s.nft.Configured(false) {
 		foreign = nil
 	}
-	key, ok := s.nftWriteClaim(cn, foreign)
+	key, claimedAt, ok := s.nftWriteClaim(cn, foreign)
 	if !ok {
 		return
 	}
@@ -1710,7 +1710,7 @@ func (s *Server) writeNFT(msg *dns.Msg, china *chnroute.Set) {
 		// Release the claim: a failed write (missing table/set, transient
 		// permission error) must be retried by the next answer, not hidden for
 		// the whole dedup window.
-		s.nftWriteRelease(key)
+		s.nftWriteRelease(key, claimedAt)
 		s.nftLogMu.Lock()
 		shouldLog := time.Since(s.nftLogAt) >= nftLogInterval
 		if shouldLog {
@@ -1757,9 +1757,9 @@ func hashIPs(w io.Writer, ips []net.IP, marker byte) {
 // nftWriteClaim records an attempt to write the given IP set and reports
 // whether the write should proceed. Callers must nftWriteRelease on failure so
 // the next answer retries.
-func (s *Server) nftWriteClaim(cn, foreign []net.IP) ([32]byte, bool) {
+func (s *Server) nftWriteClaim(cn, foreign []net.IP) ([32]byte, time.Time, bool) {
 	if len(cn) == 0 && len(foreign) == 0 {
-		return [32]byte{}, false
+		return [32]byte{}, time.Time{}, false
 	}
 	h := sha256.New()
 	hashIPs(h, cn, 'c')
@@ -1784,18 +1784,28 @@ func (s *Server) nftWriteClaim(cn, foreign []net.IP) ([32]byte, bool) {
 		s.nftSwept = now
 	}
 	if _, ok := s.nftSeen[key]; ok {
-		return key, false
+		return key, time.Time{}, false
 	}
 	if len(s.nftSeen) >= nftDedupMaxEntries {
 		clear(s.nftSeen)
 	}
+	// The stamp identifies *this* claim. A release that carries an older stamp
+	// must not delete a newer claim for the same key: the map is cleared when it
+	// fills, so a write can still be in flight while another request claims the
+	// same key, and a key-only delete would silently drop that claim and let a
+	// third request start a duplicate write.
 	s.nftSeen[key] = now
-	return key, true
+	return key, now, true
 }
 
-func (s *Server) nftWriteRelease(key [32]byte) {
+// nftWriteRelease drops a claim so the next answer retries the write. It only
+// removes the claim this caller made: if the map was cleared and re-claimed
+// while the write was in flight, the newer claim stays.
+func (s *Server) nftWriteRelease(key [32]byte, claimedAt time.Time) {
 	s.nftMu.Lock()
-	delete(s.nftSeen, key)
+	if at, ok := s.nftSeen[key]; ok && at.Equal(claimedAt) {
+		delete(s.nftSeen, key)
+	}
 	s.nftMu.Unlock()
 }
 
