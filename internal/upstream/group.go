@@ -37,6 +37,12 @@ type Group struct {
 // sound for an address predicate because sanitizing only removes records: if
 // every address in the raw reply is acceptable, every address that survives is
 // too. A predicate must therefore never rely on a record being removed.
+// ednsBufferSize is the UDP receive buffer, and must agree with the payload size
+// server.upstreamRequest advertises in the forwarded query. A reply larger than
+// the buffer cannot be unpacked, so the two values are one decision expressed in
+// two packages.
+const ednsBufferSize = 4096
+
 func (g *Group) SetDecisive(fn func(*dns.Msg) bool) { g.decisive = fn }
 
 func NewGroup(addrs []string, timeout time.Duration) *Group {
@@ -47,7 +53,7 @@ func NewGroup(addrs []string, timeout time.Duration) *Group {
 		}
 		normalized[i] = a
 	}
-	return &Group{addrs: normalized, timeout: timeout, udp: dns.Client{Net: "udp", Timeout: timeout}, tcp: dns.Client{Net: "tcp", Timeout: timeout}}
+	return &Group{addrs: normalized, timeout: timeout, udp: dns.Client{Net: "udp", Timeout: timeout, UDPSize: ednsBufferSize}, tcp: dns.Client{Net: "tcp", Timeout: timeout}}
 }
 
 type result struct {
@@ -773,7 +779,15 @@ func (g *Group) exchange(ctx context.Context, network string, msg *dns.Msg, addr
 	if err != nil {
 		return nil, err
 	}
+	// The read buffer must match what the forwarded query advertises. udpSize is
+	// the buffer miekg/dns allocates for a UDP read; left at zero it falls back to
+	// 512, so a legal reply between 513 and 4096 bytes fails to unpack with
+	// "overflowing header size" — the client gets SERVFAIL on a UDP-only upstream,
+	// or pays an unnecessary TCP retry where one exists.
 	dnsConn := &dns.Conn{Conn: conn}
+	if network == "udp" {
+		dnsConn.UDPSize = ednsBufferSize
+	}
 	// Closing the connection is what unblocks a read in flight; the AfterFunc
 	// fires on cancellation, and stop() removes the hook on the normal path so
 	// it cannot close a connection we still need.

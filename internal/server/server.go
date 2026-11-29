@@ -1935,15 +1935,26 @@ func newUDPServer(pc net.PacketConn, handler dns.Handler) *dns.Server {
 
 func closeServers(servers []*dns.Server) {
 	for _, srv := range servers {
-		// Shutdown only closes listeners that have completed startup. Closing
-		// the underlying socket as well covers cancellation during startup.
+		// Shutdown first, and only force-close what it did not handle. It waits
+		// for in-flight handlers and then closes the socket, so a computed
+		// answer still reaches its client. Closing the socket first — which this
+		// did — throws away every reply in flight: at SIGTERM a UDP handler
+		// logged "use of closed network connection" and the client received
+		// nothing, while the identical TCP query got its reply because closing a
+		// Listener does not close accepted connections.
+		//
+		// Shutdown reports "server not started" for a listener that never
+		// activated, including one cancelled during startup; that is what the
+		// force-close covers.
+		if err := srv.Shutdown(); err == nil {
+			continue
+		}
 		if srv.PacketConn != nil {
 			_ = srv.PacketConn.Close()
 		}
 		if srv.Listener != nil {
 			_ = srv.Listener.Close()
 		}
-		_ = srv.Shutdown()
 	}
 }
 

@@ -7140,3 +7140,58 @@ func TestCachedAnswersAreTruncatedPerClient(t *testing.T) {
 		}
 	}
 }
+
+// Shutdown must let an in-flight handler deliver its answer.
+//
+// closeServers used to close the socket before calling Shutdown, so a computed
+// answer was thrown away: at SIGTERM a UDP handler logged "use of closed network
+// connection" and the client received nothing, while the identical TCP query got
+// its reply because closing a Listener does not close accepted connections.
+//
+// Shutdown now runs first and the socket is force-closed only when it reports the
+// server never started.
+func TestShutdownDeliversInFlightReplies(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := pc.LocalAddr().String()
+	srv := newUDPServer(pc, dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(300 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(r)
+		rr, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+		msg.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(msg)
+	}))
+	go srv.ActivateAndServe()
+	time.Sleep(100 * time.Millisecond)
+
+	client := &dns.Client{Net: "udp", Timeout: 2 * time.Second}
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeA)
+	respCh := make(chan *dns.Msg, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		r, _, e := client.Exchange(req, addr)
+		if e != nil {
+			errCh <- e
+			return
+		}
+		respCh <- r
+	}()
+	// Let the query reach the handler, then shut down underneath it.
+	time.Sleep(50 * time.Millisecond)
+	closeServers([]*dns.Server{srv})
+
+	select {
+	case r := <-respCh:
+		if len(r.Answer) != 1 {
+			t.Fatalf("the in-flight reply lost its record: %v", r.Answer)
+		}
+	case e := <-errCh:
+		t.Fatalf("the in-flight client got no reply: %v", e)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the in-flight client timed out; shutdown discarded a computed answer")
+	}
+}

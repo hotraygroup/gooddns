@@ -3083,3 +3083,57 @@ func TestTruncatedReplySurvivesAFailedTCPRetry(t *testing.T) {
 		t.Fatalf("the retained reply lost its record: %d answers", len(r.Answer))
 	}
 }
+
+// The UDP receive buffer must match the payload size the forwarded query
+// advertises. Left at zero, miekg/dns falls back to a 512-byte buffer, so a legal
+// reply between 513 and 4096 bytes cannot be unpacked: "overflowing header size",
+// SERVFAIL on a UDP-only upstream, or an unnecessary TCP retry where one exists.
+//
+// Every load shape before round 24 used A queries, whose replies fit 512 bytes,
+// which is why this survived 23 rounds.
+func TestLargeUDPReplyIsReadable(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer pc.Close()
+	// A UDP-only upstream: no TCP listener, so a retry cannot mask the problem.
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, e := pc.ReadFrom(buf)
+			if e != nil {
+				return
+			}
+			var q dns.Msg
+			if e := q.Unpack(buf[:n]); e != nil {
+				continue
+			}
+			reply := new(dns.Msg)
+			reply.SetReply(&q)
+			for i := 0; i < 14; i++ {
+				rr, _ := dns.NewRR(`t.test. 60 IN TXT "` +
+					"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + `"`)
+				reply.Answer = append(reply.Answer, rr)
+			}
+			out, _ := reply.Pack()
+			_, _ = pc.WriteTo(out, addr)
+		}
+	}()
+
+	g := NewGroup([]string{pc.LocalAddr().String()}, time.Second)
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeTXT)
+	req.SetEdns0(ednsBufferSize, false)
+	reply, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("a %d-EDNS reply over UDP failed: %v", ednsBufferSize, err)
+	}
+	if len(reply.Answer) != 14 {
+		t.Fatalf("got %d answers, want 14", len(reply.Answer))
+	}
+	packed, _ := reply.Pack()
+	if len(packed) <= dns.MinMsgSize {
+		t.Fatalf("the reply was %d bytes; the test did not exercise the buffer", len(packed))
+	}
+}
