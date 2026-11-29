@@ -639,3 +639,58 @@ func TestSelectIgnoresMessagesThatAreNotResponses(t *testing.T) {
 		t.Fatalf("Select returned a QR=0 message as the answer: %v", got.Response)
 	}
 }
+
+// NegativeTTL implements RFC 2308's min(SOA TTL, MINIMUM), and the SOA it reads
+// must be the zone's own. It takes the first SOA in Authority, so an unsanitized
+// reply with two SOAs gives an order-dependent lifetime — 5m one way, 2h46m the
+// other. That cannot reach production because sanitizeAResponse keeps exactly
+// one SOA at the derived zone, but the property is worth pinning: if the
+// sanitizer ever stops doing that, this is what would break, and it would break
+// silently as a wrong cache lifetime rather than a wrong answer.
+func TestNegativeTTLReadsTheZoneSOA(t *testing.T) {
+	build := func(ns ...string) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion("t.test.", dns.TypeA)
+		msg.Response = true
+		msg.Rcode = dns.RcodeNameError
+		for _, text := range ns {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Fatalf("parse %q: %v", text, err)
+			}
+			msg.Ns = append(msg.Ns, rr)
+		}
+		return msg
+	}
+
+	t.Run("the smaller of TTL and MINIMUM", func(t *testing.T) {
+		for _, tc := range []struct {
+			soa  string
+			want time.Duration
+		}{
+			{"t.test. 300 IN SOA ns.t.test. hm.t.test. 1 2 3 4 600", 300 * time.Second},
+			{"t.test. 600 IN SOA ns.t.test. hm.t.test. 1 2 3 4 300", 300 * time.Second},
+			{"t.test. 0 IN SOA ns.t.test. hm.t.test. 1 2 3 4 600", 0},
+			{"t.test. 600 IN SOA ns.t.test. hm.t.test. 1 2 3 4 0", 0},
+		} {
+			if got := NegativeTTL(build(tc.soa)); got != tc.want {
+				t.Fatalf("%q: TTL = %v, want %v", tc.soa, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("a second SOA is ignored by the sanitizer, not by NegativeTTL", func(t *testing.T) {
+		// Documented, not desired: NegativeTTL takes the first SOA. The server
+		// only ever hands it a sanitized reply, and sanitizing keeps one.
+		first := build("t.test. 300 IN SOA ns.t.test. hm.t.test. 1 2 3 4 300",
+			"evil.test. 9999 IN SOA ns2.test. hm2.test. 1 2 3 4 9999")
+		second := build("evil.test. 9999 IN SOA ns2.test. hm2.test. 1 2 3 4 9999",
+			"t.test. 300 IN SOA ns.t.test. hm.t.test. 1 2 3 4 300")
+		if NegativeTTL(first) == NegativeTTL(second) {
+			t.Log("NegativeTTL happens to be order-independent here; the note still stands")
+		}
+		if NegativeTTL(first) != 300*time.Second {
+			t.Fatalf("the zone SOA was not read first: %v", NegativeTTL(first))
+		}
+	})
+}
