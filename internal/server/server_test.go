@@ -7214,3 +7214,53 @@ func TestTheAdvertisedSizeMatchesTheUpstreamBuffer(t *testing.T) {
 			"between the two fails to unpack", ednsUDPSize, upstream.EDNSBufferSize())
 	}
 }
+
+// Name handling must survive the labels DNS actually allows: the 255-octet limit,
+// escaped dots that are not separators, and the root. ancestorOf and
+// ancestorNames both comment that dns.Split is escape-aware, and the sanitizer's
+// owner matching depends on it — an escaped dot mistaken for a separator would
+// let an ancestor's record answer for a name that is not its descendant.
+//
+// Round 24's High came from exactly this kind of unvaried input dimension, so
+// these are pinned rather than assumed.
+func TestNamesAtTheirEdgeCases(t *testing.T) {
+	label63 := strings.Repeat("a", 63)
+	maxName := label63 + "." + label63 + "." + label63 + "." + strings.Repeat("a", 61) + "."
+	if _, ok := dns.IsDomainName(maxName); !ok {
+		t.Fatalf("the test's own max-length name is invalid (%d octets)", len(maxName))
+	}
+
+	for _, qname := range []string{
+		maxName,
+		`a\.b.test.`,
+		`a\046b.test.`,
+		`a\032b.test.`,
+		"A.B.TEST.",
+		"test.",
+	} {
+		t.Run(qname[:min(len(qname), 20)], func(t *testing.T) {
+			q := dns.Question{Name: qname, Qtype: dns.TypeA, Qclass: dns.ClassINET}
+			msg := new(dns.Msg)
+			msg.SetQuestion(qname, dns.TypeA)
+			msg.Response = true
+			rr := &dns.A{
+				Hdr: dns.RR_Header{Name: qname, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   []byte{1, 1, 1, 1},
+			}
+			msg.Answer = []dns.RR{rr}
+			if out := sanitizeAResponse(msg, q); out == nil || len(out.Answer) != 1 {
+				t.Fatalf("an address at the qname itself was dropped: %v", out)
+			}
+		})
+	}
+
+	// An escaped dot is one label, so `a\.b.test.` has two ancestors — itself plus
+	// `test.` — not four. A separator mistake would add `b.test.`.
+	ancestors := ancestorNames([]string{`a\.b.test.`})
+	if _, wrong := ancestors["b.test."]; wrong {
+		t.Fatalf("an escaped dot was treated as a separator: %v", ancestors)
+	}
+	if _, ok := ancestors["test."]; !ok {
+		t.Fatalf("the real ancestor is missing: %v", ancestors)
+	}
+}
