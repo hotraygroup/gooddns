@@ -3049,3 +3049,37 @@ func TestTCPRetryReturnsTheFullAnswer(t *testing.T) {
 		t.Fatal("the complete TCP answer is still marked truncated")
 	}
 }
+
+// A reply returned with a nil error must be deliverable.
+//
+// When a truncated UDP reply's TCP retry fails, queryOne keeps the UDP reply and
+// returns it with no error — deliberately, because TC is a better answer than
+// SERVFAIL. That makes it the caller's answer, so it must keep its TC bit and its
+// records; losing either turns a "retry over TCP" hint into an empty NOERROR.
+func TestTruncatedReplySurvivesAFailedTCPRetry(t *testing.T) {
+	// UDP-only: the TCP retry gets connection refused.
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Truncated = true
+		rr, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	})
+	g := NewGroup([]string{addr}, time.Second)
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeA)
+	r, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("a truncated reply with a failed TCP retry must not be an error: %v", err)
+	}
+	if r == nil {
+		t.Fatal("no reply and no error")
+	}
+	if !r.Truncated {
+		t.Fatal("the retained reply lost its TC bit")
+	}
+	if len(r.Answer) != 1 {
+		t.Fatalf("the retained reply lost its record: %d answers", len(r.Answer))
+	}
+}
