@@ -98,13 +98,36 @@ func (w *Writer) AddIPs(cn, foreign []net.IP) error {
 	return errors.Join(errs...)
 }
 
-func writeSet(t *target, ips []net.IP) error {
+// setElements converts addresses to nftables elements, dropping anything that is
+// not IPv4 and any duplicate.
+//
+// Deduplication matters because an upstream may legally return the same address
+// twice and splitByChina preserves that, so one answer could carry the same
+// element many times in a single netlink message. A hostile upstream could fill
+// an answer with copies of one address; the set is a set, so only one of them
+// means anything. Addresses that differ only in their IPv4-mapped form are the
+// same element after To4.
+func setElements(ips []net.IP) []nftables.SetElement {
+	seen := make(map[[4]byte]struct{}, len(ips))
 	elems := make([]nftables.SetElement, 0, len(ips))
 	for _, ip := range ips {
-		if v4 := ip.To4(); v4 != nil {
-			elems = append(elems, nftables.SetElement{Key: v4})
+		v4 := ip.To4()
+		if v4 == nil {
+			continue
 		}
+		var key [4]byte
+		copy(key[:], v4)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		elems = append(elems, nftables.SetElement{Key: v4})
 	}
+	return elems
+}
+
+func writeSet(t *target, ips []net.IP) error {
+	elems := setElements(ips)
 	if len(elems) == 0 {
 		return nil
 	}

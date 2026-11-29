@@ -194,3 +194,42 @@ func TestForgetSetClearsFailureBackoff(t *testing.T) {
 		t.Fatalf("lookups = %d, want 2 (one failure, one after forgetSet)", calls)
 	}
 }
+
+// setElements is the boundary between what the split produced and what netlink
+// receives. Two properties matter there: only IPv4 addresses can be elements
+// (the sets are v4-only), and the same address must appear once. An upstream may
+// legally repeat an A record, and a hostile one can fill an answer with copies
+// of a single address.
+func TestSetElementsDropsNonIPv4AndDuplicates(t *testing.T) {
+	ips := []net.IP{
+		net.ParseIP("1.1.1.1"),
+		net.ParseIP("1.1.1.1"),
+		net.ParseIP("8.8.8.8"),
+		net.ParseIP("::ffff:1.1.1.1"), // the same IPv4 in mapped form
+		net.ParseIP("2001:db8::1"),    // IPv6: not an element of a v4 set
+		nil,
+		net.IP{1, 2, 3}, // three bytes: To4 returns nil
+	}
+	got := setElements(ips)
+	if len(got) != 2 {
+		t.Fatalf("setElements returned %d elements, want 2 (1.1.1.1 and 8.8.8.8): %v", len(got), got)
+	}
+	seen := make(map[string]bool, len(got))
+	for _, e := range got {
+		ip := net.IP(e.Key)
+		if ip.To4() == nil {
+			t.Fatalf("a non-IPv4 key reached the element list: %v", e.Key)
+		}
+		if seen[ip.String()] {
+			t.Fatalf("%s appears twice", ip)
+		}
+		seen[ip.String()] = true
+	}
+	if !seen["1.1.1.1"] || !seen["8.8.8.8"] {
+		t.Fatalf("expected addresses missing: %v", seen)
+	}
+
+	if elems := setElements(nil); len(elems) != 0 {
+		t.Fatalf("setElements(nil) = %v, want empty", elems)
+	}
+}
