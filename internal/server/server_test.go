@@ -4487,18 +4487,25 @@ func TestSanitizeAcceptsClassWildcard(t *testing.T) {
 	}
 }
 
-// The wildcard-proof fallback must not widen Authority beyond the qname's own
-// zone. Deriving the zone from an NSEC owner's ancestors accepted the root and
-// accepted a sibling's parent, so a hostile upstream could place `NSEC` for
-// `.` — or for a zone the qname does not belong to — into any answer.
+// An answer that is neither signed nor accompanied by an SOA names no zone, so
+// no proof in it is solicited. Deriving the zone from an NSEC owner's ancestors
+// admitted the root and a sibling's parent; the parent-guess fallback that
+// replaced it still admitted any NSEC under the qname's direct parent, a sibling
+// included. Both are gone: a genuine wildcard expansion carries an Answer RRSIG
+// naming its signing zone, which the signer branch handles, so refusing every
+// other proof costs no legitimate reply.
 func TestSanitizeWildcardProofStaysInBailiwick(t *testing.T) {
 	cases := []struct {
 		name string
 		nsec string
 		keep bool
 	}{
-		{"proof for the qname's zone", "zzz.test.com. 300 IN NSEC test.com. A NS RRSIG NSEC", true},
-		{"proof at the zone apex", "test.com. 300 IN NSEC zzz.test.com. A NS RRSIG NSEC", true},
+		// An unsigned answer with no SOA names no zone, so a proof in it is
+		// unsolicited whoever owns it — including a sibling in the qname's parent
+		// zone, which the old parent-guess fallback admitted.
+		{"proof for the qname's zone", "zzz.test.com. 300 IN NSEC test.com. A NS RRSIG NSEC", false},
+		{"proof at the zone apex", "test.com. 300 IN NSEC zzz.test.com. A NS RRSIG NSEC", false},
+		{"a sibling's proof", "bar.test.com. 300 IN NSEC zzz.test.com. A", false},
 		{"proof for the root", ". 300 IN NSEC a. NS SOA RRSIG NSEC", false},
 		{"proof for an unrelated zone", "zzz.evil.example. 300 IN NSEC yyy.evil.example. A", false},
 		{"proof whose owner is the qname", "foo.test.com. 300 IN NSEC zzz.test.com. A", false},

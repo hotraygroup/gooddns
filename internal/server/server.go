@@ -1350,21 +1350,13 @@ func sanitizeExtraSections(msg *dns.Msg, qclass uint16, qname string, chain []st
 	if len(signerZones) > 0 {
 		zones = signerZones
 	}
-	if len(zones) == 0 {
-		if parent, ok := directParent(qname); ok && parent != "." {
-			for _, rr := range msg.Ns {
-				hdr := rr.Header()
-				if !classMatches(hdr.Class, qclass) || hdr.Rrtype != dns.TypeNSEC && hdr.Rrtype != dns.TypeNSEC3 {
-					continue
-				}
-				if owner := strings.ToLower(hdr.Name); owner == qname || !withinZone(owner, parent) {
-					continue
-				}
-				zones[zoneKey{parent, hdr.Class}] = struct{}{}
-				break
-			}
-		}
-	}
+	// There is no third fallback. An answer that is neither signed nor accompanied
+	// by an SOA has no evidence of which zone produced it, so any proof in it is
+	// unsolicited: the old parent-guess fallback admitted a sibling's NSEC
+	// (`bar.test.com.` beside a question about `foo.test.com.`) and a proof deeper
+	// than the parent was dropped anyway. A genuine wildcard expansion always
+	// carries an Answer RRSIG naming the signing zone, which the branch above
+	// handles, so dropping this costs no legitimate reply.
 
 	selected := make([]dns.RR, 0, len(msg.Ns))
 	present := make(map[rrKey]struct{}, len(msg.Ns))
