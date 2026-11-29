@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -6988,5 +6989,96 @@ func TestNftWriteReleaseIsIdempotent(t *testing.T) {
 	s.nftWriteRelease(key, at) // second release: the entry is already gone
 	if _, _, ok := s.nftWriteClaim(one, nil); !ok {
 		t.Fatal("a repeated release left the key unclaimable")
+	}
+}
+
+// Under sustained load with one dead peer, the resolver must not retain
+// resources per query.
+//
+// Round 23's High finding was exactly this: a cancelled upstream read blocked
+// until its deadline, so every early return left a goroutine and a socket alive
+// for the rest of the attempt. At 33k queries in two seconds that reached 17k
+// goroutines and as many sockets, escaped max-inflight entirely, and produced
+// SERVFAIL at a normal ulimit. The fix was to dial the connection and close it on
+// cancellation; this is the guard that would have caught it.
+//
+// The assertion is the drain, not the peak: peak scales with in-flight work, and
+// what matters is that everything returns to baseline once the load stops.
+func TestSustainedLoadDrainsGoroutines(t *testing.T) {
+	if testing.Short() {
+		t.Skip("sustained-load test")
+	}
+	fast := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR(`x.test. 60 IN A 1.1.1.1`)
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	fastAddr := listenFakeUpstream(t, fast)
+
+	// A UDP socket that reads but never replies.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, _, e := pc.ReadFrom(buf); e != nil {
+				return
+			}
+		}
+	}()
+
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeTXT} {
+		t.Run(fmt.Sprintf("qtype=%s", dns.TypeToString[qtype]), func(t *testing.T) {
+			china := chinaSet(t)
+			s := New(Options{UpstreamTimeout: 2 * time.Second, MaxInflight: 256},
+				upstream.NewGroup([]string{fastAddr}, 2*time.Second),
+				upstream.NewGroup([]string{pc.LocalAddr().String()}, 2*time.Second),
+				func() *chnroute.Set { return china }, cache.New(0, 0), nil)
+
+			time.Sleep(20 * time.Millisecond)
+			base := runtime.NumGoroutine()
+
+			var queries atomic.Int64
+			var wg sync.WaitGroup
+			stop := make(chan struct{})
+			for w := 0; w < 8; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						req := new(dns.Msg)
+						req.SetQuestion("x.test.", qtype)
+						s.Handle(req)
+						queries.Add(1)
+					}
+				}()
+			}
+			time.Sleep(500 * time.Millisecond)
+			close(stop)
+			wg.Wait()
+
+			// The upstream budget is 2s and UDP gets two thirds of it. A read that
+			// honours cancellation frees its goroutine at once; one that waits for
+			// the socket deadline lingers ~1.33s. Polling to 600ms separates the
+			// two — waiting longer would let a blocked read drain and prove nothing.
+			deadline := time.Now().Add(600 * time.Millisecond)
+			for runtime.NumGoroutine() > base+4 && time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if n := runtime.NumGoroutine(); n > base+4 {
+				t.Fatalf("%d goroutines 600ms after %d queries drained (base %d): "+
+					"cancelled exchanges are retaining goroutines", n, queries.Load(), base)
+			}
+		})
 	}
 }
