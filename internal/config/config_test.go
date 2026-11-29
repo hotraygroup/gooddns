@@ -343,3 +343,26 @@ func TestParseRejectsSubSecondRefreshInterval(t *testing.T) {
 		t.Errorf("Parse rejected a 1s refresh interval: %v", err)
 	}
 }
+
+// An editor on Windows may save a config with a UTF-8 BOM. It is not
+// whitespace, so TrimSpace left it attached and the first directive read as
+// unknown — an otherwise valid file failing on its first line. Cheap to accept,
+// confusing to debug without the fix.
+func TestParseAcceptsAUTF8BOM(t *testing.T) {
+	base := "bind 127.0.0.1:5353\nserver 1.1.1.1 -group cn\nserver 8.8.8.8 -group foreign\n"
+	for name, input := range map[string]string{
+		"with a BOM":   "\ufeff" + base,
+		"without one":  base,
+		"BOM and CRLF": "\ufeff" + strings.ReplaceAll(base, "\n", "\r\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Parse(strings.NewReader(input))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if len(cfg.Upstreams) != 2 {
+				t.Fatalf("upstreams = %d, want 2", len(cfg.Upstreams))
+			}
+		})
+	}
+}

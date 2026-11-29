@@ -118,6 +118,12 @@ func Parse(r io.Reader) (*Config, error) {
 	for sc.Scan() {
 		lineNo++
 		line := sc.Text()
+		if lineNo == 1 {
+			// An editor on Windows may save the file with a UTF-8 BOM. It is not
+			// whitespace, so TrimSpace leaves it attached and the first directive
+			// reads as an unknown one, failing an otherwise valid file.
+			line = strings.TrimPrefix(line, "\ufeff")
+		}
 
 		if buf.Len() == 0 {
 			startLine = lineNo
