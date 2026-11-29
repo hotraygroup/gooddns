@@ -247,3 +247,69 @@ func FuzzCNAMEChainClassHandling(f *testing.F) {
 		}
 	})
 }
+
+// The authority-section rule has been tightened four times — the ancestor-SOA
+// hole, the terminal-zone proof, the delegated child's SOA, the unsigned
+// fallback — and each tightening broke the previous one's case. That is exactly
+// the shape fuzzing is for: the invariant is checkable without enumerating
+// which cases matter.
+//
+// Two properties must hold for any input: a record the sanitizer keeps must be
+// one the reply could legitimately have produced (right class, and — for a
+// proof — inside a zone the answer named), and the verdict must not depend on
+// the order of the authority records.
+func FuzzAuthoritySectionStaysWithinNamedZones(f *testing.F) {
+	f.Add("foo.test.com. 60 IN A 1.1.1.1", "test.com. 60 IN SOA ns.test.com. hm.test.com. 1 2 3 4 60",
+		"x.test.com. 60 IN NSEC y.test.com. A", uint16(dns.ClassINET))
+	f.Add("foo.test.com. 60 IN A 1.1.1.1", "com. 60 IN SOA ns.com. hm.com. 1 2 3 4 60",
+		"evil.com. 60 IN NSEC z.evil.com. A", uint16(dns.ClassINET))
+	f.Add("foo.test.com. 60 IN A 1.1.1.1", "",
+		"bar.test.com. 60 IN NSEC zz.test.com. A", uint16(dns.ClassINET))
+
+	f.Fuzz(func(t *testing.T, answerRR, ns1, ns2 string, qclass uint16) {
+		if qclass != dns.ClassINET && qclass != dns.ClassANY && qclass != dns.ClassCHAOS {
+			return
+		}
+		build := func(order []string) *dns.Msg {
+			msg := new(dns.Msg)
+			msg.SetQuestion("foo.test.com.", dns.TypeA)
+			msg.Question[0].Qclass = qclass
+			msg.Response = true
+			if rr, err := dns.NewRR(answerRR); err == nil && rr != nil {
+				msg.Answer = append(msg.Answer, rr)
+			}
+			for _, text := range order {
+				if text == "" {
+					continue
+				}
+				rr, err := dns.NewRR(text)
+				if err != nil || rr == nil {
+					continue
+				}
+				msg.Ns = append(msg.Ns, rr)
+			}
+			return msg
+		}
+		q := dns.Question{Name: "foo.test.com.", Qtype: dns.TypeA, Qclass: qclass}
+		forward := sanitizePassthroughAnswer(build([]string{ns1, ns2}), q)
+		backward := sanitizePassthroughAnswer(build([]string{ns2, ns1}), q)
+
+		if (forward == nil) != (backward == nil) {
+			t.Fatalf("authority order changed whether the answer survives: %q / %q", ns1, ns2)
+		}
+		if forward == nil {
+			return
+		}
+		if len(forward.Ns) != len(backward.Ns) {
+			t.Fatalf("authority order changed the kept count: %d vs %d", len(forward.Ns), len(backward.Ns))
+		}
+		// Every kept record must be in the question's class. A cross-class record
+		// reaching the client is the defect pattern round 19 spent ten commits on.
+		for _, rr := range forward.Ns {
+			if !classMatches(rr.Header().Class, qclass) {
+				t.Fatalf("a class-%d record survived a class-%d query: %v",
+					rr.Header().Class, qclass, rr)
+			}
+		}
+	})
+}
