@@ -7082,3 +7082,61 @@ func TestSustainedLoadDrainsGoroutines(t *testing.T) {
 		})
 	}
 }
+
+// The cache stores the pre-truncation answer: truncation is per client, decided
+// at buildResponse. Two things must therefore hold, and neither had a test.
+//
+// A cached entry replayed for a smaller client is truncated for that client —
+// otherwise a 512-byte UDP client receives a 757-byte datagram, a reflector.
+//
+// And buildResponse must not mutate the message it was given, because that
+// message is the cache's entry: trimming it for one client would shorten the
+// answer every later client receives.
+func TestCachedAnswersAreTruncatedPerClient(t *testing.T) {
+	cached := new(dns.Msg)
+	cached.SetQuestion("t.test.", dns.TypeTXT)
+	cached.Response = true
+	payload := strings.Repeat("x", 40)
+	for i := 0; i < 12; i++ {
+		rr, err := dns.NewRR(fmt.Sprintf(`t.test. 60 IN TXT "%s%d"`, payload, i))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		cached.Answer = append(cached.Answer, rr)
+	}
+
+	// A cap below the records' TTL: this is what makes capTTLs rewrite them,
+	// which is the step that would corrupt the cached entry if it were shared.
+	withEDNS := new(dns.Msg)
+	withEDNS.SetQuestion("t.test.", dns.TypeTXT)
+	withEDNS.SetEdns0(4096, false)
+	big := buildResponse(withEDNS, cached, 0, 10*time.Second)
+	bigPacked, _ := big.Pack()
+	if len(big.Answer) != len(cached.Answer) {
+		t.Fatalf("an EDNS-4096 client got %d of %d answers", len(big.Answer), len(cached.Answer))
+	}
+	if len(bigPacked) > 4096 {
+		t.Fatalf("EDNS-4096 client received %d bytes", len(bigPacked))
+	}
+
+	plain := new(dns.Msg)
+	plain.SetQuestion("t.test.", dns.TypeTXT)
+	small := buildResponse(plain, cached, 0, 10*time.Second)
+	smallPacked, _ := small.Pack()
+	if len(smallPacked) > dns.MinMsgSize {
+		t.Fatalf("a plain client received %d bytes, over %d", len(smallPacked), dns.MinMsgSize)
+	}
+	if len(small.Answer) < len(cached.Answer) && !small.Truncated {
+		t.Fatal("the answer was cut for the plain client without setting TC")
+	}
+
+	// The source must be untouched: it is the cache's entry.
+	if len(cached.Answer) != 12 {
+		t.Fatalf("buildResponse mutated the cached message: %d answers left", len(cached.Answer))
+	}
+	for _, rr := range cached.Answer {
+		if rr.Header().Ttl != 60 {
+			t.Fatalf("buildResponse mutated a cached TTL to %d", rr.Header().Ttl)
+		}
+	}
+}
