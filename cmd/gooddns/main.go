@@ -26,6 +26,13 @@ import (
 
 const apnicURL = "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest"
 
+// minRefreshPrefixes is the floor below which a fetched table is treated as
+// damaged rather than authoritative. CN's real figure is roughly 5500; a
+// truncated download can parse to a handful of valid rows, and installing one
+// would reroute every .cn name to the foreign upstream. Low enough that a
+// genuine change in the data would have to be catastrophic to trip it.
+const minRefreshPrefixes = 100
+
 var version = "dev"
 
 func main() {
@@ -227,6 +234,23 @@ func fetchAPNIC(ctx context.Context) (*chnroute.Set, error) {
 	return chnroute.ParseAPNIC(response.Body)
 }
 
+// plausibleChinaTable reports whether a freshly fetched table looks like a real
+// APNIC dump rather than a damaged one.
+//
+// A truncated download still parses: the scanner sees fewer rows, every one of
+// them valid, so ParseAPNIC cannot tell a cut-off transfer from a short one.
+// Installing such a table would classify almost every address as non-China,
+// send .cn traffic to the foreign upstream and write it into the foreign
+// nftables set — silently, until the next refresh.
+//
+// The floor is far below the real figure (~5500 prefixes for CN) and is a
+// sanity bound, not a policy: a genuine collapse of Chinese allocations to under
+// a hundred entries is not something a refresh should act on unattended. When
+// it trips, the current table is kept.
+func plausibleChinaTable(set *chnroute.Set) bool {
+	return set != nil && set.Len() >= minRefreshPrefixes
+}
+
 func refreshChina(ctx context.Context, cfg *config.Config, chinaPtr *atomic.Pointer[chnroute.Set]) {
 	// run() rejects a non-positive interval before reaching here, but
 	// time.NewTicker panics on one and this function is a plausible target for
@@ -249,6 +273,13 @@ func refreshChina(ctx context.Context, cfg *config.Config, chinaPtr *atomic.Poin
 			cancel()
 			if err != nil {
 				slog.Warn("failed to refresh China IP ranges", "error", err)
+				continue
+			}
+			// Refuse a table too small to be a real APNIC dump; see
+			// plausibleChinaTable for why a truncated one parses cleanly.
+			if !plausibleChinaTable(china) {
+				slog.Warn("refusing an implausibly small China IP table; keeping the current one",
+					"prefixes", china.Len(), "minimum", minRefreshPrefixes)
 				continue
 			}
 			if err := chnroute.AtomicUpdate(cfg.ChnrouteFile, china.WritePrefixes); err != nil {

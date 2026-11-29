@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -113,5 +115,51 @@ func TestRefreshChinaToleratesNonPositiveInterval(t *testing.T) {
 			ChnrouteFile:    filepath.Join(t.TempDir(), "china.txt"),
 			ChnrouteRefresh: interval,
 		}, &ptr)
+	}
+}
+
+// A truncated APNIC download parses cleanly: fewer rows, every one valid. The
+// refresh loop used to install whatever came back, so a cut-off transfer would
+// silently reroute every .cn name to the foreign upstream and into the foreign
+// nftables set. plausibleChinaTable is the guard; the startup file loader
+// refused an empty table but the refresh path had no equivalent.
+func TestPlausibleChinaTableRejectsATruncatedDump(t *testing.T) {
+	parse := func(body string) *chnroute.Set {
+		set, err := chnroute.ParseAPNIC(strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return set
+	}
+
+	if plausibleChinaTable(nil) {
+		t.Fatal("a nil table was judged plausible")
+	}
+	if plausibleChinaTable(parse("apnic|CN|ipv4|1.0.0.0|256|20110414|allocated\n")) {
+		t.Fatal("a one-prefix table was judged plausible: a truncated download would be installed")
+	}
+
+	// Len() reports the *merged* prefix count, not the row count: 100 contiguous
+	// /24 rows collapse to 3 prefixes. The fixture must therefore use blocks with
+	// a gap between them, or it measures netipx's compaction rather than the
+	// guard. Real APNIC data is sparse enough that ~7000 rows stay ~5500 prefixes.
+	spread := func(base byte, n int) string {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "apnic|CN|ipv4|10.%d.%d.0|256|20110414|allocated\n", base, i*2)
+		}
+		return b.String()
+	}
+	if !plausibleChinaTable(parse(spread(1, minRefreshPrefixes+1))) {
+		t.Fatalf("a %d-prefix table was rejected", minRefreshPrefixes+1)
+	}
+
+	// The boundary is inclusive: exactly the floor passes.
+	if !plausibleChinaTable(parse(spread(2, minRefreshPrefixes))) {
+		t.Fatalf("a table of exactly %d prefixes was rejected; the bound is >=", minRefreshPrefixes)
+	}
+	// One below the floor is refused.
+	if plausibleChinaTable(parse(spread(3, minRefreshPrefixes-1))) {
+		t.Fatalf("a %d-prefix table was accepted; the bound is >=", minRefreshPrefixes-1)
 	}
 }
