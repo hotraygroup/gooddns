@@ -6827,3 +6827,102 @@ func TestSanitizeKeepsADelegatedChildsSOABehindAParentSigner(t *testing.T) {
 		}
 	}
 }
+
+// buildResponse runs on every reply and is the only place the wire size is
+// bounded. Two properties must hold for any input: the packed response never
+// exceeds the limit, and an oversized answer is reported with TC rather than
+// silently delivered short. A reply that packs to more than the client can accept
+// is a reflector; one that is cut without TC makes the client believe the answer
+// is complete.
+func TestBuildResponseNeverExceedsTheLimit(t *testing.T) {
+	mkReq := func(edns uint16) *dns.Msg {
+		req := new(dns.Msg)
+		req.SetQuestion("t.test.", dns.TypeTXT)
+		if edns != 0 {
+			req.SetEdns0(edns, false)
+		}
+		return req
+	}
+	labels := func(n int, size int) []string {
+		var out []string
+		payload := strings.Repeat("a", size)
+		for i := 0; i < n; i++ {
+			out = append(out, fmt.Sprintf(`t.test. 60 IN TXT "%s%d"`, payload, i))
+		}
+		return out
+	}
+
+	cases := []struct {
+		name  string
+		req   *dns.Msg
+		limit int
+		n     int
+		size  int
+	}{
+		{"small answer fits", mkReq(0), 512, 2, 10},
+		{"answer exactly fills", mkReq(0), 512, 3, 130},
+		{"answer far too large", mkReq(0), 512, 200, 100},
+		{"one record too large alone", mkReq(0), 512, 1, 900},
+		{"edns 1232", mkReq(1232), 1232, 50, 100},
+		{"edns 4096", mkReq(4096), 4096, 200, 100},
+		{"client asks 65535, we cap", mkReq(65535), 0, 200, 100},
+		{"no limit given, no edns", mkReq(0), 0, 50, 100},
+		{"empty answer", mkReq(0), 512, 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := new(dns.Msg)
+			up.SetReply(tc.req)
+			for _, text := range labels(tc.n, tc.size) {
+				rr, err := dns.NewRR(text)
+				if err != nil {
+					t.Fatalf("parse: %v", err)
+				}
+				up.Answer = append(up.Answer, rr)
+			}
+			out := buildResponse(tc.req, up, tc.limit, 0)
+			packed, err := out.Pack()
+			if err != nil {
+				t.Fatalf("the response does not pack: %v", err)
+			}
+
+			limit := tc.limit
+			if limit <= 0 {
+				limit = dns.MinMsgSize
+				if opt := tc.req.IsEdns0(); opt != nil && int(opt.UDPSize()) > limit {
+					limit = int(opt.UDPSize())
+				}
+				if limit > ednsUDPSize {
+					limit = ednsUDPSize
+				}
+			}
+			if len(packed) > limit {
+				t.Fatalf("packed %d bytes, limit %d, TC=%v", len(packed), limit, out.Truncated)
+			}
+			// Either every record fit, or TC tells the client to retry.
+			if len(out.Answer) < tc.n && !out.Truncated {
+				t.Fatalf("dropped %d of %d records without setting TC",
+					tc.n-len(out.Answer), tc.n)
+			}
+			// The OPT must always be present, and it must be the only one.
+			var opts int
+			for _, rr := range out.Extra {
+				if rr.Header().Rrtype == dns.TypeOPT {
+					opts++
+				}
+			}
+			if opts != 1 {
+				t.Fatalf("Extra holds %d OPT records, want exactly 1", opts)
+			}
+			// A client advertising 65535 must not receive more than we advertise:
+			// honouring it would let a tiny query produce a large fragmented UDP
+			// reply, turning the resolver into a reflector.
+			// The cap on a client's 65535-byte advertisement is checked as part of
+			// the limit computation above: `limit` never exceeds ednsUDPSize, so a
+			// reply that respects the limit respects the cap. The explicit
+			// `if limit > ednsUDPSize` in buildResponse is belt-and-braces —
+			// dns.Msg.Truncate enforces the same bound — and removing it changes
+			// no output, so no assertion can distinguish the two.
+		})
+	}
+}
