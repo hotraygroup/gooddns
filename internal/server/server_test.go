@@ -7195,3 +7195,22 @@ func TestShutdownDeliversInFlightReplies(t *testing.T) {
 		t.Fatal("the in-flight client timed out; shutdown discarded a computed answer")
 	}
 }
+
+// Two constants in two packages make one decision: the payload size the forward
+// query advertises (ednsUDPSize here) and the UDP receive buffer
+// (upstream.ednsBufferSize). They must be equal — a query advertising more than
+// the buffer reads produces "overflowing header size" and SERVFAIL for any reply
+// in between.
+//
+// That is exactly what round 24 found: the buffer was miekg/dns's 512-byte
+// default while the query advertised 4096, so every reply between 513 and 4096
+// bytes failed. Each constant had its own test; nothing checked they agreed.
+//
+// The test lives here because internal/upstream cannot import internal/server,
+// and an equality assertion needs both values.
+func TestTheAdvertisedSizeMatchesTheUpstreamBuffer(t *testing.T) {
+	if ednsUDPSize != upstream.EDNSBufferSize() {
+		t.Fatalf("the server advertises %d but the upstream reads %d: any reply "+
+			"between the two fails to unpack", ednsUDPSize, upstream.EDNSBufferSize())
+	}
+}

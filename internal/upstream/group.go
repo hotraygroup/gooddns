@@ -43,6 +43,11 @@ type Group struct {
 // two packages.
 const ednsBufferSize = 4096
 
+// EDNSBufferSize reports the UDP receive buffer size. Exported so a caller can
+// assert it against the payload size it advertises: the two must agree, and they
+// live in different packages.
+func EDNSBufferSize() int { return ednsBufferSize }
+
 func (g *Group) SetDecisive(fn func(*dns.Msg) bool) { g.decisive = fn }
 
 func NewGroup(addrs []string, timeout time.Duration) *Group {
