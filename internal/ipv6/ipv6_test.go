@@ -351,10 +351,39 @@ func TestStripMandatoryWithoutHint(t *testing.T) {
 	if !ok {
 		t.Fatalf("the HTTPS record was removed: %v", msg.Answer)
 	}
+	// Walk the mandatory list by hand. Checking only value.Key() would miss a
+	// stale entry: *dns.SVCBMandatory's Key() is always SVCB_MANDATORY, never the
+	// code it names, so a mandatory=ipv6hint that survived reads as green under
+	// a key-only check.
+	sawIPv4InMandatory := false
 	for _, value := range https.Value {
 		if value.Key() == dns.SVCB_IPV6HINT {
 			t.Fatalf("ipv6hint survived: %v", value)
 		}
+		mandatory, ok := value.(*dns.SVCBMandatory)
+		if !ok {
+			continue
+		}
+		for _, code := range mandatory.Code {
+			if code == dns.SVCB_IPV6HINT {
+				t.Fatalf("mandatory still lists ipv6hint after removal: %v", mandatory.Code)
+			}
+			if code == dns.SVCB_IPV4HINT {
+				sawIPv4InMandatory = true
+			}
+		}
+	}
+	if !sawIPv4InMandatory {
+		t.Fatal("mandatory no longer lists ipv4hint")
+	}
+	sawIPv4 := false
+	for _, value := range https.Value {
+		if value.Key() == dns.SVCB_IPV4HINT {
+			sawIPv4 = true
+		}
+	}
+	if !sawIPv4 {
+		t.Fatal("ipv4hint value was removed along with the mandatory entry")
 	}
 }
 
