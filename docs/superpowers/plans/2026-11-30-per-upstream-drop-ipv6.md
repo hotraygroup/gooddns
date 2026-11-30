@@ -832,7 +832,6 @@ Change `passthroughRank`'s signature to `func passthroughRank(msg *dns.Msg, scor
 ```
 
 The remaining number-to-rank mapping is unchanged: 6 for a complete answer, 5 for a NODATA or CNAME-only reply, 3 for NXDOMAIN, 2 for truncated, 1 for junk the sanitizer stripped, 0 for a protocol failure.
-```
 
 Update the two direct callers in `server_test.go:5961` and `:6005` to the three-argument form, and delete the `emptiedRank` block and its assertions at `:6005-6025` — that rule no longer exists.
 
