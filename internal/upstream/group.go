@@ -9,10 +9,21 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"gooddns/internal/ipv6"
 )
 
+// Member is one upstream server and the policy applied to its replies.
+type Member struct {
+	Addr string
+	// DropIPv6 marks a server that must not provide IPv6 endpoints: it is not
+	// asked AAAA questions at all, and its other replies have their AAAA records
+	// and SVCB/HTTPS ipv6hint values removed before they enter the race.
+	DropIPv6 bool
+}
+
 type Group struct {
-	addrs    []string
+	members  []Member
 	timeout  time.Duration
 	udp, tcp dns.Client
 
@@ -33,10 +44,11 @@ type Group struct {
 // lock on the query path, which is safe under the happens-before edge of
 // "construct, then start serving" but not if it is changed while queries run.
 //
-// The predicate sees the raw reply, before the server sanitizes it. That is
-// sound for an address predicate because sanitizing only removes records: if
-// every address in the raw reply is acceptable, every address that survives is
-// too. A predicate must therefore never rely on a record being removed.
+// The predicate sees the reply as the race will rank it: after the drop-ipv6
+// filter has run for a marked member, but before the server sanitizes it. Both
+// transformations only remove records, so a verdict of "every address here is
+// acceptable" stays true for whatever survives them. A predicate must not rely
+// on a record being present that either step would remove.
 // ednsBufferSize is the UDP receive buffer, and must agree with the payload size
 // server.upstreamRequest advertises in the forwarded query. A reply larger than
 // the buffer cannot be unpacked, so the two values are one decision expressed in
@@ -50,15 +62,33 @@ func EDNSBufferSize() int { return ednsBufferSize }
 
 func (g *Group) SetDecisive(fn func(*dns.Msg) bool) { g.decisive = fn }
 
+// ErrNoEligibleUpstream reports that every member of this group was skipped for
+// this query. Hitting it means the configuration says "no server here provides
+// this data", which is a statement about the deployment, not a failure to reach
+// an answer — callers translate it into NODATA rather than SERVFAIL.
+var ErrNoEligibleUpstream = errors.New("no upstream is eligible for this query")
+
 func NewGroup(addrs []string, timeout time.Duration) *Group {
-	normalized := make([]string, len(addrs))
+	members := make([]Member, len(addrs))
 	for i, a := range addrs {
-		if _, _, e := net.SplitHostPort(a); e != nil {
-			a = net.JoinHostPort(a, "53")
-		}
-		normalized[i] = a
+		members[i] = Member{Addr: a}
 	}
-	return &Group{addrs: normalized, timeout: timeout, udp: dns.Client{Net: "udp", Timeout: timeout, UDPSize: ednsBufferSize}, tcp: dns.Client{Net: "tcp", Timeout: timeout}}
+	return NewGroupWith(members, timeout)
+}
+
+func NewGroupWith(members []Member, timeout time.Duration) *Group {
+	// Normalize each address exactly as the string-only constructor always did:
+	// a bare host or IP has no port, so give it the DNS default. DropIPv6
+	// travels with the member; a policy lost in normalization would silently
+	// restore the endpoints it marks away.
+	normalized := make([]Member, len(members))
+	for i, m := range members {
+		if _, _, e := net.SplitHostPort(m.Addr); e != nil {
+			m.Addr = net.JoinHostPort(m.Addr, "53")
+		}
+		normalized[i] = m
+	}
+	return &Group{members: normalized, timeout: timeout, udp: dns.Client{Net: "udp", Timeout: timeout, UDPSize: ednsBufferSize}, tcp: dns.Client{Net: "tcp", Timeout: timeout}}
 }
 
 type result struct {
@@ -75,8 +105,22 @@ func (g *Group) Query(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 // that changes per query — the route-table snapshot, for instance — instead of
 // whatever was current when the group was built.
 func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.Msg) bool) (*dns.Msg, error) {
-	if len(g.addrs) == 0 {
+	if len(g.members) == 0 {
 		return nil, errors.New("no upstreams configured")
+	}
+	// An AAAA question is not sent to a server marked as not providing IPv6.
+	// Skipping it here rather than filtering its answer later is what keeps the
+	// race honest: a reply the filter would empty must never win against a peer
+	// that has a real one.
+	eligible := make([]Member, 0, len(g.members))
+	for _, m := range g.members {
+		if m.DropIPv6 && questionIsAAAA(msg) {
+			continue
+		}
+		eligible = append(eligible, m)
+	}
+	if len(eligible) == 0 {
+		return nil, ErrNoEligibleUpstream
 	}
 	accepts := g.acceptable
 	if decisive != nil {
@@ -84,13 +128,13 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	ch := make(chan result, len(g.addrs))
-	for _, addr := range g.addrs {
-		go func(a string) {
+	ch := make(chan result, len(eligible))
+	for _, member := range eligible {
+		go func(member Member) {
 			// A panic here must not terminate the process: it runs on a
 			// goroutine no caller can recover. Report it as this upstream's
 			// failure instead. The send must happen on every path — Query
-			// receives len(g.addrs) results, so a goroutine that returns
+			// receives len(eligible) results, so a goroutine that returns
 			// without sending would hang the caller.
 			//
 			// No test covers the panic branch: the reachable panic sites are
@@ -100,7 +144,7 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 			var e error
 			defer func() {
 				if panicValue := recover(); panicValue != nil {
-					e = fmt.Errorf("upstream %s panicked: %v", a, panicValue)
+					e = fmt.Errorf("upstream %s panicked: %v", member.Addr, panicValue)
 					r = nil
 				}
 				if ctx.Err() != nil {
@@ -116,10 +160,19 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 			// only the ephemeral source port to defend against off-path
 			// forged replies. validateResponse checks the random ID.
 			m.Id = dns.Id()
-			r, e = g.queryOne(ctx, a, m)
-		}(addr)
+			r, e = g.queryOne(ctx, member.Addr, m)
+			// A marked server's reply is filtered before classify sees it, so an
+			// answer emptied by the filter is ranked as the NODATA it now is
+			// rather than as the record-bearing reply it was. A class-IN A query
+			// is exempt: an A answer holds no IPv6 endpoints, and rewriting an
+			// empty one would turn the server's own NOERROR into a fabricated
+			// negative.
+			if e == nil && member.DropIPv6 && !questionIsA(msg) {
+				ipv6.Strip(r, questionName(msg), questionClass(msg))
+			}
+		}(member)
 	}
-	errs := make([]error, 0, len(g.addrs))
+	errs := make([]error, 0, len(eligible))
 	var fallback *dns.Msg
 	// graceCh bounds how long a negative reply waits for a peer that might
 	// still deliver records. Without it every NXDOMAIN and NODATA would wait
@@ -128,7 +181,7 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 	// when the first non-settling reply arrives, so a slow group is not given
 	// a budget it never used.
 	var graceCh <-chan time.Time
-	for range g.addrs {
+	for range eligible {
 		select {
 		case <-ctx.Done():
 			if fallback != nil {
@@ -843,4 +896,47 @@ func (g *Group) tcpQuery(ctx context.Context, msg *dns.Msg, addr string, prior e
 		return nil, e
 	}
 	return r, nil
+}
+
+// questionIsAAAA reports whether msg asks for an IN AAAA. The class is part of
+// the test because the drop-ipv6 policy is about IPv6 endpoints discovered
+// through ordinary resolution: a CHAOS AAAA asks for class-specific data, is
+// not an endpoint the policy is about, and must not be skipped. This is the
+// same class-IN rule the server applies before arithmetic on A records, so
+// address routing and IPv6 skipping cannot disagree about which queries are
+// address queries.
+func questionIsAAAA(msg *dns.Msg) bool {
+	return len(msg.Question) == 1 &&
+		msg.Question[0].Qtype == dns.TypeAAAA &&
+		msg.Question[0].Qclass == dns.ClassINET
+}
+
+// questionIsA reports whether msg asks for an IN A. The class is part of the
+// test for the same reason as questionIsAAAA: a CHAOS A is answered from a
+// separate namespace and is not the address answer whose shape the filter
+// would otherwise fabricate a negative for. This matches the server's isA.
+func questionIsA(msg *dns.Msg) bool {
+	return len(msg.Question) == 1 &&
+		msg.Question[0].Qtype == dns.TypeA &&
+		msg.Question[0].Qclass == dns.ClassINET
+}
+
+// questionName returns the queried name, or "" when the message does not carry
+// exactly one question. It guards rather than trusting the caller: the helpers
+// also run on the query itself, and an index panic on the query path would take
+// down the process.
+func questionName(msg *dns.Msg) string {
+	if len(msg.Question) != 1 {
+		return ""
+	}
+	return msg.Question[0].Name
+}
+
+// questionClass returns the queried class, or IN when the message does not
+// carry exactly one question. Guarded for the same reason as questionName.
+func questionClass(msg *dns.Msg) uint16 {
+	if len(msg.Question) != 1 {
+		return dns.ClassINET
+	}
+	return msg.Question[0].Qclass
 }

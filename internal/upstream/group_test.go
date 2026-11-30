@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"github.com/miekg/dns"
 	"net"
 	"runtime"
@@ -3136,4 +3137,210 @@ func TestLargeUDPReplyIsReadable(t *testing.T) {
 	if len(packed) <= dns.MinMsgSize {
 		t.Fatalf("the reply was %d bytes; the test did not exercise the buffer", len(packed))
 	}
+}
+
+func TestMarkedUpstreamIsNeverAskedAaaa(t *testing.T) {
+	var markedHits, plainHits atomic.Int32
+	marked := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		markedHits.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		w.WriteMsg(m)
+	})
+	plain := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		plainHits.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
+		m.Answer = append(m.Answer, rr)
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{
+		{Addr: marked, DropIPv6: true},
+		{Addr: plain},
+	}, time.Second)
+
+	msg := new(dns.Msg)
+	msg.SetQuestion("t.test.", dns.TypeAAAA)
+	if _, err := g.Query(context.Background(), msg); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if got := markedHits.Load(); got != 0 {
+		t.Fatalf("the marked upstream received %d AAAA queries, want 0", got)
+	}
+	if got := plainHits.Load(); got != 1 {
+		t.Fatalf("the plain upstream received %d AAAA queries, want 1", got)
+	}
+}
+
+func TestAllMarkedIsImmediate(t *testing.T) {
+	var hits atomic.Int32
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		hits.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{{Addr: addr, DropIPv6: true}}, 5*time.Second)
+	msg := new(dns.Msg)
+	msg.SetQuestion("t.test.", dns.TypeAAAA)
+	start := time.Now()
+	_, err := g.Query(context.Background(), msg)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrNoEligibleUpstream) {
+		t.Fatalf("err = %v, want ErrNoEligibleUpstream", err)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("a skipped group still queried its upstream %d times", got)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("returning took %v; the group must not wait out its timeout", elapsed)
+	}
+}
+
+func TestMarkedUpstreamReplyIsFilteredBeforeTheRace(t *testing.T) {
+	// The marked upstream answers instantly with AAAA only, which the filter
+	// empties. The plain one answers 50ms later with an A record. If the filter
+	// ran after the race, the instant AAAA reply would win it and the client
+	// would get an empty answer.
+	marked := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::dead")
+		m.Answer = append(m.Answer, rr)
+		w.WriteMsg(m)
+	})
+	plain := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(50 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
+		m.Answer = append(m.Answer, rr)
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{{Addr: marked, DropIPv6: true}, {Addr: plain}}, 2*time.Second)
+	msg := new(dns.Msg)
+	msg.SetQuestion("t.test.", dns.TypeANY)
+	got, err := g.Query(context.Background(), msg)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	for _, rr := range got.Answer {
+		if rr.Header().Rrtype == dns.TypeAAAA {
+			t.Fatalf("a filtered AAAA reached the caller: %v", rr)
+		}
+	}
+}
+
+func TestMarkedUpstreamLeavesUnrelatedTypesAlone(t *testing.T) {
+	// A TXT query to a marked upstream: the filter removes nothing (there is no
+	// AAAA), so the reply must arrive intact. This pins the boundary — the
+	// filter is not applied destructively to unrelated types just because the
+	// server is marked.
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		txt, _ := dns.NewRR(`t.test. 60 IN TXT "value"`)
+		m.Answer = append(m.Answer, txt)
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{{Addr: addr, DropIPv6: true}}, time.Second)
+	msg := new(dns.Msg)
+	msg.SetQuestion("t.test.", dns.TypeTXT)
+	got, err := g.Query(context.Background(), msg)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(got.Answer) != 1 {
+		t.Fatalf("answer = %v, want the TXT record untouched", got.Answer)
+	}
+}
+
+func TestMarkedUpstreamEmptiedReplyStillCarriesSOA(t *testing.T) {
+	// The only upstream is marked, and it answers an HTTPS query with an
+	// ipv6hint and nothing else. The filter removes the hint, leaving the HTTPS
+	// record itself — so the reply is not emptied. The next shape is the one
+	// that is: an ANY query answered with nothing but an AAAA. The filter removes
+	// it, and the client must receive a NODATA carrying a synthesized SOA, not an
+	// empty NOERROR with no authority.
+
+	// Assert the first shape inside this test: a marked server's HTTPS answer
+	// keeps its record while losing the ipv6hint.
+	httpsAddr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		https, _ := dns.NewRR(`t.test. 60 IN HTTPS 1 . ipv6hint=2001:db8::1`)
+		m.Answer = append(m.Answer, https)
+		w.WriteMsg(m)
+	})
+	httpsGroup := NewGroupWith([]Member{{Addr: httpsAddr, DropIPv6: true}}, time.Second)
+	httpsMsg := new(dns.Msg)
+	httpsMsg.SetQuestion("t.test.", dns.TypeHTTPS)
+	httpsReply, err := httpsGroup.Query(context.Background(), httpsMsg)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(httpsReply.Answer) != 1 {
+		t.Fatalf("answer = %v, want the HTTPS record with its hint removed", httpsReply.Answer)
+	}
+	if hintPresent(httpsReply.Answer[0]) {
+		t.Fatalf("ipv6hint survived the filter: %v", httpsReply.Answer[0])
+	}
+
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		aaaa, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
+		m.Answer = append(m.Answer, aaaa)
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{{Addr: addr, DropIPv6: true}}, time.Second)
+	msg := new(dns.Msg)
+	msg.SetQuestion("t.test.", dns.TypeANY)
+	got, err := g.Query(context.Background(), msg)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(got.Answer) != 0 {
+		t.Fatalf("answer = %v, want the AAAA removed", got.Answer)
+	}
+	var found bool
+	for _, rr := range got.Ns {
+		if soa, ok := rr.(*dns.SOA); ok {
+			found = true
+			if soa.Hdr.Name != "t.test." {
+				t.Fatalf("SOA owner = %q, want the queried name", soa.Hdr.Name)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("authority = %v, want a synthesized SOA: an emptied reply must state NODATA", got.Ns)
+	}
+}
+
+// hintPresent reports whether rr is a SVCB/HTTPS record that still names an
+// IPv6 hint, directly or through mandatory.
+func hintPresent(rr dns.RR) bool {
+	var values []dns.SVCBKeyValue
+	switch record := rr.(type) {
+	case *dns.HTTPS:
+		values = record.Value
+	case *dns.SVCB:
+		values = record.Value
+	default:
+		return false
+	}
+	for _, value := range values {
+		if value.Key() == dns.SVCB_IPV6HINT {
+			return true
+		}
+		if mandatory, ok := value.(*dns.SVCBMandatory); ok {
+			for _, code := range mandatory.Code {
+				if code == dns.SVCB_IPV6HINT {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
