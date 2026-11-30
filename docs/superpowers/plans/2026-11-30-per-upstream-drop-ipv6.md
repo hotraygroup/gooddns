@@ -504,15 +504,99 @@ func TestMarkedUpstreamReplyIsFilteredBeforeTheRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
-	for _, rr := range got.Answer {
-		if rr.Header().Rrtype == dns.TypeAAAA {
-			t.Fatalf("a filtered AAAA reached the caller: %v", rr)
-		}
+	// Assert the plain peer won, not merely that no AAAA came back. A weaker
+	// check passes even if the filter moves to the settle point after the race:
+	// the instant AAAA reply would win, cancel the peer, and be emptied on
+	// return — the empty answer contains no AAAA either way.
+	if len(got.Answer) != 1 || got.Answer[0].Header().Rrtype != dns.TypeA {
+		t.Fatalf("answer = %v, want the plain peer's A record to win", got.Answer)
+	}
+	if a, ok := got.Answer[0].(*dns.A); !ok || a.A.String() != "1.1.1.1" {
+		t.Fatalf("answer = %v, want 1.1.1.1 from the plain peer", got.Answer)
 	}
 }
 ```
 
 Add `"errors"` to the file's imports if absent.
+
+Then add three more tests pinning constraints no other test covers:
+
+```go
+func TestMarkedUpstreamStillReceivesAChaosAaaa(t *testing.T) {
+	// The mark is about IPv6 endpoints in the IN class. A CHAOS AAAA asks for
+	// something else entirely, and skipping it would make the policy apply to a
+	// class it never described.
+	var hits atomic.Int32
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		hits.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{{Addr: addr, DropIPv6: true}}, time.Second)
+	msg := new(dns.Msg)
+	msg.SetQuestion("t.test.", dns.TypeAAAA)
+	msg.Question[0].Qclass = dns.ClassCHAOS
+	if _, err := g.Query(context.Background(), msg); err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("a CHAOS AAAA reached the marked upstream %d times, want 1", got)
+	}
+}
+
+func TestMarkedUpstreamDoesNotFilterAQueries(t *testing.T) {
+	// The A path carries no IPv6 endpoint, so the mark must leave it untouched.
+	// The reply deliberately contains an AAAA beside the A: if the exemption
+	// were dropped, the AAAA would disappear and this test would catch it.
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, text := range []string{"t.test. 60 IN A 1.1.1.1", "t.test. 60 IN AAAA 2001:db8::1"} {
+			if rr, err := dns.NewRR(text); err == nil {
+				m.Answer = append(m.Answer, rr)
+			}
+		}
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{{Addr: addr, DropIPv6: true}}, time.Second)
+	msg := new(dns.Msg)
+	msg.SetQuestion("t.test.", dns.TypeA)
+	got, err := g.Query(context.Background(), msg)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	var sawAAAA bool
+	for _, rr := range got.Answer {
+		if rr.Header().Rrtype == dns.TypeAAAA {
+			sawAAAA = true
+		}
+	}
+	if !sawAAAA {
+		t.Fatalf("an A query was filtered: %v", got.Answer)
+	}
+}
+
+func TestNewGroupWithKeepsTheMarkThroughNormalization(t *testing.T) {
+	// Config addresses are bare hosts ("server 8.8.8.8"), so NewGroupWith runs
+	// JoinHostPort on every real member. A constructor that rebuilt the member
+	// from only the normalized address would silently unmark every server.
+	//
+	// This is an in-package test, so assert on the group's own state rather than
+	// on network behaviour: dialing 127.0.0.1:53 would depend on whatever
+	// happens to listen on this machine.
+	g := NewGroupWith([]Member{{Addr: "127.0.0.1", DropIPv6: true}}, time.Second)
+	if len(g.members) != 1 {
+		t.Fatalf("members = %d, want 1", len(g.members))
+	}
+	if g.members[0].Addr != "127.0.0.1:53" {
+		t.Fatalf("addr = %q, want it normalized to 127.0.0.1:53", g.members[0].Addr)
+	}
+	if !g.members[0].DropIPv6 {
+		t.Fatal("the mark was lost when the address was normalized")
+	}
+}
+```
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
