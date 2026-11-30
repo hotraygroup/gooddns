@@ -386,7 +386,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **体积上限**：单条应答超过 8 KiB（按**未压缩**线格式计算）时**不缓存**（仍正常返回）。`cache-size` 只限制条目数；若攻击者控制权威区返回上千条 A 记录，每条几十 KiB，按条目计数会让默认 4096 条缓存膨胀到数百 MiB，构成远程内存耗尽。超过上限的应答照常应答（必要时按 UDP 上限截断），只是不进入缓存。
 
-**只缓存 A 记录查询**：非 A 查询（AAAA 等）不进缓存——透传模式每次都取上游最新结果，丢弃模式每次都要重新剥离 AAAA，缓存收益低且语义易出错。
+**只缓存 A 记录查询**：非 A 查询（AAAA 等）不进缓存——每次都要取上游最新结果，标记上游的应答每次都要重新剥离 AAAA，缓存收益低且语义易出错。
 
 **与 nft set 的关系**：缓存命中时**仍然**执行 nft set 写入（元素永久保留且幂等，重复写入无害），确保防火墙侧不丢失条目。未配置任何 nftset 时此步骤整体跳过。
 
@@ -407,7 +407,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 - 未标记的上游：**原样透传**上游 AAAA 应答，不参与选择、不写 set、不缓存
 - 标记了 `-drop-ipv6` 的上游：**不接收 AAAA 查询**；其其他应答中的 AAAA 记录全部剥离，只保留 CNAME 链与 SOA
 
-该标记对**所有 qtype 的透传应答**生效，而不只是 AAAA 查询：`ANY` 应答里的 AAAA 会被剥离，`HTTPS`/`SVCB` 记录中的 `ipv6hint` 键值也会被移除（保留 `ipv4hint` 等同条记录中的 IPv4 信息）。现代客户端默认查询 HTTPS/SVCB，若只拦截 AAAA，`ipv6hint` 仍会让客户端拿到 IPv6 地址，绕过基于 IPv4 的策略路由。
+该剥离作用于**透传路径**——除类 IN 的 A 查询以外的每一条查询，而不只是 AAAA 查询。类 IN 的 A 查询豁免过滤，因为 A 应答本就不含 IPv6 端点。标记上游对 `ANY` 查询的应答同样会被剥离，`HTTPS`/`SVCB` 记录中的 `ipv6hint` 键值也会被移除（保留 `ipv4hint` 等同条记录中的 IPv4 信息）。现代客户端默认查询 HTTPS/SVCB，若只拦截 AAAA，`ipv6hint` 仍会让客户端拿到 IPv6 地址，绕过基于 IPv4 的策略路由。
 
 剥离时的附带修正：
 

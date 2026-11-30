@@ -248,7 +248,7 @@ systemctl disable --now gooddns-split.service   # ExecStop=remove
 5. **MSS 按 `<overlay 网卡>` 的 MTU 协商**，走 `<物理网卡>` 时偏保守，不影响可用性。
 6. **DNAT 依赖客户端上游地址**：由 `drift` 校正，最长 5 分钟窗口。
 7. **gooddns 不可用时 DNS 不受影响**（DNAT 只在探测通过后安装）；但分流依赖 gooddns 的解析结果，gooddns 长时间不可用时分流会退化。
-8. **IPv6 不分流**：AAAA 透传，v6 流量仍走隧道；可用 gooddns 的 `drop-ipv6` 缓解。
+8. **IPv6 不分流**：AAAA 透传，v6 流量仍走隧道；可用 gooddns 的 `server ... -drop-ipv6` 标记缓解。
 9. **分流 fwmark 是全局命名空间**，需保留并避免与其他软件冲突。
 10. **overlay 控制面必须排除**：管理端、中继、明细路由里的国内节点都写入 `overlay_v4`，否则可能被中途改源。
 11. **物理网关变更窗口**：最长等于 `refresh` 间隔（15 秒）。
