@@ -379,7 +379,7 @@ def render_dnat(targets: list[str]) -> str:
     for target in targets:
         ip, port = target.rsplit(":", 1)
         for proto in ("udp", "tcp"):
-            lines.append(f"    ip daddr {ip} {proto} dport {port} dnat to 127.0.0.1:1053")
+            lines.append(f"    ip daddr {ip} {proto} dport {port} counter dnat to 127.0.0.1:1053")
     lines += ["  }", "}"]
     return "\n".join(lines) + "\n"
 
@@ -430,12 +430,57 @@ def ensure_gooddns_objects(run: Runner, target: dict, seeds: list[str]) -> None:
         nft_apply(run, f"add element {family} {table} {cn} {{ {', '.join(seeds)} }}\n")
 
 
+def table_rules(run: Runner, family: str, table: str, chain: str) -> list[dict]:
+    return [
+        o["rule"] for o in nft_json(run, "list", "table", family, table).get("nftables", [])
+        if "rule" in o and o["rule"].get("chain") == chain
+    ]
+
+
+def rule_mark_value(rule: dict) -> int | None:
+    for expr in rule.get("expr", []):
+        if isinstance(expr, dict) and "mangle" in expr:
+            mangle = expr["mangle"]
+            key = mangle.get("key")
+            if isinstance(key, dict) and key.get("meta", {}).get("key") == "mark":
+                try:
+                    return int(mangle.get("value"))
+                except (TypeError, ValueError):
+                    return None
+    return None
+
+
+def rule_matches_mark(rule: dict, fwmark: int) -> bool:
+    for expr in rule.get("expr", []):
+        match = expr.get("match") if isinstance(expr, dict) else None
+        if not isinstance(match, dict) or match.get("right") != fwmark:
+            continue
+        left = match.get("left")
+        if isinstance(left, dict) and left.get("meta", {}).get("key") == "mark":
+            return True
+    return False
+
+
+def rule_matches_oifname(rule: dict, dev: str) -> bool:
+    for expr in rule.get("expr", []):
+        match = expr.get("match") if isinstance(expr, dict) else None
+        if not isinstance(match, dict) or match.get("right") != dev:
+            continue
+        left = match.get("left")
+        if isinstance(left, dict) and left.get("meta", {}).get("key") == "oifname":
+            return True
+    return False
+
+
 def ensure_mark_chain(run: Runner, target: dict, fwmark: int) -> None:
     family, table, cn = target["family"], target["table"], target["cn"]
     if nft_chain_exists(run, family, table, "output"):
-        blob = json.dumps(nft_json(run, "list", "table", family, table), ensure_ascii=False)
-        if MARK_COMMENT in blob and f"0x{fwmark:08x}" in blob.lower():
-            return
+        for rule in table_rules(run, family, table, "output"):
+            blob = json.dumps(rule, ensure_ascii=False)
+            if (rule.get("comment") == MARK_COMMENT
+                    and rule_mark_value(rule) == fwmark
+                    and f"@{cn}" in blob and f"@{OVERLAY_SET}" in blob):
+                return
         nft_apply(run, f"flush chain {family} {table} output\n")
         nft_apply(run, f"delete chain {family} {table} output\n")
     nft_apply(run, render_mark_rule(family, table, cn, OVERLAY_SET, fwmark))
@@ -499,9 +544,9 @@ def ensure_rule(run: Runner, cfg: dict) -> None:
 
 def ensure_nat(run: Runner, cfg: dict, dev: str) -> None:
     if nft_table_exists(run, "ip", NAT_TABLE):
-        blob = json.dumps(nft_json(run, "list", "table", "ip", NAT_TABLE), ensure_ascii=False)
-        if f"{cfg['split_fwmark']:#x}" in blob.lower() and dev in blob:
-            return
+        for rule in table_rules(run, "ip", NAT_TABLE, "post"):
+            if rule_matches_mark(rule, cfg["split_fwmark"]) and rule_matches_oifname(rule, dev):
+                return
         nft_apply(run, f"delete table ip {NAT_TABLE}\n")
     nft_apply(run, render_nat(cfg["split_fwmark"], dev))
 
