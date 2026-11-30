@@ -8,7 +8,7 @@ gooddns 是一个用 Go 编写的精简版 SmartDNS 转发器。它并发查询�
 - 并发查询两组，根据 APNIC 中国 IPv4 网段判断采用哪组结果；一组失败时使用另一组的成功结果。
 - 支持 UDP 与 TCP 客户端连接，以及上游 UDP 查询失败或截断时回退到 TCP。
 - 支持 A 记录答案缓存、客户端 EDNS0 缓冲限制和 UDP 截断。
-- AAAA 默认透传；`drop-ipv6 yes` 会移除 AAAA 答案，同时保留 CNAME 和 SOA。
+- AAAA 默认透传。用 `-drop-ipv6` 标记的上游不接收 AAAA 查询，其应答中的 AAAA 与 `ipv6hint` 会被剥离；标记全部上游即等价于全局丢弃，此时 AAAA 查询立即返回 NODATA（带 SOA）而不是等满超时。
 - 可选地将最终答案中的中国和非中国 IPv4 地址分别写入 nftables set。set 需要预先创建，gooddns 不会创建或清理 set 元素。
 - 仓库提供 APNIC 数据快照：`etc/china_ip_list.txt`，于 2026-11-27 生成，含 5,499 个 IPv4 前缀；配置的 `chnroute-file` 不可读时会自动尝试该快照及常见安装位置，便于离线启动。运行时会按 `chnroute-refresh` 周期从 APNIC 更新。
 
@@ -32,7 +32,7 @@ go build -o gooddns ./cmd/gooddns
 |---|---|
 | `bind <host:port>` | UDP 监听地址，可重复；默认 `[::]:53` |
 | `bind-tcp <host:port>` | TCP 监听地址，可重复；默认 `[::]:53` |
-| `server <ip[:port]> [-group cn\|foreign]` | 上游 DNS，可重复；未指定组时默认为 `foreign`；`cn` 与 `foreign` 都至少需要一个上游 |
+| `server <ip[:port]> [-group cn\|foreign] [-drop-ipv6]` | 上游 DNS，可重复；未指定组时默认为 `foreign`；`cn` 与 `foreign` 都至少需要一个上游。`-drop-ipv6` 标记该上游不提供 IPv6 端点：AAAA 查询不会发给它，其应答中的 AAAA 记录与 HTTPS/SVCB 的 `ipv6hint` 也会被剥离 |
 | `nftset cn #4:<family>#<table>#<set>` | 中国 IP 的 nftables 目标；可省略 |
 | `nftset foreign #4:<family>#<table>#<set>` | 非中国 IP 的 nftables 目标；可省略 |
 | `chnroute-file <path>` | 中国 IP 前缀本地文件；默认 `/var/lib/gooddns/china_ip.txt`。若使用符号链接，请直接配置真实文件：刷新会替换链接本身而非写入其目标 |
@@ -41,7 +41,6 @@ go build -o gooddns ./cmd/gooddns
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限；默认 `600` 秒，`0` 禁用缓存。同时作为返回给客户端的 TTL 上限，避免客户端缓存时间超过本进程允许的时限 |
 | `upstream-timeout <duration>` | 单个上游的总预算（含 UDP 尝试与 TCP 重试）；默认 `2s`，最小 `2ns` |
 | `max-inflight <n>` | 同时处理的**客户端查询**上限；默认 `256`，最大 `1048576`。一个配额代表一次需要转发上游的查询（它会向两个组各发起一次，组内再按上游数并发）；命中缓存的查询不占用配额；达到上限后新查询直接返回 SERVFAIL |
-| `drop-ipv6 <yes\|no>` | 是否移除 IPv6 端点；默认 `no`。启用后对 ANY 应答的 AAAA 和 HTTPS/SVCB 的 `ipv6hint` 同样生效 |
 | `log-level <debug\|info\|warn\|error>` | 日志级别；默认 `info` |
 
 示例配置：
@@ -64,7 +63,6 @@ cache-size 4096
 cache-max-ttl 600
 upstream-timeout 2s
 max-inflight 256
-drop-ipv6 no
 log-level info
 ```
 
@@ -87,6 +85,10 @@ nft add set inet gooddns foreign_v4 '{ type ipv4_addr; }'
 绑定 53 端口需要 root 或 `CAP_NET_BIND_SERVICE`。配置了 nftset 时，写入 set 需要 root 或 `CAP_NET_ADMIN`；未配置 nftset 时不需要该权限。nftables 元素永久保留，需要由系统管理规则决定何时清理。
 
 示例验证脚本位于 `scripts/verify.sh`，会查询配置的公开上游并检查 nftables set。
+
+## 迁移
+
+全局 `drop-ipv6` 指令已移除，含该指令的旧配置会在启动时报 `unknown directive "drop-ipv6"` 失败；需要丢弃 v6 的上游改用 `server` 行的 `-drop-ipv6` 标记。
 
 ## 中国 IP 数据说明
 

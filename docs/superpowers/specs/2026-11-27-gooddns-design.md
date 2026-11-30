@@ -24,7 +24,7 @@ gooddns 监听 DNS 请求，同时向上游「中国组」和「非中国组」�
 **不包含（明确排除）：**
 
 - DNS over TLS / DNS over HTTPS（服务端与上游均不支持）
-- IPv6 业务逻辑（AAAA 不参与选择、不写 set；可配置为丢弃或透传，见 `drop-ipv6`）
+- IPv6 业务逻辑（AAAA 不参与选择、不写 set；是否提供 v6 端点由每台上游的 `-drop-ipv6` 决定，见 `2026-11-30-per-upstream-drop-ipv6-design.md`）
 - nftables table / set 的自动创建
 - nftables 元素的 TTL 过期（元素永久保留）
 - 多组 / 角色可配置的分组（分组固定为 cn / foreign 两组）
@@ -40,7 +40,7 @@ gooddns 监听 DNS 请求，同时向上游「中国组」和「非中国组」�
 - cn 与 foreign 上游均不可用时，返回 SERVFAIL。
 - 最终应答中的 IP 按归属分别出现在配置的 cn set 与 foreign set 中（仅写入已配置的那一侧）。
 - 两个 nftset 都不配置时，程序正常运行，不做任何 netlink 操作，不需要 root 权限。
-- `drop-ipv6 yes` 时，AAAA 查询的应答中不含任何 AAAA 记录，但保留 CNAME 链与 SOA。
+- 标记了 `-drop-ipv6` 的上游不接收 AAAA 查询，其应答中不含任何 AAAA 记录，但保留 CNAME 链与 SOA。
 - A 记录较多的域名（应答超过 512 字节）客户端仍能正常收到完整应答，不会因 UDP 超长而失败。
 - 上述行为可由自动化测试覆盖。
 
@@ -131,8 +131,8 @@ func (c *Cache) Set(key string, msg *dns.Msg, ttl time.Duration)
   │    └─ 应答客户端
   │
   └─ qtype != A（AAAA 等）：
-       ├─ drop-ipv6 no  → 原样透传上游应答
-       └─ drop-ipv6 yes → 剥离 AAAA 记录，保留 CNAME 与 SOA
+       └─ 按每台上游的 `-drop-ipv6` 标记处理，见
+          `2026-11-30-per-upstream-drop-ipv6-design.md`
 ```
 
 **nft set 写入是可选的**：cn / foreign 两个 set 各自独立配置，只配一个、两个都配、都不配都合法。都不配时整个 nftables 子系统不启用，程序不做任何 netlink 操作，也不需要 root 权限。
@@ -174,7 +174,6 @@ cache-size 4096
 cache-max-ttl 600
 upstream-timeout 2s
 max-inflight 256
-drop-ipv6 no
 log-level info
 ```
 
@@ -186,7 +185,7 @@ log-level info
 |---|---|
 | `bind [addr]:port` | UDP 监听地址，可重复。缺省 `[::]:53` |
 | `bind-tcp [addr]:port` | TCP 监听地址，可重复。缺省 `[::]:53` |
-| `server <ip>[:port] -group <cn\|foreign>` | 上游 DNS，分组。缺省分组为 `foreign` |
+| `server <ip>[:port] [-group <cn\|foreign>] [-drop-ipv6]` | 上游 DNS，分组。缺省分组为 `foreign`。`-drop-ipv6` 标记该上游不提供 v6 端点，语义见 `2026-11-30-per-upstream-drop-ipv6-design.md` |
 | `nftset <cn\|foreign> #4:<family>#<table>#<set>` | 目标 nft set，**cn 与 foreign 各自独立可选**。未配置的一侧完全不写入，也不做任何 netlink 操作 |
 | `chnroute-file <path>` | 中国网段本地缓存文件路径，缺省 `/var/lib/gooddns/china_ip.txt`。父目录自动创建 |
 | `chnroute-refresh <duration>` | 后台刷新间隔，缺省 `24h` |
@@ -194,7 +193,6 @@ log-level info
 | `cache-max-ttl <seconds>` | 缓存 TTL 上限，缺省 `600` |
 | `upstream-timeout <duration>` | 单个上游查询超时，缺省 `2s`，必须 ≥ `2ns`（`1ns` 时 UDP 的 2/3 预算整数除法取整为零，所有查询必然失败） |
 | `max-inflight <n>` | 同时处理的**客户端查询**上限，缺省 `256`，上限 `1048576`。一个配额代表一次需要转发上游的查询：它会向 cn 与 foreign 各发起一次，组内再按上游地址数并发；达到上限后新查询直接返回 SERVFAIL。命中缓存的查询不占用配额 |
-| `drop-ipv6 <yes\|no>` | 是否丢弃 AAAA 记录，缺省 `no`（透传）。设为 `yes` 时只返回 A 记录的结果 |
 | `log-level <debug\|info\|warn\|error>` | 日志级别，缺省 `info` |
 
 **nftset 语法**沿用 smartdns 的 `#4:family#table#set` 格式（源自 smartdns `src/dns_conf/nftset.c`）。`#4:` 表示 IPv4 元素类型；本项目只写 A 记录，故仅需 `#4:`。
@@ -404,12 +402,12 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **panic 隔离**：`miekg/dns` 调用 `Handler.ServeDNS` 时**不做 recover**，处理函数里任何一处 panic 都会终止整个进程，连同所有监听器与其他在途查询。因此每个请求的处理入口都带 `recover`：捕获后记录 panic 值与堆栈，并向该客户端返回 SERVFAIL，进程继续服务后续请求。发送 SERVFAIL 这一步本身也用 `recover` 包裹——否则一个已经断开的连接会让兜底路径二次 panic，正好绕过防护。一次 panic 只会影响触发它的那一个查询。
 
-**AAAA 查询**：按 qtype 分发到 A / 非 A 两条路径。非 A 路径的行为由 `drop-ipv6` 指令决定：
+**AAAA 查询**：按 qtype 分发到 A / 非 A 两条路径。非 A 路径的 IPv6 处理由每台上游的 `-drop-ipv6` 标记决定，过滤器在组内、应答进入竞速之前运行；完整语义见 `2026-11-30-per-upstream-drop-ipv6-design.md`。
 
-- `drop-ipv6 no`（缺省）：**原样透传**上游 AAAA 应答，不参与选择、不写 set、不缓存
-- `drop-ipv6 yes`：**丢弃 IPv6 端点**——仍然查询上游，但把应答中的 AAAA 记录全部剥离，只保留 CNAME 链与 SOA
+- 未标记的上游：**原样透传**上游 AAAA 应答，不参与选择、不写 set、不缓存
+- 标记了 `-drop-ipv6` 的上游：**不接收 AAAA 查询**；其其他应答中的 AAAA 记录全部剥离，只保留 CNAME 链与 SOA
 
-丢弃策略对**所有 qtype 的透传应答**生效，而不只是 AAAA 查询：`ANY` 应答里的 AAAA 会被剥离，`HTTPS`/`SVCB` 记录中的 `ipv6hint` 键值也会被移除（保留 `ipv4hint` 等同条记录中的 IPv4 信息）。现代客户端默认查询 HTTPS/SVCB，若只拦截 AAAA，`ipv6hint` 仍会让客户端拿到 IPv6 地址，绕过基于 IPv4 的策略路由。
+该标记对**所有 qtype 的透传应答**生效，而不只是 AAAA 查询：`ANY` 应答里的 AAAA 会被剥离，`HTTPS`/`SVCB` 记录中的 `ipv6hint` 键值也会被移除（保留 `ipv4hint` 等同条记录中的 IPv4 信息）。现代客户端默认查询 HTTPS/SVCB，若只拦截 AAAA，`ipv6hint` 仍会让客户端拿到 IPv6 地址，绕过基于 IPv4 的策略路由。
 
 剥离时的附带修正：
 
@@ -417,9 +415,9 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 - 覆盖被改动 RRset 的 `RRSIG` 一并移除（AAAA 被删、SVCB/HTTPS 被改写后签名已不成立），避免留下无法验证的孤立签名。
 - 只有剥离后**成为 NODATA**（只剩 CNAME/RRSIG）时才合成 SOA；仍有 A 等记录的 `ANY`/`HTTPS` 正值应答不会附带 SOA，避免为整个名字制造假的负缓存信息。错误应答（REFUSED/SERVFAIL 等）与被截断的应答也不合成 SOA，它们不是 RFC 2308 的负应答形态。
 
-**丢弃模式为何仍要查询上游**：客户端的 DNS 解析流程会同时查 A 与 AAAA，若 AAAA 无结果就会立即判定「此域名无 IPv6」，不再等待超时。若完全不查询上游、直接返回空应答，则拿不到 CNAME 链——而客户端在处理 HTTPS/SVCB 记录时依赖 CNAME 链来解析别名目标，因此会连带影响 A 记录的解析结果。查询上游再剥离 AAAA，既达成了「不给 IPv6 地址」的目的，又保留了 CNAME 与 SOA 语义。
+**标记上游为何直接跳过 AAAA 查询**：该上游已被声明不提供 v6 端点，问它只会浪费一次往返并让竞速等满预算。组内全部上游都被标记时，服务端不发起任何查询，直接返回 NOERROR + 合成 SOA；没有其他组给出可用应答时同样返回 NODATA 而不是 SERVFAIL。对仍被查询的其他 qtype，剥离保留 CNAME 与 SOA 语义，客户端不会拿到 IPv6 端点绕过基于 IPv4 的策略路由。
 
-**丢弃模式的应答构成**：
+**被标记上游应答的剥离结果**：
 - RCODE：沿用上游（通常 NOERROR；若上游返回 NXDOMAIN 也沿用）
 - Answer 区：CNAME 记录保留，AAAA 记录剥离
 - Authority 区：保留非 IPv6 记录（含上游 SOA）；若剥离后成为 NODATA 且没有 SOA，构造一个最小 SOA（`minimum 60`）
@@ -528,11 +526,7 @@ resp.Truncate(size)               // 置 TC 位并裁剪记录
 
 - cn 返回**混合**应答（部分 IP 非中国）且某个 cn 上游无响应：等满预算，因为另一个 cn 上游可能给出全部中国的应答。
 - 路由表刷新后首个查询：缓存按代次失效，每个活跃名字多一次回源。
-- **`drop-ipv6` 开启时的 AAAA 查询**：任何 AAAA 应答都会被过滤器清空，因此没有任何应答能让竞速提前结束，每个 AAAA 查询都会等满预算——即使第一个上游 1 ms 就答复，而另一个被黑洞。实测：1 ms 上游 + 黑洞对端，客户端 RTT 1201 ms；关闭 `drop-ipv6` 时同一个查询 0.9 ms 返回。
-
-  这个代价是有意接受的，不是可以随手去掉的。**让第一个 AAAA 应答直接结束竞速会丢失严格更好的答案**：某个对端可能返回一条 CNAME 链（链本身不被过滤，客户端用它继续解析），而快速对端只返回了会被清空的 AAAA。两者最终都含 NODATA，但 CNAME 链让客户端多一次解析机会。在不知道对端会返回什么的前提下，等待是唯一不丢信息的做法。
-
-  若要为延迟放弃这一点，正确的做法是引入「AAAA 查询专用短宽限期」（例如 `negativeGrace`），而不是让第一个应答无条件胜出。这需要先决定「CNAME 链是否值得等」——那是产品决策，不是实现缺陷。
+- **旧的全局丢弃模式下 AAAA 查询等满预算**：所有 AAAA 应答都会被过滤器清空，没有任何应答能让竞速提前结束，每个 AAAA 查询都会等满预算——实测 1 ms 上游 + 黑洞对端时客户端 RTT 1201 ms。改为每上游 `-drop-ipv6` 标记后，标记上游不参与 AAAA 竞速，未标记上游的真实应答可以正常结束竞速，这项延迟惩罚不复存在；见 `2026-11-30-per-upstream-drop-ipv6-design.md` §7。
 
 ## 4. 依赖
 
@@ -548,14 +542,14 @@ resp.Truncate(size)               // 置 TC 位并裁剪记录
 
 **单元测试（无网络依赖）：**
 
-- `config`：各指令解析、错误配置必须报错；nftset 的四种组合（只 cn / 只 foreign / 两个 / 都不配）都能正确解析；`drop-ipv6` 的 yes/no 都能正确解析
+- `config`：各指令解析、错误配置必须报错；nftset 的四种组合（只 cn / 只 foreign / 两个 / 都不配）都能正确解析；`server` 行的 `-drop-ipv6` 标记与选项乱序都能正确解析，已移除的全局 `drop-ipv6` 指令必须报错
 - `chnroute`：APNIC 文本解析（含边界：非 CN 行、非 CN 国家、`allocated` 与 `assigned` 两种状态都要纳入、`count` 转区间、IPv6 行被跳过、`summary` 行被忽略）；`IsChina` 判定
 - `chnroute` 原子更新：写 `.tmp` → rename；刷新过程中并发读取始终得到完整文件（可用 goroutine 循环读文件验证）
 - `selector`：选择策略全部分支 —— 全中国、含国外 IP、cn 失败、foreign 失败、两者失败、无 A 记录、0.0.0.0
 - `cache`：TTL 上限、LRU 淘汰、TTL=0 不缓存
 - `upstream`：组内竞速（用假上游）、UDP→TCP 降级、超时、**上游返回 TC=1 时改用 TCP 重试**
 - `nftset`：元素分类逻辑（真 nft 写入需要 root，用 build tag 或接口注入做单测）；**未配置的一侧不产生任何写入调用**
-- `drop-ipv6`：AAAA 应答剥离后保留 CNAME 与 SOA、不含任何 AAAA 记录；透传模式原样返回
+- `ipv6`（每上游 `-drop-ipv6`）：被标记上游的应答剥离后保留 CNAME 与 SOA、不含任何 AAAA 记录；未标记上游的应答原样返回
 - **UDP 截断**：应答超过客户端缓冲时正确置 TC 并裁剪；客户端不带 EDNS0 与带 EDNS0=512/1232/4096 四种情况都验证**线上真实字节数**（用 `len(Pack())` 测量，不用 `Msg.Len()`）不超限
 
 **集成测试：**
