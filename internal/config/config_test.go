@@ -22,7 +22,6 @@ cache-size 100
 cache-max-ttl 300
 upstream-timeout 5s
 max-inflight 64
-drop-ipv6 yes
 log-level debug
 `))
 	if err != nil {
@@ -64,9 +63,6 @@ log-level debug
 	if c.MaxInflight != 64 {
 		t.Errorf("MaxInflight = %d, want 64", c.MaxInflight)
 	}
-	if !c.DropIPv6 {
-		t.Error("DropIPv6 should be true")
-	}
 	if c.LogLevel != "debug" {
 		t.Errorf("LogLevel = %q", c.LogLevel)
 	}
@@ -94,9 +90,6 @@ func TestParseDefaults(t *testing.T) {
 	}
 	if c.MaxInflight != 256 {
 		t.Errorf("MaxInflight default = %d, want 256", c.MaxInflight)
-	}
-	if c.DropIPv6 {
-		t.Error("DropIPv6 default should be false")
 	}
 	if c.LogLevel != "info" {
 		t.Errorf("LogLevel default = %q", c.LogLevel)
@@ -148,7 +141,6 @@ func TestParseErrors(t *testing.T) {
 		"chnroute-refresh notaduration\n",     // 非法时长
 		"bind 1.2.3.4\n",                      // bind 缺端口
 		"bind-tcp notanaddr\n",                // bind-tcp 非法地址
-		"drop-ipv6 maybe\n",                   // drop-ipv6 非 yes/no
 	}
 	for _, in := range cases {
 		if _, err := Parse(strings.NewReader(in)); err == nil {
@@ -351,9 +343,9 @@ func TestParseRejectsSubSecondRefreshInterval(t *testing.T) {
 func TestParseAcceptsAUTF8BOM(t *testing.T) {
 	base := "bind 127.0.0.1:5353\nserver 1.1.1.1 -group cn\nserver 8.8.8.8 -group foreign\n"
 	for name, input := range map[string]string{
-		"with a BOM":   "\ufeff" + base,
+		"with a BOM":   "\xef\xbb\xbf" + base,
 		"without one":  base,
-		"BOM and CRLF": "\ufeff" + strings.ReplaceAll(base, "\n", "\r\n"),
+		"BOM and CRLF": "\xef\xbb\xbf" + strings.ReplaceAll(base, "\n", "\r\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := Parse(strings.NewReader(input))
@@ -364,5 +356,52 @@ func TestParseAcceptsAUTF8BOM(t *testing.T) {
 				t.Fatalf("upstreams = %d, want 2", len(cfg.Upstreams))
 			}
 		})
+	}
+}
+
+func TestParseServerDropIPv6(t *testing.T) {
+	c, err := Parse(strings.NewReader(`
+server 223.5.5.5 -group cn
+server 8.8.8.8 -group foreign -drop-ipv6
+server 1.1.1.1 -drop-ipv6 -group foreign
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	want := []struct {
+		addr string
+		drop bool
+	}{{"223.5.5.5", false}, {"8.8.8.8", true}, {"1.1.1.1", true}}
+	if len(c.Upstreams) != len(want) {
+		t.Fatalf("Upstreams = %d, want %d", len(c.Upstreams), len(want))
+	}
+	for i, w := range want {
+		if c.Upstreams[i].Addr != w.addr || c.Upstreams[i].DropIPv6 != w.drop {
+			t.Errorf("Upstreams[%d] = %+v, want addr %q drop %v", i, c.Upstreams[i], w.addr, w.drop)
+		}
+	}
+}
+
+func TestParseServerRejectsUnknownOption(t *testing.T) {
+	for _, in := range []string{
+		"server 8.8.8.8 -drop-ip6\n",        // typo: must not be silently ignored
+		"server 8.8.8.8 -drop-ipv6=yes\n",   // the flag is a bare switch
+		"server 8.8.8.8 -drop-ipv6 maybe\n", // a stray value after the switch
+	} {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("Parse(%q) expected an error, got nil", in)
+		}
+	}
+}
+
+func TestParseRejectsTheRemovedGlobalDropIPv6Directive(t *testing.T) {
+	// The directive is gone, not deprecated. Ignoring it would leave an
+	// operator believing IPv6 is dropped while every AAAA is passed through.
+	_, err := Parse(strings.NewReader("drop-ipv6 yes\n"))
+	if err == nil {
+		t.Fatal("the removed global drop-ipv6 directive was accepted")
+	}
+	if !strings.Contains(err.Error(), "unknown directive") {
+		t.Fatalf("error = %v, want it to name the directive as unknown", err)
 	}
 }

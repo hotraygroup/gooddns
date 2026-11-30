@@ -36,10 +36,13 @@ type NftSet struct {
 	V6     bool // parsed from the "#6:" marker; gooddns skips these sets
 }
 
-// Upstream is one upstream DNS server and the group it belongs to.
+// Upstream is one upstream DNS server, the group it belongs to, and whether it
+// is allowed to provide IPv6 endpoints. A marked server is not asked AAAA
+// questions at all, and its other replies are filtered before they are used.
 type Upstream struct {
-	Addr  string // "1.2.3.4" or "1.2.3.4:53"
-	Group Group
+	Addr     string // "1.2.3.4" or "1.2.3.4:53"
+	Group    Group
+	DropIPv6 bool
 }
 
 // Config is the fully resolved configuration. Every field is populated when
@@ -56,7 +59,6 @@ type Config struct {
 	CacheMaxTTL     time.Duration
 	UpstreamTimeout time.Duration
 	MaxInflight     int
-	DropIPv6        bool
 	LogLevel        string
 }
 
@@ -187,8 +189,6 @@ func (p *parser) applyDefaults() {
 	if !p.maxInflightSet {
 		c.MaxInflight = defaultMaxInflight
 	}
-	// DropIPv6 defaults to false, which is the zero value, so there is
-	// nothing to fill in here.
 	if !p.logLevelSet {
 		c.LogLevel = defaultLogLevel
 	}
@@ -301,19 +301,6 @@ func (p *parser) parseLine(line string) error {
 		p.cfg.MaxInflight = n
 		p.maxInflightSet = true
 		return nil
-	case "drop-ipv6":
-		if err := wantArgs(fields, 1); err != nil {
-			return err
-		}
-		switch fields[1] {
-		case "yes":
-			p.cfg.DropIPv6 = true
-		case "no":
-			p.cfg.DropIPv6 = false
-		default:
-			return fmt.Errorf("drop-ipv6: want \"yes\" or \"no\", got %q", fields[1])
-		}
-		return nil
 	case "log-level":
 		if err := wantArgs(fields, 1); err != nil {
 			return err
@@ -363,23 +350,28 @@ func (p *parser) parseServer(fields []string) error {
 	}
 
 	group := GroupForeign
+	dropIPv6 := false
 	rest := fields[2:]
 	for i := 0; i < len(rest); i++ {
-		if rest[i] != "-group" {
+		switch rest[i] {
+		case "-group":
+			if i+1 >= len(rest) {
+				return errors.New("server: -group requires a value")
+			}
+			g, err := parseGroup(rest[i+1])
+			if err != nil {
+				return fmt.Errorf("server: %w", err)
+			}
+			group = g
+			i++
+		case "-drop-ipv6":
+			dropIPv6 = true
+		default:
 			return fmt.Errorf("server: unexpected argument %q", rest[i])
 		}
-		if i+1 >= len(rest) {
-			return errors.New("server: -group requires a value")
-		}
-		g, err := parseGroup(rest[i+1])
-		if err != nil {
-			return fmt.Errorf("server: %w", err)
-		}
-		group = g
-		i++
 	}
 
-	p.cfg.Upstreams = append(p.cfg.Upstreams, Upstream{Addr: addr, Group: group})
+	p.cfg.Upstreams = append(p.cfg.Upstreams, Upstream{Addr: addr, Group: group, DropIPv6: dropIPv6})
 	return nil
 }
 

@@ -110,7 +110,7 @@ func run(args []string, stdout io.Writer) error {
 	nftWriter := nftset.NewWriter(cfg.NftSetCN, cfg.NftSetForeign)
 	dnsServer := server.New(server.Options{
 		UDPBinds: cfg.UDPBinds, TCPBinds: cfg.TCPBinds,
-		UpstreamTimeout: cfg.UpstreamTimeout, CacheMaxTTL: cfg.CacheMaxTTL, DropIPv6: cfg.DropIPv6,
+		UpstreamTimeout: cfg.UpstreamTimeout, CacheMaxTTL: cfg.CacheMaxTTL,
 		MaxInflight: cfg.MaxInflight,
 	}, cnGroup, foreignGroup, chinaPtr.Load, answerCache, nftWriter)
 
