@@ -1,5 +1,21 @@
 # Per-Upstream drop-ipv6 Implementation Plan
 
+> **Executed. This document is a historical record, not current documentation.**
+>
+> Every task below was implemented and reviewed; the code is the authority, and
+> `docs/superpowers/specs/2026-11-30-per-upstream-drop-ipv6-design.md` is the
+> spec it was built against. Two things here are deliberately superseded and
+> must not be followed if this plan is ever re-run:
+>
+> - The filter was first designed as `ipv6.Strip(msg, qname, qclass)`, which
+>   also synthesized the NODATA SOA. The final review found that synthesizing
+>   inside the filter promotes junk from a marked upstream into a fabricated
+>   NODATA that cancels a healthy peer. It is now `ipv6.Remove(msg)`, with the
+>   synthesis decision in `upstream.filterMarkedReply`, which is the only place
+>   that knows the question.
+> - Task tests below assert several behaviours the reviews later strengthened
+>   or narrowed; where the plan and the code disagree, the code wins.
+>
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Turn `drop-ipv6` from a global directive into a `server`-line switch that skips AAAA queries to the marked upstream and strips IPv6 endpoints from that upstream's other replies before they enter the race.
