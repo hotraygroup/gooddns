@@ -406,6 +406,19 @@ def probe_gooddns() -> bool:
         return False
 
 
+def service_active_state() -> str:
+    p = subprocess.run(
+        ["systemctl", "show", "-p", "ActiveState", "--value", "gooddns-split.service"],
+        capture_output=True, text=True,
+    )
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def split_is_active(state: str) -> bool:
+    """Refresh/drift must not resurrect the split after an explicit stop."""
+    return state == "active"
+
+
 def ensure_gooddns_objects(run: Runner, target: dict, seeds: list[str]) -> None:
     family, table, cn = target["family"], target["table"], target["cn"]
     script = []
@@ -523,8 +536,16 @@ def ensure_route(run: Runner, dev: str, gw: str, table: int) -> None:
     run(["ip", "route", "replace", "default", "via", gw, "dev", dev, "table", str(table)])
 
 
-def ensure_rule(run: Runner, cfg: dict) -> None:
+def ensure_rule(run: Runner, cfg: dict, state: dict | None = None) -> None:
     fwmark, table, pref = cfg["split_fwmark"], cfg["split_table"], cfg["split_pref"]
+    own_marks = {fwmark}
+    own_tables = {table}
+    if state:
+        if isinstance(state.get("split_fwmark"), int):
+            own_marks.add(state["split_fwmark"])
+        if isinstance(state.get("split_table"), int):
+            own_tables.add(state["split_table"])
+
     for rule in parse_rules(ip_json(run, "rule", "show")):
         try:
             if int(rule.get("priority", -1)) != pref:
@@ -532,13 +553,22 @@ def ensure_rule(run: Runner, cfg: dict) -> None:
         except (TypeError, ValueError):
             continue
         try:
-            same = int(str(rule.get("table"))) == table and int(str(rule.get("fwmark", "")), 0) == fwmark
+            rule_table = int(str(rule.get("table")))
+            rule_mark = int(str(rule.get("fwmark", "")), 0)
         except (TypeError, ValueError):
-            same = False
-        if same:
+            raise RuntimeError(
+                f"pref {pref} is already used by a rule this tool does not own: {rule}"
+            )
+        if rule_table == table and rule_mark == fwmark:
             return
-        run(["ip", "rule", "del", "pref", str(pref)], check=False)
-        break
+        if rule_table in own_tables or rule_mark in own_marks:
+            run(["ip", "rule", "del", "pref", str(pref)], check=False)
+            break
+        raise RuntimeError(
+            f"pref {pref} is already used by another rule: {rule}; "
+            "refusing to replace it (change split_pref in the config)"
+        )
+
     run(["ip", "rule", "add", "fwmark", f"{fwmark:#x}", "lookup", str(table), "pref", str(pref)])
 
 
@@ -616,7 +646,7 @@ def cmd_apply(cfg: dict, run: Runner) -> int:
     ensure_gooddns_objects(run, target, seeds)
     ensure_mark_chain(run, target, cfg["split_fwmark"])
     ensure_route(run, state["physical_dev"], state["physical_gw"], cfg["split_table"])
-    ensure_rule(run, cfg)
+    ensure_rule(run, cfg, state)
     ensure_nat(run, cfg, state["physical_dev"])
 
     status = client_status(run, cfg)
@@ -639,6 +669,9 @@ def cmd_apply(cfg: dict, run: Runner) -> int:
 
 
 def cmd_refresh(cfg: dict, run: Runner) -> int:
+    if not run.dry_run and not split_is_active(service_active_state()):
+        log.debug("refresh skipped: gooddns-split.service is not active")
+        return 0
     state = load_state()
     try:
         fresh = discover(run, cfg, wait=5)
@@ -652,7 +685,7 @@ def cmd_refresh(cfg: dict, run: Runner) -> int:
     ensure_gooddns_objects(run, target, gooddns_cn_servers(cfg["gooddns_conf"]))
     ensure_mark_chain(run, target, cfg["split_fwmark"])
     ensure_route(run, state["physical_dev"], state["physical_gw"], cfg["split_table"])
-    ensure_rule(run, cfg)
+    ensure_rule(run, cfg, state)
     ensure_nat(run, cfg, state["physical_dev"])
 
     apply_exclusions(run, cfg, state)
@@ -663,6 +696,9 @@ def cmd_refresh(cfg: dict, run: Runner) -> int:
 
 
 def cmd_drift(cfg: dict, run: Runner) -> int:
+    if not run.dry_run and not split_is_active(service_active_state()):
+        log.debug("drift skipped: gooddns-split.service is not active")
+        return 0
     state = load_state()
     status = client_status(run, cfg)
     if status is None:
@@ -775,12 +811,16 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     run = Runner(dry_run=args.dry_run)
 
-    if args.action in ("apply", "refresh", "drift", "remove"):
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        with open(LOCK_PATH, "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            return ACTIONS[args.action](cfg, run)
-    return ACTIONS[args.action](cfg, run)
+    try:
+        if args.action in ("apply", "refresh", "drift", "remove"):
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            with open(LOCK_PATH, "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return ACTIONS[args.action](cfg, run)
+        return ACTIONS[args.action](cfg, run)
+    except RuntimeError as exc:
+        log.error("%s", exc)
+        return 1
 
 
 if __name__ == "__main__":

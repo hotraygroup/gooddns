@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
 import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -135,6 +137,58 @@ class RenderTest(unittest.TestCase):
             gs.dnat_fingerprint(["203.0.113.1:53", "203.0.113.2:53"]),
             gs.dnat_fingerprint(["203.0.113.2:53", "203.0.113.1:53"]),
         )
+
+
+class FakeRunner:
+    def __init__(self, rules: list[dict]) -> None:
+        self.rules = rules
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, *, input_text=None, check=True):
+        self.calls.append(argv)
+        if argv[:2] == ["ip", "-j"] and "rule" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.rules), "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+def joined(run: FakeRunner) -> str:
+    return " | ".join(" ".join(c) for c in run.calls)
+
+
+class ActiveGateTest(unittest.TestCase):
+    def test_only_active_allows_refresh(self):
+        self.assertTrue(gs.split_is_active("active"))
+        self.assertFalse(gs.split_is_active("inactive"))
+        self.assertFalse(gs.split_is_active("failed"))
+        self.assertFalse(gs.split_is_active("activating"))
+
+
+class EnsureRuleTest(unittest.TestCase):
+    CFG = {"split_fwmark": 0x100, "split_table": 7125, "split_pref": 106}
+
+    def test_adds_when_absent(self):
+        run = FakeRunner([{"priority": 105, "table": "main"}])
+        gs.ensure_rule(run, self.CFG, {})
+        self.assertIn("ip rule add fwmark 0x100 lookup 7125 pref 106", joined(run))
+
+    def test_noop_when_ours(self):
+        run = FakeRunner([{"priority": 106, "fwmark": "0x100", "table": "7125"}])
+        gs.ensure_rule(run, self.CFG, {})
+        self.assertNotIn("ip rule add", joined(run))
+        self.assertNotIn("ip rule del", joined(run))
+
+    def test_refuses_foreign_rule(self):
+        run = FakeRunner([{"priority": 106, "src": "198.51.100.1", "table": "main"}])
+        with self.assertRaises(RuntimeError):
+            gs.ensure_rule(run, self.CFG, {})
+        self.assertNotIn("ip rule add", joined(run))
+        self.assertNotIn("ip rule del", joined(run))
+
+    def test_replaces_stale_own_rule(self):
+        run = FakeRunner([{"priority": 106, "fwmark": "0x200", "table": "7125"}])
+        gs.ensure_rule(run, self.CFG, {"split_fwmark": 0x200, "split_table": 7125})
+        self.assertIn("ip rule del pref 106", joined(run))
+        self.assertIn("ip rule add fwmark 0x100 lookup 7125 pref 106", joined(run))
 
 
 if __name__ == "__main__":
