@@ -85,12 +85,13 @@ type Upstream struct {
 
 ### 3.4 过滤的边界
 
-`ipv6.Strip` 的规则与今天 `filterIPv6Response` 完全相同，只是搬了位置：
+`ipv6.Remove` 只做剥离，不做任何判断：
 
 - Answer / Ns / Extra 三个区段都剥 AAAA
 - SVCB/HTTPS 去掉 `ipv6hint`，并从 `mandatory` 列表里一并移除该键
 - 覆盖被改写 RRset 的 RRSIG 一并移除
-- 应答被剥空且原本非空、或原本就是空 NOERROR 时，补一条最小 SOA
+
+**是否补 SOA 由调用方决定**（见 §5.2 的 `filterMarkedReply`）。`Remove` 不知道查询是什么，也就无从判断「被剥掉的记录原本是否在回答这个问题」：一个不可能是答案的 AAAA 被剥掉之后，剩下的空 NOERROR 是垃圾，不是 NODATA。合成放在包里就会把垃圾提升成 NODATA，让它打开负缓存宽限窗口、取消握着真实答案的对端——这正是 §3.2 要杜绝的失败，只是提前了一层。
 
 一个上游的应答在组内被原地过滤。每台上游本来就持有 `msg.Copy()` 的独立副本，所以原地改写是安全的。
 
@@ -113,16 +114,18 @@ type Upstream struct {
 ```go
 package ipv6
 
-// Strip removes IPv6 endpoints from msg in place and reports whether any
-// answer payload was modified. It synthesizes a NODATA SOA when the answer is
-// left empty by the removal.
-func Strip(msg *dns.Msg, qname string, qclass uint16) (modified bool)
+// Remove removes IPv6 endpoints from msg in place and reports whether any
+// answer payload was changed. It does nothing else: whether the result is a
+// NODATA is the caller's decision, because only the caller knows the question.
+func Remove(msg *dns.Msg) (removed bool)
 
-// MinimalSOA returns the SOA synthesized for a NODATA reply.
+// MinimalSOA returns the SOA a caller synthesizes for a NODATA reply.
 func MinimalSOA(qname string, qclass uint16) *dns.SOA
 ```
 
-从 `server` 迁出：`filterIPv6Response`、`filterIPv6Records`、`ipv6Rewrites`、`usesIPv6Hint`、`withoutIPv6Hints`、`minimalSOA`、`noUsableAnswer`、`rrKey`（仅过滤器使用的部分见 §5.4）。
+`Remove` 不接收 `qname`/`qclass`，因为它不再合成 SOA，也就不需要它们。`MinimalSOA` 保留导出：`server` 的全组不合格路径（§3.3）与 `upstream` 的 `filterMarkedReply` 都要用它。
+
+从 `server` 迁出：`filterIPv6Records`、`ipv6Rewrites`、`usesIPv6Hint`、`withoutIPv6Hints`、`minimalSOA`、`rrKey`（仅过滤器使用的部分见 §5.4）。`noUsableAnswer` 随合成一起删除：判断「剩下的是不是 NODATA」由 `classify` 一处负责，删除的正是它的第二份实现。
 
 ### 5.2 `internal/upstream`
 
@@ -143,7 +146,39 @@ func NewGroupWith(members []Member, timeout time.Duration) *Group // 新
 `QueryWith` 的改动集中在两处：
 
 - 构造待查询列表时跳过「查询是 AAAA 且成员标记了 drop-ipv6」的成员；列表为空则立即返回 `ErrNoEligibleUpstream`。
-- 收到应答后，若该成员标记了 drop-ipv6 且查询不是类 IN 的 A 查询，先调用 `ipv6.Strip` 再交给 `classify`。
+- 收到应答后，若该成员标记了 drop-ipv6 且查询不是类 IN 的 A 查询，先调用 `filterMarkedReply(r, msg)` 再交给 `classify`。
+
+`filterMarkedReply` 是 §3.4 所说的合成决策所在：
+
+```go
+func filterMarkedReply(reply, request *dns.Msg) *dns.Msg {
+	before := classify(reply, request)
+	wasEmpty := len(reply.Answer) == 0
+	// 垃圾留给服务端消毒器：它本来就会丢掉这些记录，并按垃圾排序。
+	if before == kindGarbage {
+		return reply
+	}
+	removed := ipv6.Remove(reply)
+	if !removed && !wasEmpty {
+		return reply
+	}
+	// 剩下的内容说了算：空答案或 CNAME 链是 NODATA；仍在的答案、NXDOMAIN、
+	// 被截断的应答、错误应答都不是。
+	if classify(reply, request) != kindNODATA {
+		return reply
+	}
+	if hasSOA(reply) {
+		return reply
+	}
+	reply.Ns = append(reply.Ns, ipv6.MinimalSOA(questionName(request), questionClass(request)))
+	return reply
+}
+```
+
+两条关键边界：
+
+- **`kindGarbage` 原样放行，不只跳过合成。** 空 NOERROR 无论有没有 SOA 都被 `classify` 当作 NODATA，所以「剥空垃圾」这个动作本身就是提升。垃圾记录必须留给服务端消毒器：它丢掉这些记录，`sanitizedAway` 再把它排到 1 号位。
+- **合成条件用剥离后的 `classify` 判定，而不是只凭 `kindDeliverable`。** CNAME 链下的 AAAA 被剥掉后剩一条链，对类型化查询而言这是真正的 NODATA，必须补 SOA；而对 ANY 查询，同一条链本身就是可交付答案，不能补。
 
 `ErrNoEligibleUpstream` 是导出的哨兵错误，服务端据此区分「没人能答」与「都没答上来」。
 
@@ -151,7 +186,7 @@ func NewGroupWith(members []Member, timeout time.Duration) *Group // 新
 
 - `Options.DropIPv6` 删除。
 - `survivesIPv6Filter`、`filterIPv6Response` 的调用点、以及 `queryPassthrough` 里构造 `decisive` 的分支全部删除。
-- `passthroughRank` 的 `filterEmptied` 参数删除：过滤器已经在组内跑过，服务端拿到的应答不会再被清空。排序表的 4 号位因此消失，其余名次不变。
+- `passthroughRank` 的 `filterEmptied` 参数删除：IPv6 过滤已经在组内跑过，服务端拿到的应答不会再因为 IPv6 端点被清空。`sanitizedAway`（消毒器把黑名单外的记录全丢掉）**保留**，它与 IPv6 无关，仍是垃圾应答不得冒充 NODATA 的依据。排序表的 4 号位因此消失，其余名次不变。
 - `!isA` 分支不再调用过滤器，只处理 §3.3 的 NODATA 合成。
 - `startQueries` 的 `upstreamResult` 增加 `err error`。
 

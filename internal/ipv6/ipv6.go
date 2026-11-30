@@ -22,55 +22,26 @@ type rrKey struct {
 	rrclass uint16
 }
 
-// Strip removes IPv6 endpoints from msg in place: AAAA records and SVCB/HTTPS
-// ipv6hint values, plus the signatures covering the RRsets it rewrote. It
-// appends a synthesized SOA when the answer is left empty by the removal, so a
-// filtered reply states "the name exists, this type does not" rather than
-// arriving as an empty NOERROR the client cannot cache.
+// Remove removes IPv6 endpoints from msg in place: AAAA records and SVCB/HTTPS
+// ipv6hint values, plus the signatures covering the RRsets it rewrote, in
+// Answer, Ns and Extra. It does nothing else.
 //
-// modified reports whether an answer payload changed. Callers use it to tell a
+// It deliberately does not synthesize a NODATA SOA. Whether a reply the removal
+// emptied is worth stating as NODATA depends on the question, which this
+// function does not have: an AAAA at an owner the qname's chain never reaches,
+// or of a type the question did not ask for, is junk the server sanitizer drops,
+// and calling that NODATA would let it open the negative-grace window and cancel
+// a peer holding a real answer. The caller knows the question and makes that
+// decision (see filterMarkedReply in internal/upstream); deriving the rule a
+// second time here is how the two would drift apart.
+//
+// removed reports whether an answer payload changed. Callers use it to tell a
 // reply the filter emptied from one that was already negative.
-func Strip(msg *dns.Msg, qname string, qclass uint16) (modified bool) {
-	originalAnswerLen := len(msg.Answer)
-	answer, removed := filterRecords(msg.Answer)
-	msg.Answer = answer
-
-	filteredAuthority, _ := filterRecords(msg.Ns)
-	authority := make([]dns.RR, 0, len(filteredAuthority)+1)
-	hasSOA := false
-	for _, rr := range filteredAuthority {
-		if rr.Header().Rrtype == dns.TypeSOA {
-			hasSOA = true
-		}
-		authority = append(authority, rr)
-	}
-	// Only a NODATA result gets a synthesized SOA (RFC 2308): the answer must
-	// have been emptied or lost IPv6 records, and the reply must not be
-	// truncated. An NXDOMAIN is excluded even when its answer is empty: RFC 2308
-	// puts the negative SOA at a zone apex, and fabricating one owned by the
-	// qname would assert that a name that does not exist is a zone. Error
-	// replies and positive CNAME-only answers must not gain fabricated SOA data
-	// either.
-	if !hasSOA && !msg.Truncated && msg.Rcode == dns.RcodeSuccess &&
-		noUsableAnswer(msg.Answer) && (removed || originalAnswerLen == 0) {
-		authority = append(authority, MinimalSOA(qname, qclass))
-	}
-	msg.Ns = authority
+func Remove(msg *dns.Msg) (removed bool) {
+	msg.Answer, removed = filterRecords(msg.Answer)
+	msg.Ns, _ = filterRecords(msg.Ns)
 	msg.Extra, _ = filterRecords(msg.Extra)
 	return removed
-}
-
-// noUsableAnswer reports whether filtering left only CNAME/RRSIG records,
-// meaning the response is NODATA rather than a positive answer.
-func noUsableAnswer(records []dns.RR) bool {
-	for _, rr := range records {
-		switch rr.Header().Rrtype {
-		case dns.TypeCNAME, dns.TypeRRSIG:
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 // filterRecords removes IPv6 endpoints: AAAA records and SVCB/HTTPS
@@ -181,7 +152,9 @@ func withoutIPv6Hints(values []dns.SVCBKeyValue) []dns.SVCBKeyValue {
 	return out
 }
 
-// MinimalSOA returns the SOA Strip synthesizes for a NODATA reply.
+// MinimalSOA returns the SOA a caller synthesizes for a NODATA reply. Remove
+// does not call it: only the caller, which knows the question, can decide
+// whether a filtered reply is a NODATA the client should be told about.
 func MinimalSOA(qname string, qclass uint16) *dns.SOA {
 	name := dns.Fqdn(qname)
 	// The synthesized SOA answers in the client's class. QCLASS=ANY gets IN:

@@ -44,7 +44,7 @@ func hasRecordType(records []dns.RR, rrtype uint16) bool {
 	return false
 }
 
-func TestStripFiltersAllSectionsAndSynthesizesSOA(t *testing.T) {
+func TestRemoveFiltersAllSections(t *testing.T) {
 	// The CNAME survives because it is how the client learns the alias; the
 	// AAAA record beneath it is what the filter exists to remove. An AAAA in
 	// Authority is not a legitimate NODATA proof but it is an IPv6 endpoint
@@ -59,8 +59,8 @@ func TestStripFiltersAllSectionsAndSynthesizesSOA(t *testing.T) {
 		[]string{"ns.test.com. 60 IN AAAA 2001:db8::3"},
 	)
 
-	if modified := Strip(msg, "test.com.", dns.ClassINET); !modified {
-		t.Fatal("Strip reported no modification for a message full of AAAA records")
+	if removed := Remove(msg); !removed {
+		t.Fatal("Remove reported no modification for a message full of AAAA records")
 	}
 
 	for _, section := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
@@ -71,26 +71,22 @@ func TestStripFiltersAllSectionsAndSynthesizesSOA(t *testing.T) {
 	if len(msg.Answer) != 1 || msg.Answer[0].Header().Rrtype != dns.TypeCNAME {
 		t.Fatalf("answer = %v, want the CNAME preserved", msg.Answer)
 	}
-	if len(msg.Ns) != 1 || msg.Ns[0].Header().Rrtype != dns.TypeSOA {
-		t.Fatalf("authority = %v, want a synthesized SOA", msg.Ns)
-	}
-	soa, ok := msg.Ns[0].(*dns.SOA)
-	if !ok || soa.Minttl != 60 {
-		t.Fatalf("SOA = %#v, want minimum TTL 60", msg.Ns[0])
-	}
-	if soa.Hdr.Name != "test.com." {
-		t.Fatalf("SOA owner = %q, want test.com.", soa.Hdr.Name)
+	// Remove does nothing else. Whether the now-empty answer becomes NODATA is
+	// the caller's decision, because only the caller knows the question; the
+	// synthesis itself is pinned in internal/upstream.
+	if len(msg.Ns) != 0 {
+		t.Fatalf("authority = %v, want no synthesized SOA", msg.Ns)
 	}
 }
 
-func TestStripStripsANYAndSVCBHints(t *testing.T) {
+func TestRemoveStripsANYAndSVCBHints(t *testing.T) {
 	msg := buildMsg(t, dns.TypeANY, []string{
 		"test.com. 60 IN A 1.1.1.1",
 		"test.com. 60 IN AAAA 2001:db8::1",
 		"test.com. 60 IN HTTPS 1 . ipv4hint=1.1.1.1 ipv6hint=2001:db8::2",
 	}, nil, nil)
 
-	Strip(msg, "test.com.", dns.ClassANY)
+	Remove(msg)
 
 	sawHTTPS := false
 	for _, rr := range msg.Answer {
@@ -128,12 +124,12 @@ func TestStripStripsANYAndSVCBHints(t *testing.T) {
 	}
 }
 
-func TestStripHTTPSKeepsMandatoryConsistent(t *testing.T) {
+func TestRemoveHTTPSKeepsMandatoryConsistent(t *testing.T) {
 	msg := buildMsg(t, dns.TypeHTTPS, []string{
 		"test.com. 60 IN HTTPS 1 . mandatory=ipv6hint,ipv4hint ipv4hint=1.1.1.1 ipv6hint=2001:db8::2",
 	}, nil, nil)
 
-	Strip(msg, "test.com.", dns.ClassINET)
+	Remove(msg)
 
 	if len(msg.Answer) != 1 {
 		t.Fatalf("answer = %v, want the HTTPS record", msg.Answer)
@@ -173,7 +169,7 @@ func TestStripHTTPSKeepsMandatoryConsistent(t *testing.T) {
 	}
 }
 
-func TestStripDropsRRSIGForRemovedAAAA(t *testing.T) {
+func TestRemoveDropsRRSIGForRemovedAAAA(t *testing.T) {
 	msg := buildMsg(t, dns.TypeANY, []string{
 		"test.com. 60 IN A 1.1.1.1",
 		"test.com. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 12345 test.com. AAAA",
@@ -181,7 +177,7 @@ func TestStripDropsRRSIGForRemovedAAAA(t *testing.T) {
 		"test.com. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 12345 test.com. AAAA",
 	}, nil, nil)
 
-	Strip(msg, "test.com.", dns.ClassANY)
+	Remove(msg)
 
 	sawA, sawASig := false, false
 	for _, rr := range msg.Answer {
@@ -204,40 +200,42 @@ func TestStripDropsRRSIGForRemovedAAAA(t *testing.T) {
 	}
 }
 
-func TestStripSOAOnlyOnNegativeAnswers(t *testing.T) {
+func TestRemoveNeverSynthesizesSOA(t *testing.T) {
+	// Synthesis belongs to the caller, which alone knows the question. Whatever
+	// the rcode or the answer shape, Remove only removes: an empty NOERROR stays
+	// an empty NOERROR, and an upstream's own authority data is never joined by
+	// a fabricated record. The NODATA-synthesis table this test replaced now
+	// lives in internal/upstream (TestMarkedUpstreamEmptiedReplyStillCarriesSOA
+	// and its neighbours).
 	tests := []struct {
 		name    string
 		rcode   int
 		answers []string
-		wantSOA bool
 	}{
-		{"refused", dns.RcodeRefused, nil, false},
-		{"servfail", dns.RcodeServerFailure, nil, false},
-		{"empty NODATA", dns.RcodeSuccess, nil, true},
-		{"cname only", dns.RcodeSuccess, []string{"test.com. 60 IN CNAME edge.test.com."}, false},
+		{"refused", dns.RcodeRefused, nil},
+		{"servfail", dns.RcodeServerFailure, nil},
+		{"empty NOERROR", dns.RcodeSuccess, nil},
+		{"cname only", dns.RcodeSuccess, []string{"test.com. 60 IN CNAME edge.test.com."}},
 		{"cname plus stripped AAAA", dns.RcodeSuccess, []string{
 			"test.com. 60 IN CNAME edge.test.com.",
 			"edge.test.com. 60 IN AAAA 2001:db8::1",
-		}, true},
-		// An NXDOMAIN is not a NODATA result: RFC 2308 puts the negative SOA
-		// at a zone apex, and one owned by the qname would assert that a name
-		// which does not exist is a zone.
-		{"nxdomain", dns.RcodeNameError, nil, false},
+		}},
+		{"nxdomain", dns.RcodeNameError, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			msg := buildMsg(t, dns.TypeAAAA, tt.answers, nil, nil)
 			msg.Rcode = tt.rcode
-			Strip(msg, "test.com.", dns.ClassINET)
-			if got := hasRecordType(msg.Ns, dns.TypeSOA); got != tt.wantSOA {
-				t.Fatalf("SOA present = %v, want %v (rcode=%s answer=%v, authority=%v)",
-					got, tt.wantSOA, dns.RcodeToString[msg.Rcode], msg.Answer, msg.Ns)
+			Remove(msg)
+			if hasRecordType(msg.Ns, dns.TypeSOA) || len(msg.Ns) != 0 {
+				t.Fatalf("Remove added authority data: rcode=%s answer=%v authority=%v",
+					dns.RcodeToString[msg.Rcode], msg.Answer, msg.Ns)
 			}
 		})
 	}
 }
 
-func TestStripKeepsRRSIGOfUnmodifiedHTTPS(t *testing.T) {
+func TestRemoveKeepsRRSIGOfUnmodifiedHTTPS(t *testing.T) {
 	// Dropping the signature for a rewritten HTTPS RRset must not remove the
 	// signature of an untouched HTTPS RRset at another owner: that record is
 	// still valid and still needs its signature.
@@ -285,14 +283,14 @@ func TestStripKeepsRRSIGOfUnmodifiedHTTPS(t *testing.T) {
 	}
 }
 
-func TestStripLeavesIPv4OnlyAnswersAlone(t *testing.T) {
+func TestRemoveLeavesIPv4OnlyAnswersAlone(t *testing.T) {
 	msg := buildMsg(t, dns.TypeNS,
 		[]string{"test.com. 60 IN NS ns1.test.com."},
 		[]string{"test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 2 3 4 60"},
 		nil)
 
-	if modified := Strip(msg, "test.com.", dns.ClassINET); modified {
-		t.Fatal("Strip reported a modification for an IPv4-only answer")
+	if removed := Remove(msg); removed {
+		t.Fatal("Remove reported a modification for an IPv4-only answer")
 	}
 	if len(msg.Answer) != 1 || msg.Answer[0].Header().Rrtype != dns.TypeNS {
 		t.Fatalf("NS answer was rewritten: %v", msg.Answer)
@@ -306,7 +304,7 @@ func TestStripLeavesIPv4OnlyAnswersAlone(t *testing.T) {
 	}
 }
 
-func TestStripDoesNotCrossClasses(t *testing.T) {
+func TestRemoveDoesNotCrossClasses(t *testing.T) {
 	// An IN AAAA is removed; the CHAOS RRSIG covering a CHAOS AAAA RRset of the
 	// same owner must survive. Keying the rewrite on (owner, type) alone let an
 	// IN rewrite strip a CH signature, which then reached the client orphaned.
@@ -321,7 +319,7 @@ func TestStripDoesNotCrossClasses(t *testing.T) {
 			SignerName: "test.com.", Signature: "AAAA",
 		},
 	}
-	Strip(msg, "test.com.", dns.ClassINET)
+	Remove(msg)
 	var sigs int
 	for _, rr := range msg.Answer {
 		if _, ok := rr.(*dns.RRSIG); ok {
@@ -333,7 +331,7 @@ func TestStripDoesNotCrossClasses(t *testing.T) {
 	}
 }
 
-func TestStripMandatoryWithoutHint(t *testing.T) {
+func TestRemoveMandatoryWithoutHint(t *testing.T) {
 	// RFC 9460 forbids naming a key in mandatory that is absent, but an upstream
 	// can send it. The rewrite must produce a record that is valid either way:
 	// the stale mandatory entry is removed even when there is no ipv6hint value
@@ -346,7 +344,7 @@ func TestStripMandatoryWithoutHint(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg.Answer = []dns.RR{rr}
-	Strip(msg, "t.test.", dns.ClassINET)
+	Remove(msg)
 	https, ok := msg.Answer[0].(*dns.HTTPS)
 	if !ok {
 		t.Fatalf("the HTTPS record was removed: %v", msg.Answer)

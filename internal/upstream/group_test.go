@@ -3400,6 +3400,213 @@ func TestMarkedUpstreamEmptiedReplyStillCarriesSOA(t *testing.T) {
 	}
 }
 
+// The NODATA-synthesis table moved here with the synthesis itself. Remove only
+// removes; whether an emptied reply becomes NODATA is the group's decision,
+// made from the question the ipv6 package never sees.
+func TestMarkedUpstreamSOASynthesisOnlyForNegativeReplies(t *testing.T) {
+	tests := []struct {
+		name    string
+		qtype   uint16
+		rcode   int
+		trunc   bool
+		answers []string
+		wantSOA bool
+	}{
+		// An AAAA query never reaches a marked upstream, so the rows below ask
+		// other types — the shapes a marked reply can actually take.
+		{"refused", dns.TypeANY, dns.RcodeRefused, false, nil, false},
+		{"servfail", dns.TypeANY, dns.RcodeServerFailure, false, nil, false},
+		{"empty NODATA", dns.TypeANY, dns.RcodeSuccess, false, nil, true},
+		// Nothing was removed and nothing was empty, so there is nothing to
+		// state: the upstream's own chain crosses the group untouched.
+		{"cname only", dns.TypeTXT, dns.RcodeSuccess, false, []string{"t.test. 60 IN CNAME edge.test."}, false},
+		{"cname plus stripped AAAA", dns.TypeTXT, dns.RcodeSuccess, false, []string{
+			"t.test. 60 IN CNAME edge.test.",
+			"edge.test. 60 IN AAAA 2001:db8::1",
+		}, true},
+		// An ANY answer's CNAME is itself deliverable, so nothing was emptied.
+		{"cname answers an ANY query", dns.TypeANY, dns.RcodeSuccess, false, []string{
+			"t.test. 60 IN CNAME edge.test.",
+			"edge.test. 60 IN AAAA 2001:db8::1",
+		}, false},
+		// An NXDOMAIN is not a NODATA result: RFC 2308 puts the negative SOA
+		// at a zone apex, and one owned by the qname would assert that a name
+		// which does not exist is a zone.
+		{"nxdomain", dns.TypeANY, dns.RcodeNameError, false, nil, false},
+		// A truncated reply is incomplete, not a negative.
+		{"truncated", dns.TypeANY, dns.RcodeSuccess, true, nil, false},
+		{"truncated with a stripped AAAA", dns.TypeANY, dns.RcodeSuccess, true, []string{
+			"t.test. 60 IN AAAA 2001:db8::1",
+		}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				m.Rcode = tt.rcode
+				m.Truncated = tt.trunc
+				for _, text := range tt.answers {
+					rr, err := dns.NewRR(text)
+					if err != nil {
+						t.Errorf("parse %q: %v", text, err)
+						return
+					}
+					m.Answer = append(m.Answer, rr)
+				}
+				w.WriteMsg(m)
+			})
+			g := NewGroupWith([]Member{{Addr: addr, DropIPv6: true}}, time.Second)
+			req := new(dns.Msg)
+			req.SetQuestion("t.test.", tt.qtype)
+
+			resp, err := g.Query(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			got := false
+			for _, rr := range resp.Ns {
+				if soa, ok := rr.(*dns.SOA); ok {
+					got = true
+					if soa.Hdr.Name != "t.test." {
+						t.Fatalf("SOA owner = %q, want the queried name", soa.Hdr.Name)
+					}
+				}
+			}
+			if got != tt.wantSOA {
+				t.Fatalf("SOA present = %v, want %v (rcode=%s answer=%v authority=%v)",
+					got, tt.wantSOA, dns.RcodeToString[resp.Rcode], resp.Answer, resp.Ns)
+			}
+		})
+	}
+}
+
+// A reply that keeps records after the removal is untouched: the synthesis must
+// not fire beside a surviving answer, and the upstream's own authority data must
+// not be joined by a fabricated SOA.
+func TestMarkedUpstreamReplyWithRecordsLeftIsUntouched(t *testing.T) {
+	addr := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for _, text := range []string{
+			"t.test. 60 IN A 1.1.1.1",
+			"t.test. 60 IN AAAA 2001:db8::1",
+		} {
+			rr, err := dns.NewRR(text)
+			if err != nil {
+				t.Errorf("parse %q: %v", text, err)
+				return
+			}
+			m.Answer = append(m.Answer, rr)
+		}
+		soa, _ := dns.NewRR("t.test. 60 IN SOA ns.test. hostmaster.test. 1 2 3 4 60")
+		m.Ns = append(m.Ns, soa)
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{{Addr: addr, DropIPv6: true}}, time.Second)
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeANY)
+
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeA {
+		t.Fatalf("answer = %v, want only the A record", resp.Answer)
+	}
+	if len(resp.Ns) != 1 {
+		t.Fatalf("authority = %v, want only the upstream's SOA", resp.Ns)
+	}
+	soa, ok := resp.Ns[0].(*dns.SOA)
+	if !ok || soa.Ns != "ns.test." {
+		t.Fatalf("authority = %v, want the upstream's SOA, not a synthesized one", resp.Ns[0])
+	}
+}
+
+func TestMarkedUpstreamJunkReplyCannotCancelARealPeer(t *testing.T) {
+	// A marked upstream answering with an AAAA at an owner the question never
+	// reaches is junk the sanitizer drops. Before the fix it was filtered into a
+	// fabricated NODATA, which opened the grace window and cancelled the peer.
+	marked := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		aaaa, _ := dns.NewRR("evil.example. 60 IN AAAA 2001:db8::1")
+		m.Answer = append(m.Answer, aaaa)
+		w.WriteMsg(m)
+	})
+	// The peer answers NXDOMAIN with its own SOA after the grace window would
+	// have closed. The client must see that NXDOMAIN, not a fabricated NOERROR
+	// NODATA owned by the qname.
+	peer := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(50 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = dns.RcodeNameError
+		soa, _ := dns.NewRR("test. 60 IN SOA ns.test. hostmaster.test. 1 2 3 4 60")
+		m.Ns = append(m.Ns, soa)
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{{Addr: marked, DropIPv6: true}, {Addr: peer}}, 2*time.Second)
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeANY)
+
+	resp, err := g.Query(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if resp.Rcode != dns.RcodeNameError {
+		t.Fatalf("rcode = %s, want NXDOMAIN: junk must not become a NODATA that cancels the peer",
+			dns.RcodeToString[resp.Rcode])
+	}
+	// The junk AAAA must not have reached the client either.
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype == dns.TypeAAAA {
+			t.Fatalf("the marked upstream's junk AAAA reached the client: %v", rr)
+		}
+	}
+}
+
+func TestMarkedUpstreamStrayAaaaForAnotherTypeIsNotNodata(t *testing.T) {
+	// A TXT query answered with an AAAA at the qname: the sanitizer would drop
+	// it, so removing it must not manufacture a NODATA.
+	marked := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		aaaa, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
+		m.Answer = append(m.Answer, aaaa)
+		w.WriteMsg(m)
+	})
+	// The peer's real TXT arrives at 1.5s, after the 1s negative grace a
+	// fabricated NODATA would have opened. A peer inside the grace would win
+	// under both the broken and fixed code, so it could not catch this defect.
+	peer := fakeUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(1500 * time.Millisecond)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		txt, _ := dns.NewRR(`t.test. 60 IN TXT "real"`)
+		m.Answer = append(m.Answer, txt)
+		w.WriteMsg(m)
+	})
+	g := NewGroupWith([]Member{{Addr: marked, DropIPv6: true}, {Addr: peer}}, 3*time.Second)
+	req := new(dns.Msg)
+	req.SetQuestion("t.test.", dns.TypeTXT)
+
+	start := time.Now()
+	resp, err := g.Query(context.Background(), req)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("after %v answer = %v, want the peer's TXT: a stray AAAA must not become a NODATA",
+			elapsed.Round(time.Millisecond), resp.Answer)
+	}
+	txt, ok := resp.Answer[0].(*dns.TXT)
+	if !ok || len(txt.Txt) == 0 || txt.Txt[0] != "real" {
+		t.Fatalf("answer = %v, want the peer's TXT \"real\"", resp.Answer)
+	}
+}
+
 // hintPresent reports whether rr is a SVCB/HTTPS record that still names an
 // IPv6 hint, directly or through mandatory.
 func hintPresent(rr dns.RR) bool {

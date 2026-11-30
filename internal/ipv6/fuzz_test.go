@@ -26,7 +26,7 @@ func carriesIPv6Hint(values []dns.SVCBKeyValue) bool {
 }
 
 // subsequenceOf reports whether every record in after appears in before in the
-// same relative order. It is the order-preservation property: Strip may remove
+// same relative order. It is the order-preservation property: Remove may discard
 // records and rewrite values, but it must not reorder or alter what it keeps.
 //
 // Records are matched by identity (owner, type, class), not by pointer or value:
@@ -64,7 +64,7 @@ func subsequenceOf(before, after []dns.RR) bool {
 	return true
 }
 
-// FuzzStripLeavesNoIPv6Endpoint covers what the hand-written tests cannot: the
+// FuzzRemoveLeavesNoIPv6Endpoint covers what the hand-written tests cannot: the
 // shapes nobody thought of. Three properties must hold for every reply:
 //
 //  1. No IPv6 endpoint survives in any section — no AAAA record, and no
@@ -74,7 +74,7 @@ func subsequenceOf(before, after []dns.RR) bool {
 //  3. The filter is idempotent: a second pass over its own output changes
 //     nothing. Callers run it once per reply, but a filter that keeps rewriting
 //     is a filter whose rule is not a fixed point.
-func FuzzStripLeavesNoIPv6Endpoint(f *testing.F) {
+func FuzzRemoveLeavesNoIPv6Endpoint(f *testing.F) {
 	seeds := [][]string{
 		{"t.test. 60 IN AAAA 2001:db8::1"},
 		{"t.test. 60 IN A 1.1.1.1", "t.test. 60 IN AAAA 2001:db8::1"},
@@ -110,7 +110,7 @@ func FuzzStripLeavesNoIPv6Endpoint(f *testing.F) {
 		}
 		before := build()
 		msg := build()
-		Strip(msg, "t.test.", qclass)
+		Remove(msg)
 
 		// 1. No IPv6 endpoint survives, in any section.
 		for _, section := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
@@ -132,9 +132,9 @@ func FuzzStripLeavesNoIPv6Endpoint(f *testing.F) {
 		}
 		// 3. Idempotent: a second pass changes nothing.
 		again := build()
-		Strip(again, "t.test.", qclass)
+		Remove(again)
 		twice := again.Copy()
-		Strip(twice, "t.test.", qclass)
+		Remove(twice)
 		if len(twice.Answer) != len(again.Answer) || len(twice.Ns) != len(again.Ns) {
 			t.Fatalf("not idempotent: %d/%d then %d/%d", len(again.Answer), len(again.Ns), len(twice.Answer), len(twice.Ns))
 		}

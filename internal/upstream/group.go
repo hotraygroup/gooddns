@@ -178,8 +178,14 @@ func (g *Group) QueryWith(ctx context.Context, msg *dns.Msg, decisive func(*dns.
 			// is exempt: an A answer holds no IPv6 endpoints, and rewriting an
 			// empty one would turn the server's own NOERROR into a fabricated
 			// negative.
+			//
+			// filterMarkedReply states the emptied reply as NODATA only when the
+			// client could have used what was removed. Synthesizing unconditionally
+			// would promote junk — an AAAA the question never asked for, at an
+			// owner its chain never reaches — into a negative that opens the grace
+			// window and cancels a peer holding the real answer.
 			if e == nil && member.DropIPv6 && !questionIsA(msg) {
-				ipv6.Strip(r, questionName(msg), questionClass(msg))
+				r = filterMarkedReply(r, msg)
 			}
 		}(member)
 	}
@@ -907,6 +913,64 @@ func (g *Group) tcpQuery(ctx context.Context, msg *dns.Msg, addr string, prior e
 		return nil, e
 	}
 	return r, nil
+}
+
+// filterMarkedReply removes IPv6 endpoints from a marked upstream's reply and
+// states the result as NODATA only when the removal emptied an answer the
+// client could actually have used.
+//
+// The synthesis is deliberately conditional. A reply whose only records are
+// ones the sanitizer would drop anyway — an AAAA at an owner the question never
+// reaches, or of a type the question did not ask for — is junk, not a NODATA.
+// Labelling it NODATA would let it open the negative-grace window and cancel a
+// peer holding a real answer, which is the failure this whole feature exists to
+// prevent. classify is the single authority on that distinction; deriving the
+// rule a second time here is how the two drift apart.
+//
+// The condition has to gate the emptying as well as the SOA: an empty NOERROR is
+// NODATA to the race whether or not it carries an authority record, so removing
+// a junk reply's records is itself the promotion. Garbage is therefore left for
+// the server's sanitizer, which drops those records and ranks the reply as junk,
+// exactly as it did before this filter moved ahead of it.
+func filterMarkedReply(reply, request *dns.Msg) *dns.Msg {
+	if reply == nil {
+		return nil
+	}
+	// Capture what the reply was before the removal: only an answer the client
+	// could have used can become a NODATA the client should be told about.
+	before := classify(reply, request)
+	wasEmpty := len(reply.Answer) == 0
+	if before == kindGarbage {
+		return reply
+	}
+	removed := ipv6.Remove(reply)
+	// A reply that kept its records is untouched; so is one the filter did not
+	// change and that was not already a negative.
+	if !removed && !wasEmpty {
+		return reply
+	}
+	// What remains decides: an empty answer or a CNAME chain is NODATA, while a
+	// surviving record, an NXDOMAIN, a truncated reply or an error is not.
+	if classify(reply, request) != kindNODATA {
+		return reply
+	}
+	if hasSOA(reply) {
+		return reply
+	}
+	reply.Ns = append(reply.Ns, ipv6.MinimalSOA(questionName(request), questionClass(request)))
+	return reply
+}
+
+// hasSOA reports whether the authority section already holds an SOA, in which
+// case a filtered NODATA carries the upstream's own negative proof and needs
+// no fabricated replacement.
+func hasSOA(msg *dns.Msg) bool {
+	for _, rr := range msg.Ns {
+		if rr.Header().Rrtype == dns.TypeSOA {
+			return true
+		}
+	}
+	return false
 }
 
 // questionIsAAAA reports whether msg asks for an IN AAAA. The class is part of
