@@ -87,11 +87,38 @@ func fakeGroupHandler(t *testing.T, respond func(*dns.Msg) *dns.Msg) (*upstream.
 	return upstream.NewGroup([]string{addr}, time.Second), &requests
 }
 
-func testServer(t *testing.T, cn, foreign *upstream.Group, dropIPv6 bool) *Server {
+func testServer(t *testing.T, cn, foreign *upstream.Group) *Server {
 	t.Helper()
 	china := chinaSet(t)
-	return New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute, DropIPv6: dropIPv6}, cn, foreign,
+	return New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute}, cn, foreign,
 		func() *chnroute.Set { return china }, cache.New(32, time.Minute), nftset.NewWriter(nil, nil))
+}
+
+// withDrop rebuilds a fake group with every member marked as not providing IPv6
+// endpoints. This is what the old dropIPv6=true argument to testServer meant:
+// the policy is per upstream now, so the setup has to mark the group rather
+// than turn a server option on.
+func withDrop(t *testing.T, g *upstream.Group) *upstream.Group {
+	t.Helper()
+	members := make([]upstream.Member, 0, len(g.Addrs()))
+	for _, addr := range g.Addrs() {
+		members = append(members, upstream.Member{Addr: addr, DropIPv6: true})
+	}
+	return upstream.NewGroupWith(members, time.Second)
+}
+
+// groupAddr reports the single address a fake group dials, so a test can build
+// a group with per-member policy against the same fake upstream.
+func groupAddr(t *testing.T, g *upstream.Group) string {
+	t.Helper()
+	if g == nil {
+		t.Fatal("nil group")
+	}
+	addrs := g.Addrs()
+	if len(addrs) != 1 {
+		t.Fatalf("fake group has %d addresses, want 1", len(addrs))
+	}
+	return addrs[0]
 }
 
 func request(qtype uint16) *dns.Msg {
@@ -114,7 +141,7 @@ func TestHandleSelectsChinaAndForeign(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cn, _ := fakeGroup(t, "test.com. 60 IN A "+tt.cnIP)
 			foreign, _ := fakeGroup(t, "test.com. 60 IN A "+tt.foreignIP)
-			resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeA))
+			resp := testServer(t, cn, foreign).Handle(request(dns.TypeA))
 			if len(resp.Answer) != 1 {
 				t.Fatalf("answer count = %d, want 1: %v", len(resp.Answer), resp)
 			}
@@ -129,7 +156,7 @@ func TestHandleSelectsChinaAndForeign(t *testing.T) {
 func TestHandleUsesSuccessfulGroupWhenOtherFails(t *testing.T) {
 	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
 	dead := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
-	resp := testServer(t, dead, foreign, false).Handle(request(dns.TypeA))
+	resp := testServer(t, dead, foreign).Handle(request(dns.TypeA))
 	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 || resp.Answer[0].(*dns.A).A.String() != "8.8.8.8" {
 		t.Fatalf("response = %v, want successful foreign answer", resp)
 	}
@@ -137,7 +164,7 @@ func TestHandleUsesSuccessfulGroupWhenOtherFails(t *testing.T) {
 
 func TestHandleSERVFAILWhenBothFail(t *testing.T) {
 	dead := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
-	resp := testServer(t, dead, dead, false).Handle(request(dns.TypeA))
+	resp := testServer(t, dead, dead).Handle(request(dns.TypeA))
 	if resp.Rcode != dns.RcodeServerFailure {
 		t.Fatalf("Rcode = %s, want SERVFAIL", dns.RcodeToString[resp.Rcode])
 	}
@@ -149,7 +176,7 @@ func TestHandleCachesAnswerAndSkipsFurtherUpstreamQueries(t *testing.T) {
 	// TestAllChinaAnswerDoesNotWaitForForeignGroup).
 	cn, cnRequests := fakeGroup(t, "test.com. 60 IN A 1.1.1.1", "test.com. 60 IN A 8.8.8.8")
 	foreign, foreignRequests := fakeGroup(t, "test.com. 60 IN A 9.9.9.9")
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	first := s.Handle(request(dns.TypeA))
 	second := s.Handle(request(dns.TypeA))
 	if len(first.Answer) != 1 || len(second.Answer) != 1 || s.cacheLen() != 1 {
@@ -167,7 +194,7 @@ func TestHandleCachesAnswerAndSkipsFurtherUpstreamQueries(t *testing.T) {
 func TestHandleCapsClientFacingTTLAtCacheMaxTTL(t *testing.T) {
 	cn, _ := fakeGroup(t, "test.com. 300 IN A 1.1.1.1")
 	foreign, _ := fakeGroup(t, "test.com. 300 IN A 8.8.8.8")
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 60 * time.Second
 
 	for _, resp := range []*dns.Msg{s.Handle(request(dns.TypeA)), s.Handle(request(dns.TypeA))} {
@@ -186,7 +213,7 @@ func TestHandleCapsClientFacingTTLAtCacheMaxTTL(t *testing.T) {
 func TestHandleNeverRaisesShortTTL(t *testing.T) {
 	cn, _ := fakeGroup(t, "test.com. 30 IN A 1.1.1.1")
 	foreign, _ := fakeGroup(t, "test.com. 30 IN A 8.8.8.8")
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 60 * time.Second
 
 	a := s.Handle(request(dns.TypeA)).Answer[0].(*dns.A)
@@ -200,7 +227,7 @@ func TestHandleNeverRaisesShortTTL(t *testing.T) {
 func TestHandleDoesNotZeroTTLWhenCacheDisabled(t *testing.T) {
 	cn, _ := fakeGroup(t, "test.com. 300 IN A 1.1.1.1")
 	foreign, _ := fakeGroup(t, "test.com. 300 IN A 8.8.8.8")
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 0
 
 	a := s.Handle(request(dns.TypeA)).Answer[0].(*dns.A)
@@ -216,7 +243,7 @@ func TestHandleDoesNotZeroTTLWhenCacheDisabled(t *testing.T) {
 func TestHandleSubSecondCapDoesNotZeroTTL(t *testing.T) {
 	cn, _ := fakeGroup(t, "test.com. 300 IN A 1.1.1.1")
 	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 500 * time.Millisecond
 
 	a := s.Handle(request(dns.TypeA)).Answer[0].(*dns.A)
@@ -243,7 +270,7 @@ func TestHandleCapsTTLWithoutTouchingRRSIGOrigTTL(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 60 * time.Second
 
 	resp := s.Handle(request(dns.TypeA))
@@ -282,7 +309,7 @@ func TestHandleCapsSOAMinimumForNegativeCaching(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 60 * time.Second
 
 	resp := s.Handle(request(dns.TypeA))
@@ -312,7 +339,7 @@ func TestHandleCapsAuthorityTTLToo(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 60 * time.Second
 
 	resp := s.Handle(request(dns.TypeA))
@@ -324,7 +351,10 @@ func TestHandleCapsAuthorityTTLToo(t *testing.T) {
 	}
 }
 
-func TestHandlePassesThroughAAAAAndDropIPv6PreservesCNAME(t *testing.T) {
+// AAAA answers pass through untouched when no upstream is marked. This is the
+// only test pinning the unmarked passthrough path now that the server no longer
+// has a global switch to compare against.
+func TestHandlePassesThroughAAAAUnchanged(t *testing.T) {
 	answer := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
@@ -337,20 +367,50 @@ func TestHandlePassesThroughAAAAAndDropIPv6PreservesCNAME(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, answer)
 	foreign, _ := fakeGroupHandler(t, answer)
-	passthrough := testServer(t, cn, foreign, false).Handle(request(dns.TypeAAAA))
+	passthrough := testServer(t, cn, foreign).Handle(request(dns.TypeAAAA))
 	if len(passthrough.Answer) != 2 || passthrough.Answer[1].Header().Rrtype != dns.TypeAAAA {
 		t.Fatalf("passthrough answer = %v, want CNAME and AAAA", passthrough.Answer)
 	}
-	dropped := testServer(t, cn, foreign, true).Handle(request(dns.TypeAAAA))
-	if len(dropped.Answer) != 1 || dropped.Answer[0].Header().Rrtype != dns.TypeCNAME {
-		t.Fatalf("drop-ipv6 answer = %v, want CNAME only", dropped.Answer)
+}
+
+// When every upstream declines IPv6, an AAAA query is answered from the
+// configuration itself: NOERROR with no Answer and one synthesized SOA owned by
+// the queried name. Nothing may be sent upstream.
+func TestMarkedUpstreamAnswersNODATAForAAAA(t *testing.T) {
+	answer := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		cname, _ := dns.NewRR("test.com. 60 IN CNAME edge.test.com.")
+		aaaa, _ := dns.NewRR("edge.test.com. 60 IN AAAA 2001:db8::1")
+		soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hostmaster.test.com. 1 3600 600 86400 60")
+		msg.Answer = []dns.RR{cname, aaaa}
+		msg.Ns = []dns.RR{soa}
+		return msg
 	}
-	if len(dropped.Ns) != 1 || dropped.Ns[0].Header().Rrtype != dns.TypeSOA {
-		t.Fatalf("drop-ipv6 authority = %v, want SOA preserved", dropped.Ns)
+	cn, cnHits := fakeGroupHandler(t, answer)
+	foreign, foreignHits := fakeGroupHandler(t, answer)
+	resp := testServer(t, withDrop(t, cn), withDrop(t, foreign)).Handle(request(dns.TypeAAAA))
+
+	if resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
+	}
+	if len(resp.Answer) != 0 {
+		t.Fatalf("answer = %v, want none", resp.Answer)
+	}
+	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
+		t.Fatalf("authority = %v, want one synthesized SOA", resp.Ns)
+	}
+	if got := resp.Ns[0].Header().Name; got != "test.com." {
+		t.Fatalf("SOA owner = %q, want the queried name", got)
+	}
+	if cnHits.Load() != 0 || foreignHits.Load() != 0 {
+		t.Fatalf("a skipped group queried its upstream (cn=%d, foreign=%d)", cnHits.Load(), foreignHits.Load())
 	}
 }
 
-func TestDropIPv6FiltersAllSectionsAndSynthesizesSOA(t *testing.T) {
+// The same all-marked answer carries a SOA the client can negative-cache: the
+// synthesized record keeps the minimum TTL the filter has always used.
+func TestMarkedUpstreamAnswersNODATAWithSynthesizedSOA(t *testing.T) {
 	answer := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
@@ -365,17 +425,13 @@ func TestDropIPv6FiltersAllSectionsAndSynthesizesSOA(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, answer)
 	foreign, _ := fakeGroupHandler(t, answer)
-	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeAAAA))
+	resp := testServer(t, withDrop(t, cn), withDrop(t, foreign)).Handle(request(dns.TypeAAAA))
 
-	for _, section := range [][]dns.RR{resp.Answer, resp.Ns, resp.Extra} {
-		for _, rr := range section {
-			if rr.Header().Rrtype == dns.TypeAAAA {
-				t.Fatalf("AAAA record survived drop-ipv6: %v", rr)
-			}
-		}
-	}
-	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeCNAME {
-		t.Fatalf("answer = %v, want the CNAME preserved", resp.Answer)
+	// The per-section AAAA loop this test used to run is vacuous now: no reply
+	// is fetched at all, so there is nothing to strip. internal/ipv6's own tests
+	// cover section coverage.
+	if len(resp.Answer) != 0 {
+		t.Fatalf("answer = %v, want none", resp.Answer)
 	}
 	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
 		t.Fatalf("authority = %v, want a synthesized SOA", resp.Ns)
@@ -426,7 +482,7 @@ func TestBuildResponseAlwaysHasEDNSAndHonorsPackedLimit(t *testing.T) {
 }
 
 func TestHandleRejectsInvalidQuestion(t *testing.T) {
-	s := testServer(t, nil, nil, false)
+	s := testServer(t, nil, nil)
 	if got := s.Handle(new(dns.Msg)); got.Rcode != dns.RcodeFormatError {
 		t.Fatalf("Rcode = %s, want FORMERR", dns.RcodeToString[got.Rcode])
 	}
@@ -537,7 +593,7 @@ func TestUpstreamOPTIsRewrittenToLocalBufferSize(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	req := request(dns.TypeA)
 	req.SetEdns0(65535, true)
@@ -559,7 +615,7 @@ func TestUpstreamOPTIsRewrittenToLocalBufferSize(t *testing.T) {
 func TestHandleRejectsMultipleOPTRecords(t *testing.T) {
 	cn, cnRequests := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
 	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	req := request(dns.TypeA)
 	optUE := new(dns.OPT)
@@ -606,7 +662,7 @@ func TestHandleCachesNegativeAnswer(t *testing.T) {
 	}
 	cn, cnRequests := fakeGroupHandler(t, handler)
 	foreign, foreignRequests := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	first := s.Handle(request(dns.TypeA))
 	second := s.Handle(request(dns.TypeA))
@@ -638,7 +694,7 @@ func TestCachedNegativeAnswerAgesTTL(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 60 * time.Second
 
 	first := s.Handle(request(dns.TypeA))
@@ -663,7 +719,7 @@ func TestTruncatedNegativeAnswerNotCached(t *testing.T) {
 	}
 	cn, cnRequests := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	s.Handle(request(dns.TypeA))
 	s.Handle(request(dns.TypeA))
@@ -770,7 +826,7 @@ func TestUpstreamOPTKeepsDOBit(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	req := request(dns.TypeA)
 	req.SetEdns0(1232, true)
@@ -796,7 +852,7 @@ func TestUpstreamOPTNotAddedWhenAbsent(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	req := request(dns.TypeA) // no SetEdns0
 	s.Handle(req)
@@ -884,7 +940,7 @@ func TestHandleNonAPrefersUsableAnswerOverCNFailure(t *testing.T) {
 				return msg
 			})
 			foreign, _ := fakeGroup(t, "test.com. 60 IN AAAA 2001:db8::1")
-			resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeAAAA))
+			resp := testServer(t, cn, foreign).Handle(request(dns.TypeAAAA))
 			if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
 				t.Fatalf("response = %v, want foreign AAAA answer", resp)
 			}
@@ -908,7 +964,7 @@ func TestHandleDoesNotShareCacheAcrossClasses(t *testing.T) {
 		return msg
 	})
 	foreign, _ := fakeGroup(t, "test.com. 60 IN A 9.9.9.9")
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	chaos := request(dns.TypeA)
 	chaos.Question[0].Qclass = dns.ClassCHAOS
@@ -955,7 +1011,7 @@ func TestHandleDropsUnrelatedARecordsBeforeSelection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cn, _ := fakeGroup(t, tc.answers...)
 			foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
-			resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeA))
+			resp := testServer(t, cn, foreign).Handle(request(dns.TypeA))
 			if len(resp.Answer) != 1 {
 				t.Fatalf("answer = %v, want one A record", resp.Answer)
 			}
@@ -981,7 +1037,7 @@ func TestHandlePreservesUpstreamTruncationAndSkipsCache(t *testing.T) {
 	}
 	cn, cnRequests := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	first := s.Handle(request(dns.TypeA))
 	afterFirst := cnRequests.Load()
@@ -998,7 +1054,7 @@ func TestHandlePreservesUpstreamTruncationAndSkipsCache(t *testing.T) {
 }
 
 func TestHandleRejectsNonQueryMessages(t *testing.T) {
-	s := testServer(t, nil, nil, false)
+	s := testServer(t, nil, nil)
 	response := request(dns.TypeA)
 	response.Response = true
 	if got := s.Handle(response); got.Rcode != dns.RcodeFormatError {
@@ -1055,7 +1111,7 @@ func TestHandleKeepsCNAMEChainWhenSanitizingA(t *testing.T) {
 		"test.com. 60 IN CNAME edge.test.com.",
 		"edge.test.com. 60 IN A 1.1.1.1")
 	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
-	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeA))
+	resp := testServer(t, cn, foreign).Handle(request(dns.TypeA))
 	if len(resp.Answer) != 2 {
 		t.Fatalf("answer = %v, want CNAME and A", resp.Answer)
 	}
@@ -1089,7 +1145,9 @@ func TestBuildResponseRespectsLimitWithoutAnswers(t *testing.T) {
 	}
 }
 
-func TestDropIPv6LeavesIPv4OnlyAnswersAlone(t *testing.T) {
+// A marked upstream must leave types that carry no IPv6 endpoints alone. The NS
+// answer and its SOA cross the group boundary untouched.
+func TestMarkedUpstreamLeavesIPv4OnlyAnswersAlone(t *testing.T) {
 	handler := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
@@ -1101,12 +1159,12 @@ func TestDropIPv6LeavesIPv4OnlyAnswersAlone(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeNS))
+	resp := testServer(t, withDrop(t, cn), withDrop(t, foreign)).Handle(request(dns.TypeNS))
 	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeNS {
 		t.Fatalf("NS answer was rewritten: %v", resp.Answer)
 	}
 	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
-		t.Fatalf("authority was rewritten by drop-ipv6: %v", resp.Ns)
+		t.Fatalf("authority was rewritten by the marked upstream: %v", resp.Ns)
 	}
 	soa, ok := resp.Ns[0].(*dns.SOA)
 	if !ok || soa.Ns != "ns.test.com." {
@@ -1114,7 +1172,10 @@ func TestDropIPv6LeavesIPv4OnlyAnswersAlone(t *testing.T) {
 	}
 }
 
-func TestDropIPv6StripsANYAndSVCBHints(t *testing.T) {
+// A marked upstream's ANY answer is stripped inside the group, so the reply that
+// reaches the client carries neither AAAA nor ipv6hint — and, because the A
+// survives, no synthesized NODATA SOA.
+func TestMarkedUpstreamStripsANYAndSVCBHints(t *testing.T) {
 	handler := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
@@ -1133,12 +1194,12 @@ func TestDropIPv6StripsANYAndSVCBHints(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeANY))
+	resp := testServer(t, withDrop(t, cn), withDrop(t, foreign)).Handle(request(dns.TypeANY))
 
 	sawHTTPS := false
 	for _, rr := range resp.Answer {
 		if rr.Header().Rrtype == dns.TypeAAAA {
-			t.Fatalf("AAAA survived drop-ipv6 on ANY: %v", rr)
+			t.Fatalf("AAAA survived the marked upstream's filter: %v", rr)
 		}
 		https, ok := rr.(*dns.HTTPS)
 		if !ok {
@@ -1148,7 +1209,7 @@ func TestDropIPv6StripsANYAndSVCBHints(t *testing.T) {
 		sawIPv4 := false
 		for _, kv := range https.Value {
 			if kv.Key() == dns.SVCB_IPV6HINT {
-				t.Fatalf("ipv6hint survived drop-ipv6: %v", rr)
+				t.Fatalf("ipv6hint survived the marked upstream's filter: %v", rr)
 			}
 			if kv.Key() == dns.SVCB_IPV4HINT {
 				sawIPv4 = true
@@ -1168,7 +1229,7 @@ func TestDropIPv6StripsANYAndSVCBHints(t *testing.T) {
 	}
 }
 
-func TestDropIPv6HTTPSKeepsMandatoryConsistent(t *testing.T) {
+func TestMarkedUpstreamHTTPSKeepsMandatoryConsistent(t *testing.T) {
 	handler := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
@@ -1181,7 +1242,7 @@ func TestDropIPv6HTTPSKeepsMandatoryConsistent(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeHTTPS))
+	resp := testServer(t, withDrop(t, cn), withDrop(t, foreign)).Handle(request(dns.TypeHTTPS))
 	if len(resp.Answer) != 1 {
 		t.Fatalf("answer = %v, want the HTTPS record", resp.Answer)
 	}
@@ -1220,7 +1281,7 @@ func TestDropIPv6HTTPSKeepsMandatoryConsistent(t *testing.T) {
 	}
 }
 
-func TestDropIPv6DropsRRSIGForRemovedAAAA(t *testing.T) {
+func TestMarkedUpstreamDropsRRSIGForRemovedAAAA(t *testing.T) {
 	handler := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
@@ -1240,7 +1301,7 @@ func TestDropIPv6DropsRRSIGForRemovedAAAA(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeANY))
+	resp := testServer(t, withDrop(t, cn), withDrop(t, foreign)).Handle(request(dns.TypeANY))
 	sawA, sawASig := false, false
 	for _, rr := range resp.Answer {
 		switch record := rr.(type) {
@@ -1262,59 +1323,49 @@ func TestDropIPv6DropsRRSIGForRemovedAAAA(t *testing.T) {
 	}
 }
 
-func TestDropIPv6SOAOnlyOnNegativeAnswers(t *testing.T) {
-	tests := []struct {
-		name    string
-		rcode   int
-		answers []string
-		wantSOA bool
-	}{
-		{"refused", dns.RcodeRefused, nil, false},
-		{"servfail", dns.RcodeServerFailure, nil, false},
-		{"empty NODATA", dns.RcodeSuccess, nil, true},
-		{"cname only", dns.RcodeSuccess, []string{"test.com. 60 IN CNAME edge.test.com."}, false},
-		{"cname plus stripped AAAA", dns.RcodeSuccess, []string{
-			"test.com. 60 IN CNAME edge.test.com.",
-			"edge.test.com. 60 IN AAAA 2001:db8::1",
-		}, true},
-		// An NXDOMAIN is not a NODATA result: RFC 2308 puts the negative SOA
-		// at a zone apex, and one owned by the qname would assert that a name
-		// which does not exist is a zone.
-		{"nxdomain", dns.RcodeNameError, nil, false},
+// A group with no eligible upstream beside one that refuses still yields NOERROR
+// + SOA, not SERVFAIL: the marked side is documented as "no IPv6 source here",
+// and the refusal is not a statement about the name, so the synthesis must fire.
+//
+// This test used to carry a table of upstream rcodes and assert which ones got a
+// synthesized SOA. With an all-marked pair the upstream is never asked on the
+// AAAA path, so every row became the same NODATA-with-SOA and the table stopped
+// distinguishing anything. Which rcodes a *reply* earns an SOA for is
+// internal/ipv6's Strip contract (TestStripSOAOnlyOnNegativeAnswers, exercised
+// directly on the filter). What is server-level, and what this pins, is the
+// eligible-side error: here the REFUSED reply is a protocol failure, so the
+// NODATA must come from the group that *was* skipped.
+func TestMarkedUpstreamSOAForRefusedUpstream(t *testing.T) {
+	refused := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeRefused
+		return msg
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			handler := func(req *dns.Msg) *dns.Msg {
-				msg := new(dns.Msg)
-				msg.SetReply(req)
-				msg.Rcode = tt.rcode
-				for _, text := range tt.answers {
-					rr, err := dns.NewRR(text)
-					if err != nil {
-						t.Fatalf("parse %q: %v", text, err)
-					}
-					msg.Answer = append(msg.Answer, rr)
-				}
-				return msg
-			}
-			cn, _ := fakeGroupHandler(t, handler)
-			foreign, _ := fakeGroupHandler(t, handler)
-			resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeAAAA))
-			hasSOA := false
-			for _, rr := range resp.Ns {
-				if rr.Header().Rrtype == dns.TypeSOA {
-					hasSOA = true
-				}
-			}
-			if hasSOA != tt.wantSOA {
-				t.Fatalf("SOA present = %v, want %v (rcode=%s answer=%v, authority=%v)",
-					hasSOA, tt.wantSOA, dns.RcodeToString[resp.Rcode], resp.Answer, resp.Ns)
-			}
-		})
+	plain, _ := fakeGroupHandler(t, refused)
+	marked, _ := fakeGroupHandler(t, refused)
+	resp := testServer(t, withDrop(t, marked), plain).Handle(request(dns.TypeAAAA))
+	if resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
+	}
+	if len(resp.Answer) != 0 {
+		t.Fatalf("answer = %v, want none: a refusal is not data", resp.Answer)
+	}
+	var soa *dns.SOA
+	for _, rr := range resp.Ns {
+		if record, ok := rr.(*dns.SOA); ok {
+			soa = record
+		}
+	}
+	if soa == nil {
+		t.Fatalf("authority = %v, want a synthesized SOA", resp.Ns)
+	}
+	if soa.Hdr.Name != "test.com." {
+		t.Fatalf("SOA owner = %q, want the queried name", soa.Hdr.Name)
 	}
 }
 
-func TestDropIPv6RewritesHintlessMandatoryConsistently(t *testing.T) {
+func TestMarkedUpstreamRewritesHintlessMandatoryConsistently(t *testing.T) {
 	handler := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
@@ -1333,7 +1384,7 @@ func TestDropIPv6RewritesHintlessMandatoryConsistently(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, true).Handle(request(dns.TypeANY))
+	resp := testServer(t, withDrop(t, cn), withDrop(t, foreign)).Handle(request(dns.TypeANY))
 	for _, rr := range resp.Answer {
 		switch record := rr.(type) {
 		case *dns.AAAA:
@@ -1352,25 +1403,26 @@ func TestDropIPv6RewritesHintlessMandatoryConsistently(t *testing.T) {
 	}
 }
 
-func TestDropIPv6SynthesizedSOAFitsWireLimit(t *testing.T) {
+// When every upstream is marked, the NODATA SOA is built by the server, not by
+// the filter, so it needs its own wire-limit check: a long qname must still
+// produce a packable message.
+func TestMarkedUpstreamSynthesizedSOAFitsWireLimit(t *testing.T) {
 	// Four 61-byte labels plus the root keep the name within the 255-octet
 	// wire limit; prefixing "hostmaster." then exceeds it.
 	name := strings.Repeat(strings.Repeat("a", 61)+".", 4)
-	handler := func(req *dns.Msg) *dns.Msg {
+	cn, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
-		rr, err := dns.NewRR(name + " 60 IN AAAA 2001:db8::1")
-		if err != nil {
-			t.Fatalf("parse long AAAA: %v", err)
-		}
-		msg.Answer = []dns.RR{rr}
 		return msg
-	}
-	cn, _ := fakeGroupHandler(t, handler)
-	foreign, _ := fakeGroupHandler(t, handler)
+	})
+	foreign, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		return msg
+	})
 	req := new(dns.Msg)
 	req.SetQuestion(name, dns.TypeAAAA)
-	resp := testServer(t, cn, foreign, true).Handle(req)
+	resp := testServer(t, withDrop(t, cn), withDrop(t, foreign)).Handle(req)
 
 	packed, err := resp.Pack()
 	if err != nil {
@@ -1482,7 +1534,7 @@ func TestHandleCapsUDPResponseToAdvertisedSize(t *testing.T) {
 	}
 	cn, cnRequests := fakeGroup(t, answers...)
 	foreign, _ := fakeGroup(t, answers...)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	req := request(dns.TypeA)
 	req.SetEdns0(65535, false)
 
@@ -1525,12 +1577,12 @@ func TestHandlePassesThroughNegativeAResponses(t *testing.T) {
 		return g
 	}
 
-	resp := testServer(t, negative(dns.RcodeNameError, false), negative(dns.RcodeNameError, false), false).Handle(request(dns.TypeA))
+	resp := testServer(t, negative(dns.RcodeNameError, false), negative(dns.RcodeNameError, false)).Handle(request(dns.TypeA))
 	if resp.Rcode != dns.RcodeNameError {
 		t.Fatalf("both groups NXDOMAIN: Rcode = %s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
 	}
 
-	resp = testServer(t, negative(dns.RcodeSuccess, true), negative(dns.RcodeSuccess, true), false).Handle(request(dns.TypeA))
+	resp = testServer(t, negative(dns.RcodeSuccess, true), negative(dns.RcodeSuccess, true)).Handle(request(dns.TypeA))
 	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
 		t.Fatalf("both groups NODATA: response = %v, want empty NOERROR", resp)
 	}
@@ -1540,7 +1592,7 @@ func TestHandlePassesThroughNegativeAResponses(t *testing.T) {
 }
 
 func TestHandleRejectsTSIGRequests(t *testing.T) {
-	s := testServer(t, nil, nil, false)
+	s := testServer(t, nil, nil)
 	req := request(dns.TypeA)
 	req.SetTsig("key.test.", dns.HmacSHA256, 300, time.Now().Unix())
 	if got := s.Handle(req); got.Rcode != dns.RcodeNotImplemented {
@@ -1581,7 +1633,7 @@ func TestHandleDropsARecordsFromNegativeResponse(t *testing.T) {
 		msg.Rcode = dns.RcodeNameError
 		return msg
 	})
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	resp := s.Handle(request(dns.TypeA))
 	if resp.Rcode != dns.RcodeNameError {
 		t.Fatalf("Rcode = %s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
@@ -1607,7 +1659,7 @@ func TestHandlePassthroughDropsUnrelatedAnswerRecords(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeAAAA))
+	resp := testServer(t, cn, foreign).Handle(request(dns.TypeAAAA))
 	if len(resp.Answer) != 1 {
 		t.Fatalf("passthrough answer = %v, want only the requested AAAA", resp.Answer)
 	}
@@ -1629,7 +1681,7 @@ func TestHandlePassthroughDropsWrongOwnerInOtherClass(t *testing.T) {
 	foreign, _ := fakeGroupHandler(t, handler)
 	req := request(dns.TypeA)
 	req.Question[0].Qclass = dns.ClassCHAOS
-	resp := testServer(t, cn, foreign, false).Handle(req)
+	resp := testServer(t, cn, foreign).Handle(req)
 	if len(resp.Answer) != 1 {
 		t.Fatalf("CH passthrough answer = %v, want only test.com.", resp.Answer)
 	}
@@ -1650,7 +1702,7 @@ func TestHandleDropsARecordBehindCNAMELoop(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	resp := s.Handle(request(dns.TypeA))
 	for _, rr := range resp.Answer {
 		if rr.Header().Rrtype == dns.TypeA {
@@ -1726,7 +1778,7 @@ func TestHandlePassthroughKeepsRequestedTypeAndChain(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeMX))
+	resp := testServer(t, cn, foreign).Handle(request(dns.TypeMX))
 	if len(resp.Answer) != 2 {
 		t.Fatalf("MX passthrough answer = %v, want both MX records", resp.Answer)
 	}
@@ -1749,7 +1801,7 @@ func TestHandlePassthroughKeepsEveryTypeForANY(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeANY))
+	resp := testServer(t, cn, foreign).Handle(request(dns.TypeANY))
 	if len(resp.Answer) != 2 {
 		t.Fatalf("ANY passthrough answer = %v, want the two test.com. records", resp.Answer)
 	}
@@ -1773,7 +1825,7 @@ func TestHandleDropsExtraRecordsNotJustifiedByAnswer(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	check := func(resp *dns.Msg) {
 		t.Helper()
@@ -1798,7 +1850,7 @@ func TestHandlePassthroughDropsAnswerDataInNegativeReply(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeAAAA))
+	resp := testServer(t, cn, foreign).Handle(request(dns.TypeAAAA))
 	if resp.Rcode != dns.RcodeNameError {
 		t.Fatalf("Rcode = %s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
 	}
@@ -1821,7 +1873,7 @@ func TestHandlePassthroughKeepsCNAMEChainInNegativeReply(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	resp := testServer(t, cn, foreign, false).Handle(request(dns.TypeAAAA))
+	resp := testServer(t, cn, foreign).Handle(request(dns.TypeAAAA))
 	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeCNAME {
 		t.Fatalf("negative CNAME chain answer = %v, want only the CNAME", resp.Answer)
 	}
@@ -1841,7 +1893,7 @@ func TestHandleADropsUnsolicitedAnswerTypes(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	check := func(resp *dns.Msg) {
 		t.Helper()
@@ -1871,7 +1923,7 @@ func TestHandleDropsUnrelatedAuthorityRecords(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	check := func(resp *dns.Msg) {
 		t.Helper()
@@ -2427,7 +2479,7 @@ func TestHandleDoesNotCacheECSQueries(t *testing.T) {
 		return msg
 	})
 	foreign := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	first := s.Handle(ecsQuery("test.com.", "1.1.1.0"))
 	if len(first.Answer) != 1 || first.Answer[0].(*dns.A).A.String() != "1.1.1.1" {
@@ -2460,7 +2512,7 @@ func TestHandleSeparatesCDCache(t *testing.T) {
 		return msg
 	})
 	foreign := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	cd := request(dns.TypeA)
 	cd.CheckingDisabled = true
@@ -2477,7 +2529,7 @@ func TestHandleSeparatesCDCache(t *testing.T) {
 func TestHandleEchoesDOBit(t *testing.T) {
 	cn, _ := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
 	foreign := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	doQuery := func() *dns.Msg {
 		req := request(dns.TypeA)
@@ -2501,7 +2553,7 @@ func TestHandleEchoesDOBit(t *testing.T) {
 func TestHandleEchoesDOBitOnError(t *testing.T) {
 	cn, _ := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
 	foreign := upstream.NewGroup([]string{"127.0.0.1:1"}, 100*time.Millisecond)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	req := request(dns.TypeA)
 	req.SetEdns0(4096, true)
@@ -2781,28 +2833,9 @@ func TestSanitizeRRSIGMatchingIsExact(t *testing.T) {
 		}
 	})
 
-	// filterIPv6Records rewrites one class and must not strip the signature of
-	// the same-named RRset in another class.
-	t.Run("ANY: AAAA removal does not strip a CHAOS signature", func(t *testing.T) {
-		records := []dns.RR{
-			&dns.AAAA{Hdr: dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 300}},
-			&dns.RRSIG{
-				Hdr:         dns.RR_Header{Name: "test.com.", Rrtype: dns.TypeRRSIG, Class: dns.ClassCHAOS, Ttl: 300},
-				TypeCovered: dns.TypeAAAA, Algorithm: dns.RSASHA256, Labels: 2, OrigTtl: 300, KeyTag: 1,
-				SignerName: "test.com.", Signature: "AAAA",
-			},
-		}
-		kept, _ := filterIPv6Records(records)
-		var sigs int
-		for _, rr := range kept {
-			if _, ok := rr.(*dns.RRSIG); ok {
-				sigs++
-			}
-		}
-		if sigs != 1 {
-			t.Fatalf("kept %d CHAOS signatures, want 1: %v", sigs, kept)
-		}
-	})
+	// The cross-class signature rule moved with the filter: it lives in
+	// internal/ipv6's TestStripDoesNotCrossClasses now, because the filter no
+	// longer runs in this package.
 }
 
 // A record with TTL 0 must not be cached at all, and must not fall through to
@@ -2821,7 +2854,7 @@ func TestZeroTTLAnswerIsNotCached(t *testing.T) {
 	}
 	cn, cnRequests := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 60 * time.Second
 
 	s.Handle(request(dns.TypeA))
@@ -2899,7 +2932,7 @@ func TestUnspecifiedOnlyAnswerIsNotNegativeCached(t *testing.T) {
 	}
 	cn, cnRequests := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 60 * time.Second
 
 	s.Handle(request(dns.TypeA))
@@ -2927,7 +2960,7 @@ func TestHandleRejectsQueryWithAnswerOrAuthorityData(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cn, cnRequests := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
 			foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
-			s := testServer(t, cn, foreign, false)
+			s := testServer(t, cn, foreign)
 
 			req := request(dns.TypeA)
 			text := tc.answer
@@ -2960,7 +2993,7 @@ func TestHandleRejectsQueryWithAnswerOrAuthorityData(t *testing.T) {
 func TestHandleRejectsOPTOutsideExtra(t *testing.T) {
 	cn, cnRequests := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
 	foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	req := request(dns.TypeA)
 	clean := new(dns.OPT)
@@ -2987,54 +3020,6 @@ func TestHandleRejectsOPTOutsideExtra(t *testing.T) {
 	}
 	if cnRequests.Load() != 0 {
 		t.Fatal("a query with an OPT in Answer was forwarded upstream")
-	}
-}
-
-// Dropping the signature for a rewritten HTTPS RRset must not remove the
-// signature of an untouched HTTPS RRset at another owner: that record is still
-// valid and still needs its signature.
-func TestDropIPv6KeepsRRSIGOfUnmodifiedHTTPS(t *testing.T) {
-	hinted := &dns.HTTPS{SVCB: dns.SVCB{
-		Hdr:   dns.RR_Header{Name: "hinted.test.com.", Rrtype: dns.TypeHTTPS, Class: dns.ClassINET, Ttl: 60},
-		Value: []dns.SVCBKeyValue{&dns.SVCBIPv6Hint{Hint: []net.IP{net.ParseIP("2001:db8::1")}}},
-	}}
-	clean := &dns.HTTPS{SVCB: dns.SVCB{
-		Hdr:   dns.RR_Header{Name: "clean.test.com.", Rrtype: dns.TypeHTTPS, Class: dns.ClassINET, Ttl: 60},
-		Value: []dns.SVCBKeyValue{&dns.SVCBIPv4Hint{Hint: []net.IP{net.ParseIP("1.1.1.1")}}},
-	}}
-	records := []dns.RR{hinted, clean}
-
-	sigFor := func(owner string) *dns.RRSIG {
-		return &dns.RRSIG{
-			Hdr:         dns.RR_Header{Name: owner, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 60},
-			TypeCovered: dns.TypeHTTPS, Algorithm: dns.RSASHA256, Labels: 3, OrigTtl: 60, KeyTag: 1,
-			SignerName: "test.com.", Signature: "AAAA",
-		}
-	}
-	records = append(records, sigFor("hinted.test.com."), sigFor("clean.test.com."))
-
-	filtered, changed := filterIPv6Records(records)
-	if !changed {
-		t.Fatal("no change reported for a record carrying an ipv6hint")
-	}
-	var hintedSig, cleanSig bool
-	for _, rr := range filtered {
-		sig, ok := rr.(*dns.RRSIG)
-		if !ok {
-			continue
-		}
-		switch sig.Hdr.Name {
-		case "hinted.test.com.":
-			hintedSig = true
-		case "clean.test.com.":
-			cleanSig = true
-		}
-	}
-	if hintedSig {
-		t.Error("the signature of the rewritten RRset survived")
-	}
-	if !cleanSig {
-		t.Error("the signature of an untouched RRset was dropped")
 	}
 }
 
@@ -3092,7 +3077,7 @@ func TestUpstreamQueryAlwaysRequestsRecursion(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	req := request(dns.TypeA)
 	req.RecursionDesired = false
@@ -3124,7 +3109,7 @@ func TestPassthroughTruncatedLosesToComplete(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, truncating)
 	foreign, _ := fakeGroupHandler(t, complete)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	resp := s.Handle(request(dns.TypeAAAA))
 	if resp.Truncated {
@@ -3145,7 +3130,7 @@ func TestPassthroughKeepsTruncationWhenNothingComplete(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, truncating)
 	foreign, _ := fakeGroupHandler(t, truncating)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	resp := s.Handle(request(dns.TypeAAAA))
 	if !resp.Truncated {
@@ -3233,7 +3218,7 @@ func TestResponseEchoesClientRD(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, answer)
 	foreign, _ := fakeGroupHandler(t, answer)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	for _, clientRD := range []bool{true, false} {
 		req := request(dns.TypeA)
@@ -3277,7 +3262,7 @@ func TestNegativeCacheLifetimeFollowsTheChosenAnswer(t *testing.T) {
 		}
 		cn, _ := fakeGroupHandler(t, mixedCN("60"))
 		foreign, _ := fakeGroupHandler(t, noSOA)
-		s := testServer(t, cn, foreign, false)
+		s := testServer(t, cn, foreign)
 
 		s.Handle(request(dns.TypeA))
 		if s.cacheLen() != 0 {
@@ -3296,7 +3281,7 @@ func TestNegativeCacheLifetimeFollowsTheChosenAnswer(t *testing.T) {
 		}
 		cn, _ := fakeGroupHandler(t, mixedCN("600"))
 		foreign, foreignRequests := fakeGroupHandler(t, shortSOA)
-		s := testServer(t, cn, foreign, false)
+		s := testServer(t, cn, foreign)
 		s.opts.CacheMaxTTL = 600 * time.Second
 
 		s.Handle(request(dns.TypeA))
@@ -3354,7 +3339,7 @@ func TestPassthroughTruncatedLosesToCompleteNegative(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, truncating)
 	foreign, _ := fakeGroupHandler(t, nodata)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	resp := s.Handle(request(dns.TypeAAAA))
 	if resp.Truncated {
@@ -3426,7 +3411,7 @@ func TestMixedCNUpstreamCannotForceForeignAnswer(t *testing.T) {
 
 	cnGroup := upstream.NewGroup([]string{mixedAddr, allChinaAddr}, 3*time.Second)
 	foreignGroup := upstream.NewGroup([]string{foreignAddr}, 3*time.Second)
-	s := testServer(t, cnGroup, foreignGroup, false)
+	s := testServer(t, cnGroup, foreignGroup)
 
 	resp := s.Handle(request(dns.TypeA))
 	var ips []string
@@ -3551,7 +3536,7 @@ func TestZeroIPOnlyAnswerIsCachedWithItsOwnTTL(t *testing.T) {
 	}
 	cn, cnRequests := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 	s.opts.CacheMaxTTL = 600 * time.Second
 
 	first := s.Handle(request(dns.TypeA))
@@ -3824,7 +3809,7 @@ func TestAnswerIsAllChinaMatchesSelect(t *testing.T) {
 // address, so splitByChina yields nothing and no claim is taken.
 func TestRespondSkipsNFTForErrorsAndNegatives(t *testing.T) {
 	t.Run("malformed requests", func(t *testing.T) {
-		s := testServer(t, nil, nil, false)
+		s := testServer(t, nil, nil)
 		bad := []*dns.Msg{
 			nil,
 			func() *dns.Msg { m := new(dns.Msg); m.Id = 1; return m }(),
@@ -3851,7 +3836,7 @@ func TestRespondSkipsNFTForErrorsAndNegatives(t *testing.T) {
 		}
 		cn, _ := fakeGroupHandler(t, handler)
 		foreign, _ := fakeGroupHandler(t, handler)
-		s := testServer(t, cn, foreign, false)
+		s := testServer(t, cn, foreign)
 
 		s.Handle(request(dns.TypeA))
 		if len(s.nftSeen) != 0 {
@@ -4219,7 +4204,7 @@ func TestHandleDoesNotCacheQueriesWithAnswerChangingOptions(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	withOption := func(build func(*dns.Msg)) *dns.Msg {
 		req := request(dns.TypeA)
@@ -4384,7 +4369,7 @@ func TestHandleRejectsUnsupportedEDNSVersion(t *testing.T) {
 	}
 	cn, _ := fakeGroupHandler(t, handler)
 	foreign, _ := fakeGroupHandler(t, handler)
-	s := testServer(t, cn, foreign, false)
+	s := testServer(t, cn, foreign)
 
 	// Warm the cache with a version-0 query.
 	v0 := request(dns.TypeA)
@@ -4426,7 +4411,7 @@ func TestHandleRejectsDataInAdditional(t *testing.T) {
 		}
 		cn, _ := fakeGroupHandler(t, handler)
 		foreign, _ := fakeGroupHandler(t, handler)
-		s := testServer(t, cn, foreign, false)
+		s := testServer(t, cn, foreign)
 
 		req := request(dns.TypeA)
 		txt, err := dns.NewRR(`junk.example. 60 IN TXT "smuggled"`)
@@ -4446,7 +4431,7 @@ func TestHandleRejectsDataInAdditional(t *testing.T) {
 	t.Run("SIG(0)", func(t *testing.T) {
 		cn, _ := fakeGroup(t, "test.com. 60 IN A 1.1.1.1")
 		foreign, _ := fakeGroup(t, "test.com. 60 IN A 8.8.8.8")
-		s := testServer(t, cn, foreign, false)
+		s := testServer(t, cn, foreign)
 
 		req := request(dns.TypeA)
 		sig := &dns.SIG{}
@@ -4704,7 +4689,7 @@ func TestAllUpstreamsFailingYieldsSERVFAIL(t *testing.T) {
 			}
 			cn, _ := fakeGroupHandler(t, failing)
 			foreign, _ := fakeGroupHandler(t, failing)
-			s := testServer(t, cn, foreign, false)
+			s := testServer(t, cn, foreign)
 
 			if resp := s.Handle(request(dns.TypeA)); resp.Rcode != dns.RcodeServerFailure {
 				t.Fatalf("rcode = %d (%s), want SERVFAIL", resp.Rcode, dns.RcodeToString[resp.Rcode])
@@ -4733,7 +4718,7 @@ func TestNegativeAnswersSurviveAllFailures(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cn, _ := fakeGroupHandler(t, respond)
 			foreign, _ := fakeGroupHandler(t, respond)
-			s := testServer(t, cn, foreign, false)
+			s := testServer(t, cn, foreign)
 			resp := s.Handle(request(dns.TypeA))
 			if resp.Rcode == dns.RcodeServerFailure {
 				t.Fatalf("a %s answer was turned into SERVFAIL", name)
@@ -4758,7 +4743,7 @@ func TestPassthroughAllFailuresYieldSERVFAIL(t *testing.T) {
 				}
 				cn, _ := fakeGroupHandler(t, failing)
 				foreign, _ := fakeGroupHandler(t, failing)
-				s := testServer(t, cn, foreign, false)
+				s := testServer(t, cn, foreign)
 
 				resp := s.Handle(request(qtype))
 				if resp.Rcode != dns.RcodeServerFailure {
@@ -4789,167 +4774,11 @@ func TestPassthroughKeepsNegatives(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cn, _ := fakeGroupHandler(t, respond)
 			foreign, _ := fakeGroupHandler(t, respond)
-			s := testServer(t, cn, foreign, false)
+			s := testServer(t, cn, foreign)
 			if resp := s.Handle(request(dns.TypeAAAA)); resp.Rcode == dns.RcodeServerFailure {
 				t.Fatalf("a %s answer became SERVFAIL", name)
 			}
 		})
-	}
-}
-
-// With drop-ipv6 on, a reply the filter will empty delivers nothing: it must
-// not settle the race, and it must not win the passthrough ranking over a peer
-// whose answer survives. Otherwise the client receives an empty answer while a
-// CNAME chain was available.
-func TestDropIPv6DoesNotLetAnEmptiedReplyWin(t *testing.T) {
-	aaaaOnly := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		rr, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::dead")
-		msg.Answer = []dns.RR{rr}
-		return msg
-	})
-	chain := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		time.Sleep(100 * time.Millisecond)
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		for _, text := range []string{
-			"t.test. 60 IN CNAME edge.test.",
-			"edge.test. 60 IN AAAA 2001:db8::1",
-		} {
-			rr, _ := dns.NewRR(text)
-			msg.Answer = append(msg.Answer, rr)
-		}
-		return msg
-	})
-	s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
-		upstream.NewGroup([]string{aaaaOnly}, time.Second),
-		upstream.NewGroup([]string{chain}, time.Second),
-		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
-
-	resp := s.Handle(requestForName("t.test.", dns.TypeAAAA))
-	var sawCNAME bool
-	for _, rr := range resp.Answer {
-		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
-			sawCNAME = true
-		}
-		if _, isAAAA := rr.(*dns.AAAA); isAAAA {
-			t.Fatalf("drop-ipv6 leaked an AAAA record: %v", rr)
-		}
-	}
-	if !sawCNAME {
-		t.Fatalf("the CNAME chain was lost to a reply the filter erases: %v", resp.Answer)
-	}
-}
-
-// `survivesIPv6Filter` must mirror what the filter actually does. Only AAAA
-// records are removed and only the ipv6hint key is stripped from an SVCB or
-// HTTPS record — the record survives with its other keys. A negative or
-// truncated reply is untouched. Treating any of those as "the filter will
-// empty this" made drop-ipv6 turn valid NXDOMAIN/NODATA answers into SERVFAIL
-// and discard foreign HTTPS records that carried an ipv4hint beside the hint.
-func TestSurvivesIPv6FilterMirrorsTheFilter(t *testing.T) {
-	build := func(texts ...string) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetQuestion("t.test.", dns.TypeAAAA)
-		msg.Response = true
-		for _, text := range texts {
-			rr, err := dns.NewRR(text)
-			if err != nil {
-				t.Fatalf("parse %q: %v", text, err)
-			}
-			msg.Answer = append(msg.Answer, rr)
-		}
-		return msg
-	}
-
-	cases := []struct {
-		name string
-		msg  *dns.Msg
-		want bool
-	}{
-		{"an empty answer is a negative the filter leaves alone", build(), true},
-		{"a truncated reply is untouched", func() *dns.Msg {
-			m := build()
-			m.Truncated = true
-			return m
-		}(), true},
-		{"an AAAA is removed", build("t.test. 60 IN AAAA 2001:db8::1"), false},
-		{"an HTTPS record survives with its hint stripped",
-			build(`t.test. 60 IN HTTPS 1 . alpn="h2" ipv6hint="2001:db8::1"`), true},
-		{"a CNAME survives", build("t.test. 60 IN CNAME a.test."), true},
-		{"a signature over a removed AAAA does not count",
-			build("t.test. 60 IN AAAA 2001:db8::1",
-				"t.test. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 1 t.test. AAAA"), false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := survivesIPv6Filter(tc.msg, tc.msg.Question[0]); got != tc.want {
-				t.Fatalf("survives = %v, want %v", got, tc.want)
-			}
-		})
-	}
-
-	// And end to end: a foreign NXDOMAIN must still reach the client when the
-	// cn group refuses.
-	nxdomain := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		msg.Rcode = dns.RcodeNameError
-		soa, _ := dns.NewRR("test. 60 IN SOA ns.test. hostmaster.test. 1 2 3 4 60")
-		msg.Ns = []dns.RR{soa}
-		return msg
-	})
-	refused := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		msg.Rcode = dns.RcodeRefused
-		return msg
-	})
-	s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
-		upstream.NewGroup([]string{refused}, time.Second),
-		upstream.NewGroup([]string{nxdomain}, time.Second),
-		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
-	if resp := s.Handle(requestForName("t.test.", dns.TypeAAAA)); resp.Rcode != dns.RcodeNameError {
-		t.Fatalf("drop-ipv6 turned a foreign NXDOMAIN into rcode %d (%s)",
-			resp.Rcode, dns.RcodeToString[resp.Rcode])
-	}
-
-	// And the converse: a reply whose only address records the filter removes
-	// must not win the race. Its signature survives the rewrite of nothing, but
-	// signatures are not an answer, so the peer carrying a real A record wins
-	// instead of the client receiving a reply the filter had already emptied.
-	signatures := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		sig, _ := dns.NewRR("t.test. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 1 t.test. AAAA")
-		aaaa, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
-		msg.Answer = []dns.RR{sig, aaaa}
-		return msg
-	})
-	withCNAME := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		cname, _ := dns.NewRR("t.test. 60 IN CNAME edge.t.test.")
-		msg.Answer = []dns.RR{cname}
-		return msg
-	})
-	raced := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
-		upstream.NewGroup([]string{signatures}, time.Second),
-		upstream.NewGroup([]string{withCNAME}, time.Second),
-		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
-	resp := raced.Handle(requestForName("t.test.", dns.TypeAAAA))
-	var gotCNAME bool
-	for _, rr := range resp.Answer {
-		if rr.Header().Rrtype == dns.TypeCNAME {
-			gotCNAME = true
-		}
-		if rr.Header().Rrtype == dns.TypeAAAA {
-			t.Fatalf("drop-ipv6 leaked an AAAA record: %v", resp.Answer)
-		}
-	}
-	if !gotCNAME {
-		t.Fatalf("a reply the filter empties beat one it keeps: %v", resp.Answer)
 	}
 }
 
@@ -5061,11 +4890,14 @@ func TestSanitizeDropsOPTFromAnswerSection(t *testing.T) {
 	}
 }
 
-// Two helpers predict what another function will do: `sanitisableARecords`
-// models `sanitizeAResponse`'s address output, `survivesIPv6Filter` models
-// `filterIPv6Response`. Six defects across rounds 16–17 came from those
-// predictions drifting from the code they describe, so each is checked here
-// against the real function rather than against a hand-written expectation.
+// `sanitisableARecords` predicts `sanitizeAResponse`'s address output. Six
+// defects across rounds 16–17 came from predictions drifting from the code they
+// describe, so it is checked here against the real function rather than against
+// a hand-written expectation.
+//
+// It used to have a second subtest for `survivesIPv6Filter`; that predicate is
+// gone — the IPv6 filter now runs in the upstream group, before the race, so
+// nothing on this side has to predict it.
 func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 	t.Run("sanitisableARecords equals what sanitizeAResponse delivers", func(t *testing.T) {
 		// QCLASS is a dimension of the input space, not a constant. classMatches
@@ -5118,82 +4950,6 @@ func TestPredictionHelpersMatchTheirTargets(t *testing.T) {
 					t.Fatalf("%s/%s: predicted %v, sanitizer delivered %v",
 						className, name, predicted, delivered)
 				}
-			}
-		}
-	})
-
-	t.Run("survivesIPv6Filter equals what filterIPv6Response keeps", func(t *testing.T) {
-		shapes := map[string][]string{
-			"AAAA only":  {"t.test. 60 IN AAAA 2001:db8::1"},
-			"A only":     {"t.test. 60 IN A 1.1.1.1"},
-			"CNAME+AAAA": {"t.test. 60 IN CNAME a.test.", "a.test. 60 IN AAAA 2001:db8::1"},
-			"HTTPS hint": {`t.test. 60 IN HTTPS 1 . ipv6hint="2001:db8::1"`},
-			"HTTPS alpn": {`t.test. 60 IN HTTPS 1 . alpn="h2"`},
-			"HTTPS both": {`t.test. 60 IN HTTPS 1 . alpn="h2" ipv6hint="2001:db8::1"`},
-			"mixed":      {"t.test. 60 IN A 1.1.1.1", "t.test. 60 IN AAAA 2001:db8::1"},
-			"SOA only":   {"t.test. 60 IN SOA ns.test. hostmaster.test. 1 2 3 4 60"},
-			// Shapes where the naive "any AAAA present means nothing survives"
-			// reading and the real filter disagree.
-			"signature of an unrelated RRset first": {
-				"t.test. 60 IN RRSIG TXT 8 2 60 20300101000000 20200101000000 1 test. AAAA",
-				"t.test. 60 IN AAAA 2001:db8::1",
-			},
-			"signature before its AAAA": {
-				"t.test. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 1 test. AAAA",
-				"t.test. 60 IN AAAA 2001:db8::1",
-			},
-			"AAAA in another class": {
-				"t.test. 60 IN A 1.1.1.1",
-				"t.test. 60 CH AAAA 2001:db8::1",
-			},
-			"signature in another class": {
-				"t.test. 60 IN AAAA 2001:db8::1",
-				"t.test. 60 CH RRSIG AAAA 8 2 60 20300101000000 20200101000000 1 test. AAAA",
-			},
-		}
-		for name, answers := range shapes {
-			msg := new(dns.Msg)
-			msg.SetQuestion("t.test.", dns.TypeAAAA)
-			msg.Response = true
-			for _, text := range answers {
-				rr, err := dns.NewRR(text)
-				if err != nil {
-					t.Fatalf("%s: parse %q: %v", name, text, err)
-				}
-				msg.Answer = append(msg.Answer, rr)
-			}
-
-			predicted := survivesIPv6Filter(msg, msg.Question[0])
-			filtered := msg.Copy()
-			filterIPv6Response(filtered, "t.test.", dns.ClassINET)
-			// The oracle is the filter's own output, read the way the caller
-			// reads it: an answer holding nothing but orphaned signatures has
-			// no data left, and an answer with any other record does. A CNAME
-			// is how the client learns the alias, so it counts — the previous
-			// oracle said "kept something" without distinguishing the two.
-			kept := false
-			for _, rr := range filtered.Answer {
-				if _, isSig := rr.(*dns.RRSIG); !isSig {
-					kept = true
-				}
-			}
-			if predicted != kept {
-				t.Fatalf("%s: predicted %v, filter kept usable data=%v (%v -> %v)",
-					name, predicted, kept, msg.Answer, filtered.Answer)
-			}
-			// The prediction must depend on Answer alone. filterIPv6Response
-			// also rewrites Authority and Additional — and synthesizes an SOA
-			// when it empties the answer — but none of that makes a reply the
-			// client can act on: a synthesized SOA is NODATA, not data. Pinning
-			// the independence keeps a future "look at Ns too" change from
-			// silently redefining what winning the race means.
-			if predicted != survivesIPv6Filter(&dns.Msg{
-				MsgHdr: msg.MsgHdr,
-				Answer: msg.Answer,
-				Ns:     []dns.RR{},
-				Extra:  []dns.RR{},
-			}, msg.Question[0]) {
-				t.Fatalf("%s: prediction changed when only Authority/Additional were removed", name)
 			}
 		}
 	})
@@ -5274,103 +5030,6 @@ func TestSanitizeKeepsDeepWildcardProof(t *testing.T) {
 	}
 }
 
-// With drop-ipv6 on, the filter decides what a reply is worth. A deliverable
-// the filter will empty must rank below a reply it keeps — including a bare
-// CNAME chain — or the group discards the surviving peer inside the race and
-// the server never gets the chance to prefer it. The existing test put the two
-// peers in different groups, where the server-level gate could still choose;
-// this puts them in the same group.
-func TestDropIPv6RanksFilteredReplyBelowSurvivingOne(t *testing.T) {
-	aaaaOnly := listenFakeUpstream(t, func(*dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.Question = []dns.Question{{Name: "t.test.", Qtype: dns.TypeAAAA, Qclass: dns.ClassINET}}
-		msg.Response = true
-		rr, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
-		msg.Answer = []dns.RR{rr}
-		return msg
-	})
-	chain := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		time.Sleep(100 * time.Millisecond)
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		rr, _ := dns.NewRR("t.test. 60 IN CNAME edge.test.")
-		msg.Answer = []dns.RR{rr}
-		return msg
-	})
-	refused := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		msg.Rcode = dns.RcodeRefused
-		return msg
-	})
-	s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
-		upstream.NewGroup([]string{aaaaOnly, chain}, time.Second),
-		upstream.NewGroup([]string{refused}, time.Second),
-		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
-
-	resp := s.Handle(requestForName("t.test.", dns.TypeAAAA))
-	var sawCNAME bool
-	for _, rr := range resp.Answer {
-		if _, isCNAME := rr.(*dns.CNAME); isCNAME {
-			sawCNAME = true
-		}
-	}
-	if !sawCNAME {
-		t.Fatalf("the CNAME from the surviving peer was lost inside the race: %v", resp.Answer)
-	}
-}
-
-// The drop-ipv6 predicate handed to the group must judge the reply the way the
-// client receives it. Judging the raw reply lets a record the sanitizer drops —
-// an A at an unrelated owner, an OPT, a DNAME for an address query — make an
-// answer the filter will erase look survivable, so it settles the race and
-// cancels a peer whose answer would have reached the client.
-func TestDropIPv6PredicateJudgesTheSanitizedReply(t *testing.T) {
-	junk := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		for _, text := range []string{
-			"t.test. 60 IN AAAA 2001:db8::1",
-			"unrelated.test. 60 IN A 9.9.9.9",
-		} {
-			rr, err := dns.NewRR(text)
-			if err != nil {
-				t.Fatalf("parse %q: %v", text, err)
-			}
-			msg.Answer = append(msg.Answer, rr)
-		}
-		return msg
-	})
-	surviving := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-		time.Sleep(100 * time.Millisecond)
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		rr, _ := dns.NewRR(`t.test. 60 IN TXT "real"`)
-		msg.Answer = []dns.RR{rr}
-		return msg
-	})
-	refused := listenFakeUpstream(t, func(*dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.Rcode = dns.RcodeRefused
-		return msg
-	})
-	s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
-		upstream.NewGroup([]string{junk, surviving}, time.Second),
-		upstream.NewGroup([]string{refused}, time.Second),
-		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
-
-	resp := s.Handle(requestForName("t.test.", dns.TypeANY))
-	var sawTXT bool
-	for _, rr := range resp.Answer {
-		if rr.Header().Rrtype == dns.TypeTXT {
-			sawTXT = true
-		}
-	}
-	if !sawTXT {
-		t.Fatalf("an erased reply won because a dropped record looked survivable: %v", resp.Answer)
-	}
-}
-
 // queryBoth stops as soon as the cn group answers and cnDecisive says yes,
 // without waiting for foreign. That shortcut is only sound if the foreign reply
 // cannot change what selector.Select returns. The claim is checkable, so it is
@@ -5446,88 +5105,6 @@ func TestEarlyExitAgreesWithFullSelection(t *testing.T) {
 	}
 	if checked == 0 {
 		t.Fatal("no shape satisfied answerIsAllChina; the test proves nothing")
-	}
-}
-
-// With drop-ipv6 on, a legitimate reply whose addresses the filter removes is a
-// NODATA, not a failure. Treating it as a policy rejection made every
-// foreign-only AAAA answer SERVFAIL, and let a peer's NXDOMAIN win outright —
-// telling the client a name that exists is gone. This is the shape OpenCode's
-// round-19 review reported as Critical.
-func TestDropIPv6AnswersNODATAForFilteredReplies(t *testing.T) {
-	aaaa := func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		rr, _ := dns.NewRR("test.com. 60 IN AAAA 2001:db8::1")
-		msg.Answer = []dns.RR{rr}
-		return msg
-	}
-	nodata := func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		return msg
-	}
-	nx := func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		msg.Rcode = dns.RcodeNameError
-		soa, _ := dns.NewRR("test.com. 60 IN SOA ns.test.com. hm.test.com. 1 2 3 4 60")
-		msg.Ns = []dns.RR{soa}
-		return msg
-	}
-	refuse := func(req *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetReply(req)
-		msg.Rcode = dns.RcodeRefused
-		return msg
-	}
-	const deadAddr = "127.0.0.1:1"
-
-	cases := []struct {
-		name   string
-		cn, fo func(*dns.Msg) *dns.Msg
-	}{
-		{"only the foreign group answers", nil, aaaa},
-		{"the cn group refuses", refuse, aaaa},
-		{"the cn group says NXDOMAIN", nx, aaaa},
-		{"the cn group says NODATA", nodata, aaaa},
-		{"only the cn group answers", aaaa, nil},
-		{"both answer", aaaa, aaaa},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			addr := func(fn func(*dns.Msg) *dns.Msg) string {
-				if fn == nil {
-					return deadAddr
-				}
-				return listenFakeUpstream(t, fn)
-			}
-			s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
-				upstream.NewGroup([]string{addr(tc.cn)}, time.Second),
-				upstream.NewGroup([]string{addr(tc.fo)}, time.Second),
-				func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
-
-			resp := s.Handle(requestForName("test.com.", dns.TypeAAAA))
-			if resp.Rcode != dns.RcodeSuccess {
-				t.Fatalf("rcode = %s, want NOERROR: the name exists and the filter "+
-					"only removed the IPv6 records it was asked to remove",
-					dns.RcodeToString[resp.Rcode])
-			}
-			if len(resp.Answer) != 0 {
-				t.Fatalf("answer = %v, want no AAAA records", resp.Answer)
-			}
-			// The NODATA must carry the filter's synthesized SOA, or the client
-			// cannot negative-cache it.
-			var sawSOA bool
-			for _, rr := range resp.Ns {
-				if rr.Header().Rrtype == dns.TypeSOA {
-					sawSOA = true
-				}
-			}
-			if !sawSOA {
-				t.Fatalf("authority = %v, want a synthesized SOA", resp.Ns)
-			}
-		})
 	}
 }
 
@@ -5895,23 +5472,17 @@ func TestSanitizeDoesNotWidenTheZoneFromAnAncestorSOA(t *testing.T) {
 	})
 }
 
-// rank refines passthroughScore. The refinement adds order within a score of 2
-// (a product decision) and demotes a reply the IPv6 filter empties to 4 — below
-// 5, which is what the filter keeps.
+// rank refines passthroughScore: it splits the score-2 bucket into NODATA/
+// CNAME-only (5), NXDOMAIN (3) and sanitizer-stripped junk (1), and keeps the
+// score order for every other shape.
 //
-// So the invariant is not "rank never inverts score": an AAAA-only reply scores
-// 3 and, filtered, ranks 4, while an empty NOERROR scores 2 and ranks 5. That
-// inversion is intended — the first delivers nothing to the client, the second
-// is a real NODATA. Codex's round-21 review caught the earlier test claiming the
-// broader rule, which its own helper never exercised because it always passed
-// filterEmptied=false.
+// It used to have a fourth arm for "the IPv6 filter will empty this reply",
+// ranked 4. That arm is gone with the server-side filter: the filter now runs in
+// the upstream group, before the race, so a reply that reaches this ranker has
+// already been filtered and an emptied one is simply the NODATA its score says.
 //
-// What must hold instead, and is what this test checks:
-//
-//  1. comparing replies judged by the same filter decision, a higher score
-//     never ranks lower;
-//  2. a reply the filter empties ranks below every reply it keeps, whatever
-//     their raw scores — the client receives nothing from it.
+// What must hold, and is what this test checks: comparing replies judged by the
+// same sanitizer decision, a higher score never ranks lower.
 func TestRankRespectsScoreWithinAFilterDecision(t *testing.T) {
 	q := dns.Question{Name: "t.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
 	build := func(rcode int, truncated bool, answers ...string) *dns.Msg {
@@ -5939,9 +5510,8 @@ func TestRankRespectsScoreWithinAFilterDecision(t *testing.T) {
 		build(dns.RcodeSuccess, false, "evil.test. 60 IN A 6.6.6.6"),
 	}
 	type judged struct {
-		msg           *dns.Msg
-		score, rank   int
-		filterEmptied bool
+		msg         *dns.Msg
+		score, rank int
 	}
 	judge := func(msg *dns.Msg) judged {
 		score := passthroughScore(msg, q)
@@ -5956,10 +5526,9 @@ func TestRankRespectsScoreWithinAFilterDecision(t *testing.T) {
 		sanitizedAway := sanitized.Rcode == dns.RcodeSuccess &&
 			len(sanitized.Answer) == 0 && rawLen > 0
 		return judged{
-			msg:           msg,
-			score:         score,
-			rank:          passthroughRank(sanitized, score, false, sanitizedAway),
-			filterEmptied: false,
+			msg:   msg,
+			score: score,
+			rank:  passthroughRank(sanitized, score, sanitizedAway),
 		}
 	}
 	all := make([]judged, 0, len(shapes))
@@ -5971,7 +5540,7 @@ func TestRankRespectsScoreWithinAFilterDecision(t *testing.T) {
 			if a.score < 0 || b.score < 0 {
 				continue
 			}
-			// Rule 1: same filter decision, a higher score never ranks lower.
+			// Same sanitizer decision, a higher score never ranks lower.
 			if a.score > b.score && a.rank < b.rank {
 				t.Fatalf("score inverted among kept replies: %v scores %d ranks %d, "+
 					"%v scores %d ranks %d",
@@ -5979,108 +5548,56 @@ func TestRankRespectsScoreWithinAFilterDecision(t *testing.T) {
 			}
 		}
 	}
-
-	// Rule 2: a filter-emptied reply ranks below every reply the filter keeps
-	// something from — ranks 5 and 6. It deliberately outranks an NXDOMAIN (3):
-	// "the name exists, this type does not" is a better statement than "the name
-	// does not exist", which is the round-20 product decision this ladder
-	// encodes. It also outranks truncated and failure, which deliver less.
-	//
-	// The shape under test is AAAA-only, whose raw score is 3 — the highest —
-	// so a rank that respected the raw score alone would sit at the top.
-	mk := func(answers ...string) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.SetQuestion("t.test.", dns.TypeAAAA)
-		msg.Response = true
-		for _, text := range answers {
-			rr, err := dns.NewRR(text)
-			if err != nil {
-				t.Fatalf("parse %q: %v", text, err)
-			}
-			msg.Answer = append(msg.Answer, rr)
-		}
-		return msg
-	}
-	aaaaOnly := mk("t.test. 60 IN AAAA 2001:db8::1")
-	emptiedRank := passthroughRank(aaaaOnly, passthroughScore(aaaaOnly, q), true, false)
-	if emptiedRank >= 5 {
-		t.Fatalf("a filter-emptied reply ranks %d, want below 5 (the filter keeps something)", emptiedRank)
-	}
-	for _, b := range all {
-		if b.score < 0 || b.rank < 5 {
-			continue
-		}
-		if emptiedRank >= b.rank {
-			t.Fatalf("a filter-emptied reply (rank %d) did not rank below a reply "+
-				"the filter keeps (rank %d): %v", emptiedRank, b.rank, b.msg.Answer)
-		}
-	}
-	// And it must still beat an NXDOMAIN: a name that exists with no data is a
-	// better answer than a name reported missing.
-	nx := mk()
-	nx.Rcode = dns.RcodeNameError
-	if nxRank := passthroughRank(nx, passthroughScore(nx, q), false, false); emptiedRank <= nxRank {
-		t.Fatalf("a filter-emptied reply (rank %d) does not outrank an NXDOMAIN (rank %d)",
-			emptiedRank, nxRank)
-	}
 }
 
 // An RRSIG query's answer is signatures. The sanitizer drops the AAAA records
 // (none were asked for), so by the time the IPv6 filter runs nothing it covers
-// has been rewritten and every signature survives. The predicate counted all
-// signatures as removed, so with drop-ipv6 on a legitimate signature RRset was
-// ranked as filter-emptied and lost to a peer's NODATA — 300 ms and an empty
-// answer instead of 1 ms and the signatures.
+// has been rewritten and every signature survives. The old predicate counted
+// every signature as removed, so a legitimate signature RRset was ranked as
+// filter-emptied and lost to a peer's NODATA — 300 ms and an empty answer
+// instead of 1 ms and the signatures.
 //
-// The predicate now shares ipv6Rewrites with the filter, so "which RRsets will
-// be rewritten" is defined once.
-func TestDropIPv6KeepsAnRRSIGAnswer(t *testing.T) {
-	// Only the RRSIG query: it is the one whose whole answer is signatures. For
-	// any other qtype a lone signature is not data the client asked for, so the
-	// sanitizer drops it and there is nothing to keep.
-	{
-		for _, drop := range []bool{true, false} {
-			t.Run(fmt.Sprintf("drop=%v", drop), func(t *testing.T) {
-				sig := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-					msg := new(dns.Msg)
-					msg.SetReply(req)
-					rr, _ := dns.NewRR("www.probe.test. 60 IN RRSIG A 8 3 60 " +
-						"20300101000000 20200101000000 1 probe.test. AAAA")
-					msg.Answer = []dns.RR{rr}
-					return msg
-				})
-				nodata := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
-					time.Sleep(300 * time.Millisecond)
-					msg := new(dns.Msg)
-					msg.SetReply(req)
-					soa, _ := dns.NewRR("probe.test. 60 IN SOA ns.probe.test. hm.probe.test. 1 2 3 4 60")
-					msg.Ns = []dns.RR{soa}
-					return msg
-				})
-				s := New(Options{UpstreamTimeout: time.Second, DropIPv6: drop},
-					upstream.NewGroup([]string{sig}, time.Second),
-					upstream.NewGroup([]string{nodata}, time.Second),
-					func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
+// The predicate is gone; this remains as the end-to-end guard that an RRSIG
+// answer still reaches the client promptly.
+func TestMarkedUpstreamKeepsAnRRSIGAnswer(t *testing.T) {
+	sig := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("www.probe.test. 60 IN RRSIG A 8 3 60 " +
+			"20300101000000 20200101000000 1 probe.test. AAAA")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	})
+	nodata := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(300 * time.Millisecond)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		soa, _ := dns.NewRR("probe.test. 60 IN SOA ns.probe.test. hm.probe.test. 1 2 3 4 60")
+		msg.Ns = []dns.RR{soa}
+		return msg
+	})
+	// The RRSIG query is not an IN AAAA, so a marked group still asks its
+	// upstream; the sig reply carries no AAAA, so the mark changes nothing.
+	s := New(Options{UpstreamTimeout: time.Second},
+		upstream.NewGroupWith([]upstream.Member{{Addr: sig, DropIPv6: true}}, time.Second),
+		upstream.NewGroupWith([]upstream.Member{{Addr: nodata, DropIPv6: true}}, time.Second),
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
 
-				req := new(dns.Msg)
-				req.SetQuestion("www.probe.test.", dns.TypeRRSIG)
-				start := time.Now()
-				resp := s.Handle(req)
-				elapsed := time.Since(start)
+	req := new(dns.Msg)
+	req.SetQuestion("www.probe.test.", dns.TypeRRSIG)
+	start := time.Now()
+	resp := s.Handle(req)
+	elapsed := time.Since(start)
 
-				if len(resp.Answer) == 0 {
-					t.Fatalf("the answer was lost to the peer's negative: %v", resp.Ns)
-				}
-				if elapsed > 200*time.Millisecond {
-					t.Fatalf("took %v: the fast reply did not settle the race", elapsed.Round(time.Millisecond))
-				}
-				// drop-ipv6 must not have leaked anything it removes.
-				for _, rr := range resp.Answer {
-					if rr.Header().Rrtype == dns.TypeAAAA {
-						t.Fatalf("drop-ipv6 leaked an AAAA record: %v", rr)
-					}
-				}
-			})
+	if len(resp.Answer) == 0 {
+		t.Fatalf("the answer was lost to the peer's negative: %v", resp.Ns)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("took %v: the fast reply did not settle the race", elapsed.Round(time.Millisecond))
+	}
+	for _, rr := range resp.Answer {
+		if rr.Header().Rrtype == dns.TypeAAAA {
+			t.Fatalf("the marked upstream's filter leaked an AAAA record: %v", rr)
 		}
 	}
 }
@@ -6251,8 +5768,9 @@ func TestSynthesizedSOACarriesTheQuestionClass(t *testing.T) {
 			upstreamAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
 				msg := new(dns.Msg)
 				msg.SetReply(req)
-				// An AAAA the filter will remove, leaving an empty answer for the
-				// filter to synthesize an SOA for.
+				// An AAAA the filter will remove, leaving an empty answer for it
+				// to synthesize an SOA for. (An IN query never reaches here: the
+				// marked group skips it and the server synthesizes the SOA.)
 				rr, err := dns.NewRR("chaos.probe.test. 60 " +
 					dns.ClassToString[tc.qclass] + " AAAA 2001:db8::1")
 				if err != nil {
@@ -6262,8 +5780,11 @@ func TestSynthesizedSOACarriesTheQuestionClass(t *testing.T) {
 				msg.Answer = []dns.RR{rr}
 				return msg
 			})
-			s := New(Options{UpstreamTimeout: time.Second, DropIPv6: true},
-				upstream.NewGroup([]string{upstreamAddr}, time.Second),
+			// The server builds this SOA itself when no upstream is eligible, so
+			// the mark goes on the group, not on an option.
+			marked := upstream.NewGroupWith([]upstream.Member{{Addr: upstreamAddr, DropIPv6: true}}, time.Second)
+			s := New(Options{UpstreamTimeout: time.Second},
+				marked,
 				upstream.NewGroup([]string{"127.0.0.1:1"}, time.Second),
 				func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nil)
 			req := new(dns.Msg)
@@ -6567,68 +6088,6 @@ func TestSanitizeZoneRuleAcrossCases(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// survivesIPv6Filter must judge every qtype correctly, not only the ones the
-// earlier tests happened to use. For each requested type beside an AAAA the
-// filter removes, the reply survives iff something the client can use is left:
-// the requested record itself, or — for AAAA and for an ANY carrying only AAAA —
-// nothing at all.
-func TestSurvivesIPv6FilterAcrossQtypes(t *testing.T) {
-	requested := map[uint16]string{
-		dns.TypeA:     "t.test. 60 IN A 1.1.1.1",
-		dns.TypeMX:    "t.test. 60 IN MX 10 mail.t.test.",
-		dns.TypeTXT:   `t.test. 60 IN TXT "x"`,
-		dns.TypeNS:    "t.test. 60 IN NS ns.t.test.",
-		dns.TypeSOA:   "t.test. 60 IN SOA ns.t.test. hm.t.test. 1 2 3 4 60",
-		dns.TypeCNAME: "t.test. 60 IN CNAME a.test.",
-		dns.TypeRRSIG: "t.test. 60 IN RRSIG A 8 2 60 20300101000000 20200101000000 1 t.test. AAAA",
-		dns.TypeHTTPS: `t.test. 60 IN HTTPS 1 . alpn="h2"`,
-		dns.TypeSVCB:  `t.test. 60 IN SVCB 1 . alpn="h2"`,
-		dns.TypePTR:   "t.test. 60 IN PTR a.test.",
-		dns.TypeSRV:   "t.test. 60 IN SRV 0 0 80 a.test.",
-		dns.TypeCAA:   `t.test. 60 IN CAA 0 issue "x"`,
-	}
-	for qtype, text := range requested {
-		t.Run(dns.TypeToString[qtype], func(t *testing.T) {
-			msg := new(dns.Msg)
-			msg.SetQuestion("t.test.", qtype)
-			msg.Response = true
-			rr, err := dns.NewRR(text)
-			if err != nil {
-				t.Fatalf("parse %q: %v", text, err)
-			}
-			aaaa, _ := dns.NewRR("u.test. 60 IN AAAA 2001:db8::9")
-			msg.Answer = []dns.RR{rr, aaaa}
-			if !survivesIPv6Filter(msg, msg.Question[0]) {
-				t.Fatalf("the requested %s record survives the filter, but the "+
-					"predicate judged the reply unusable", dns.TypeToString[qtype])
-			}
-		})
-	}
-
-	// The two shapes that genuinely cannot survive.
-	for _, qtype := range []uint16{dns.TypeAAAA, dns.TypeANY} {
-		msg := new(dns.Msg)
-		msg.SetQuestion("t.test.", qtype)
-		msg.Response = true
-		aaaa, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
-		msg.Answer = []dns.RR{aaaa}
-		if survivesIPv6Filter(msg, msg.Question[0]) {
-			t.Fatalf("%s with only an AAAA must not survive", dns.TypeToString[qtype])
-		}
-	}
-
-	// ANY carrying anything else does survive.
-	msg := new(dns.Msg)
-	msg.SetQuestion("t.test.", dns.TypeANY)
-	msg.Response = true
-	a, _ := dns.NewRR("t.test. 60 IN A 1.1.1.1")
-	aaaa, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
-	msg.Answer = []dns.RR{a, aaaa}
-	if !survivesIPv6Filter(msg, msg.Question[0]) {
-		t.Fatal("an ANY answer carrying an A record must survive")
 	}
 }
 
@@ -7262,5 +6721,76 @@ func TestNamesAtTheirEdgeCases(t *testing.T) {
 	}
 	if _, ok := ancestors["test."]; !ok {
 		t.Fatalf("the real ancestor is missing: %v", ancestors)
+	}
+}
+
+func TestAllGroupsMarkedAnswersNodataWithoutWaiting(t *testing.T) {
+	var hits atomic.Int32
+	marked := func(req *dns.Msg) *dns.Msg {
+		hits.Add(1)
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		return msg
+	}
+	cn, _ := fakeGroupHandler(t, marked)
+	foreign, _ := fakeGroupHandler(t, marked)
+	s := New(Options{UpstreamTimeout: 5 * time.Second, CacheMaxTTL: time.Minute},
+		upstream.NewGroupWith([]upstream.Member{{Addr: groupAddr(t, cn), DropIPv6: true}}, 5*time.Second),
+		upstream.NewGroupWith([]upstream.Member{{Addr: groupAddr(t, foreign), DropIPv6: true}}, 5*time.Second),
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nftset.NewWriter(nil, nil))
+
+	start := time.Now()
+	resp := s.Handle(requestForName("t.test.", dns.TypeAAAA))
+	elapsed := time.Since(start)
+	if resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("rcode = %s, want NOERROR: %v", dns.RcodeToString[resp.Rcode], resp)
+	}
+	if len(resp.Answer) != 0 {
+		t.Fatalf("answer = %v, want none", resp.Answer)
+	}
+	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
+		t.Fatalf("authority = %v, want a synthesized SOA", resp.Ns)
+	}
+	if resp.Ns[0].Header().Name != "t.test." {
+		t.Fatalf("SOA owner = %q, want the queried name", resp.Ns[0].Header().Name)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("answering took %v; a group with no eligible upstream must not wait out the budget", elapsed)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("a skipped group queried its upstream %d times", got)
+	}
+}
+
+func TestNoEligibleUpstreamDoesNotOverrideARealAnswer(t *testing.T) {
+	// cn is entirely marked, foreign answers AAAA for real. The NODATA synthesis
+	// must not fire: a real answer exists and wins.
+	cnMarked, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		return msg
+	})
+	foreignAnswer := func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		rr, _ := dns.NewRR("t.test. 60 IN AAAA 2001:db8::1")
+		msg.Answer = []dns.RR{rr}
+		return msg
+	}
+	foreignAns, _ := fakeGroupHandler(t, foreignAnswer)
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute},
+		upstream.NewGroupWith([]upstream.Member{{Addr: groupAddr(t, cnMarked), DropIPv6: true}}, time.Second),
+		upstream.NewGroup([]string{groupAddr(t, foreignAns)}, time.Second),
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nftset.NewWriter(nil, nil))
+
+	resp := s.Handle(requestForName("t.test.", dns.TypeAAAA))
+	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeAAAA {
+		t.Fatalf("answer = %v, want the foreign AAAA", resp.Answer)
+	}
+	if len(resp.Ns) != 0 {
+		t.Fatalf("authority = %v, want none: a real answer is not NODATA", resp.Ns)
+	}
+	if got := resp.Answer[0].(*dns.AAAA).AAAA.String(); got != "2001:db8::1" {
+		t.Fatalf("AAAA = %s, want the foreign address unchanged", got)
 	}
 }

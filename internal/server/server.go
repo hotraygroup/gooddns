@@ -20,6 +20,7 @@ import (
 	"golang.org/x/net/netutil"
 	"gooddns/internal/cache"
 	"gooddns/internal/chnroute"
+	"gooddns/internal/ipv6"
 	"gooddns/internal/nftset"
 	"gooddns/internal/selector"
 
@@ -53,7 +54,6 @@ type Options struct {
 	TCPBinds        []string
 	UpstreamTimeout time.Duration
 	CacheMaxTTL     time.Duration
-	DropIPv6        bool
 	MaxInflight     int
 }
 
@@ -138,6 +138,7 @@ func (s *Server) cacheLen() int { return s.cache.Len() }
 type upstreamResult struct {
 	group int
 	msg   *dns.Msg
+	err   error
 }
 
 // answerIsAllChina reports whether an A/IN answer carries at least one usable
@@ -169,80 +170,6 @@ func answerIsAllChina(msg *dns.Msg, china *chnroute.Set) bool {
 		}
 	}
 	return usable > 0
-}
-
-// hasAAAA reports whether records contains an AAAA record.
-func hasAAAA(records []dns.RR) bool {
-	for _, rr := range records {
-		if _, ok := rr.(*dns.AAAA); ok {
-			return true
-		}
-	}
-	return false
-}
-
-// survivesIPv6Filter reports whether filterIPv6Response will leave the client
-// a reply worth sending. It answers the question the passthrough race asks: may
-// this reply end the race, or would accepting it cancel a peer whose answer
-// survives?
-//
-// It mirrors filterIPv6Records rather than approximating it. The filter removes
-// AAAA records and strips the ipv6hint key from SVCB/HTTPS; a signature goes
-// only when the RRset it covers was one of those rewritten. Counting every
-// RRSIG as removed made an RRSIG query — whose whole answer is signatures, and
-// whose AAAA records the sanitizer had already dropped before the filter ran —
-// look emptied, so a legitimate signature RRset lost to a peer's NODATA.
-//
-// A CNAME counts as surviving: the filter keeps it, and it is how the client
-// learns the alias even when the addresses beneath it were AAAA records that
-// got removed.
-func survivesIPv6Filter(msg *dns.Msg, question dns.Question) bool {
-	if msg == nil {
-		return false
-	}
-	// A negative reply passes through unchanged and is final as it stands.
-	//
-	// A truncated reply counts as surviving even though the filter does still
-	// remove its AAAA records: TC is the whole message. The client is told to
-	// retry over TCP, and the TCP answer is filtered and served in full, so
-	// nothing is lost that truncation had not already lost. Ranking it by what
-	// the filter leaves would make a truncated reply unselectable, and the
-	// client would get SERVFAIL instead of the retry instruction.
-	if msg.Rcode != dns.RcodeSuccess || msg.Truncated {
-		return true
-	}
-	if len(msg.Answer) == 0 {
-		// Untouched by the filter, and a negative answer is a legitimate result.
-		return true
-	}
-	// Use the filter's own key computation rather than modelling it here. Every
-	// bug this predicate has had came from deriving the rule in a second place.
-	// The filter itself cannot be called: it rewrites SVCB/HTTPS values in
-	// place, and doing that here would strip the hints before it ever runs.
-	rewritten := ipv6Rewrites(msg.Answer)
-	for _, rr := range msg.Answer {
-		switch record := rr.(type) {
-		case *dns.AAAA:
-			// Removed.
-		case *dns.RRSIG:
-			// A signature survives only if the filter leaves it *and* it is the
-			// data the client asked for. For an RRSIG query the signature RRset
-			// is the answer, so it counts; for any other query a signature that
-			// outlived its RRset is not usable data.
-			key := rrKey{strings.ToLower(record.Hdr.Name), record.TypeCovered, record.Hdr.Class}
-			if _, gone := rewritten[key]; gone {
-				continue
-			}
-			if question.Qtype == dns.TypeRRSIG {
-				return true
-			}
-		default:
-			// A, CNAME, and every SVCB/HTTPS record survive — the filter
-			// rewrites the latter's value list, it does not drop the record.
-			return true
-		}
-	}
-	return false
 }
 
 // sanitisableARecords returns the addresses an A/IN answer would deliver after
@@ -368,16 +295,17 @@ func (s *Server) startQueries(ctx context.Context, req *dns.Msg, cnDecisive, for
 	// group as failed instead.
 	queryGroup := func(group int, g *upstream.Group, decisive func(*dns.Msg) bool) {
 		var msg *dns.Msg
+		var err error
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("recovered from panic in upstream query",
 					"group", group, "panic", r, "stack", string(debug.Stack()))
 				msg = nil
 			}
-			ch <- upstreamResult{group: group, msg: msg}
+			ch <- upstreamResult{group: group, msg: msg, err: err}
 		}()
 		if g != nil {
-			msg, _ = g.QueryWith(ctx, out, decisive)
+			msg, err = g.QueryWith(ctx, out, decisive)
 		}
 	}
 	// Only the cn group is subject to the China policy; the foreign reply has
@@ -417,38 +345,28 @@ func (s *Server) queryBoth(ctx context.Context, req *dns.Msg, cnDecisive func(*d
 // broken group cannot delay a usable response, and otherwise picks the most
 // useful response (an answer beats NODATA/NXDOMAIN/REFUSED).
 func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dns.Question) *dns.Msg {
-	// Passthrough answers are not subject to the China/foreign policy. When
-	// drop-ipv6 is on they ARE subject to the filter, though: a reply that the
-	// filter will empty must not settle the race, or it cancels a peer whose
-	// answer would have survived.
-	var decisive func(*dns.Msg) bool
-	if s.opts.DropIPv6 {
-		// Judge the reply the way the client will receive it: a record the
-		// sanitizer drops (an A at an unrelated owner, an OPT, a DNAME for an
-		// address query) must not make an erased answer look survivable.
-		//
-		// An AAAA query is the case this costs the most: no reply can carry an
-		// AAAA the filter keeps, so a fast AAAA-only answer never settles and
-		// every such query waits out upstream-timeout. Accepting the first
-		// complete AAAA reply instead would be wrong in the other direction — a
-		// peer's CNAME chain is a strictly better answer, and settling early
-		// loses it. The wait is the price of not knowing which reply is coming;
-		// see docs/superpowers/specs §3.10, which records it as deliberate.
-		decisive = func(msg *dns.Msg) bool {
-			return survivesIPv6Filter(sanitizePassthroughAnswer(msg, question), question)
-		}
-	}
-	ch, cancel := s.startQueries(ctx, req, decisive, decisive)
+	// Passthrough answers are not subject to the China/foreign policy. The
+	// IPv6 filter is not applied here either: each upstream group already ran
+	// it over its own replies, before its intra-group race, so what arrives
+	// from a group has been filtered exactly once.
+	ch, cancel := s.startQueries(ctx, req, nil, nil)
 	defer cancel()
 
 	var best *dns.Msg
 	bestRank := -1
+	// A group whose every member declined this query reports that in its error
+	// rather than in a message. Tracking it lets the final reply say "no source
+	// for this type here" instead of SERVFAIL.
+	ineligible := false
 	// consider folds one result into the running best and reports the rank it
 	// was given, or -1 when it is not selectable. Both select arms below use it:
 	// they must judge a reply identically, and the previous version carried two
 	// copies of this logic that differed — the deadline arm had no tie-break and
 	// no sanitized-away test.
 	consider := func(result upstreamResult) int {
+		if errors.Is(result.err, upstream.ErrNoEligibleUpstream) {
+			ineligible = true
+		}
 		// The sanitizer rewrites its argument in place, so the raw answer
 		// length has to be captured first.
 		rawAnswerLen := 0
@@ -467,13 +385,12 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 			// name, so it cannot become the answer even as a fallback.
 			return -1
 		}
-		filterEmptied := decisive != nil && msg.Rcode == dns.RcodeSuccess && !decisive(msg)
 		// A NOERROR the sanitizer emptied of records it never asked for is not
 		// a NODATA: the upstream answered with junk. Scoring it as one let a
 		// hostile cn upstream turn a peer's genuine NXDOMAIN into a "name
 		// exists, no data" and strip the SOA with it.
 		sanitizedAway := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && rawAnswerLen > 0
-		r := passthroughRank(msg, score, filterEmptied, sanitizedAway)
+		r := passthroughRank(msg, score, sanitizedAway)
 		switch {
 		case r > bestRank:
 			best, bestRank = msg, r
@@ -495,17 +412,43 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 				consider(result)
 			default:
 			}
-			return best
+			return s.finishPassthrough(req, question, best, ineligible)
 		case result := <-ch:
 			// Only a complete answer the client can actually use ends the race
-			// early; a negative, a truncated reply, or one the filter empties
-			// still lets the other group finish.
+			// early; a negative or a truncated reply still lets the other group
+			// finish.
 			if consider(result) == 6 {
-				return best
+				return s.finishPassthrough(req, question, best, ineligible)
 			}
 		}
 	}
-	return best
+	return s.finishPassthrough(req, question, best, ineligible)
+}
+
+// finishPassthrough turns the race's outcome into the reply. When no group had
+// an eligible upstream and nothing usable came back, the configuration itself
+// says this resolver has no source for the requested type — that is NODATA, a
+// statement about the name, not SERVFAIL, which would invite the client to
+// retry a query no upstream will ever answer.
+func (s *Server) finishPassthrough(req *dns.Msg, question dns.Question, best *dns.Msg, ineligible bool) *dns.Msg {
+	if best != nil {
+		return best
+	}
+	// No message to deliver. Returning nil hands SERVFAIL to the caller, which
+	// is right when the groups were reachable but failed; it is wrong when the
+	// configuration left them no member to ask.
+	if !ineligible {
+		return nil
+	}
+	resp := new(dns.Msg)
+	resp.SetReply(req)
+	resp.Rcode = dns.RcodeSuccess
+	// The SOA is owned by the queried name and answers in the queried class, so
+	// a downstream resolver can negative-cache the NODATA against this name.
+	resp.Ns = []dns.RR{ipv6.MinimalSOA(question.Name, question.Qclass)}
+	// No EDNS here on purpose: buildResponse adds OPT and echoes the DO bit, so
+	// nothing downstream depends on this message carrying its own.
+	return resp
 }
 
 // passthroughRank refines passthroughScore into the order the race uses. The
@@ -513,10 +456,8 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 // interchangeable; the rank splits them. Best first:
 //
 //	6  a complete answer carrying the requested type
-//	5  a reply the filter keeps something from — a CNAME chain, a NODATA with
-//	   its SOA — which the client can act on or cache
-//	4  a reply the filter empties — the name exists, this type does not, which
-//	   the filter's own SOA synthesis already states
+//	5  a reply with something to act on or cache — a CNAME chain, a NODATA
+//	   with its SOA
 //	3  an NXDOMAIN — the name does not exist
 //	2  a truncated reply
 //	1  junk the sanitizer stripped — the upstream sent records it had no
@@ -530,18 +471,11 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 // rank and broke ties by group number, which is how a foreign-only AAAA became
 // SERVFAIL and a cn NODATA beat a real answer.
 //
-// The refinement does invert the score in one direction on purpose: an AAAA-only
-// reply for an AAAA query scores 3 but, filtered, ranks 4 — below an empty
-// NOERROR's 5 — because the filter will erase it, so it delivers less. The rule
-// that actually holds is narrower, and the test is named for it: among replies
-// judged by the same filter decision a higher score never ranks lower, and a
-// filter-emptied reply ranks below every reply the filter keeps something from.
-func passthroughRank(msg *dns.Msg, score int, filterEmptied, sanitizedAway bool) int {
-	// filterEmptied is checked first: a reply the filter empties delivers
-	// nothing, whatever its raw records were.
-	if filterEmptied {
-		return 4
-	}
+// The rank no longer has a branch for "the IPv6 filter will empty this": the
+// filter now runs in the upstream group, before the race, so a reply that
+// reaches here has already been filtered. A reply it emptied is ranked as the
+// NODATA it now is, by the ordinary score.
+func passthroughRank(msg *dns.Msg, score int, sanitizedAway bool) int {
 	if score == 3 {
 		return 6
 	}
@@ -591,8 +525,8 @@ func passthroughScore(msg *dns.Msg, question dns.Question) int {
 	}
 	// Scan the whole section before deciding. Returning on the first CNAME made
 	// the score depend on record order: `CNAME, AAAA` scored 2 while
-	// `AAAA, CNAME` scored 3, so a peer whose answer the filter would empty
-	// could outrank a chain that survives it.
+	// `AAAA, CNAME` scored 3, so a reply that merely carried the requested type
+	// could outrank a chain ending in data the client can actually use.
 	for _, rr := range msg.Answer {
 		if !classMatches(rr.Header().Class, question.Qclass) {
 			continue
@@ -840,8 +774,8 @@ func buildResponse(req, upstreamMsg *dns.Msg, limit int, maxTTL time.Duration) *
 		resp.Rcode = upstreamMsg.Rcode
 		resp.Truncated = upstreamMsg.Truncated
 		// Do not copy AD: this process neither validates DNSSEC nor preserves
-		// every record (drop-ipv6 synthesizes an SOA), so asserting AD would
-		// claim validation it cannot guarantee.
+		// every record (the marked-upstream filter synthesizes an SOA), so
+		// asserting AD would claim validation it cannot guarantee.
 		resp.Answer = cloneRRs(upstreamMsg.Answer)
 		resp.Ns = cloneRRs(upstreamMsg.Ns)
 		for _, rr := range upstreamMsg.Extra {
@@ -1037,16 +971,12 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	defer cancel()
 
 	if !isA {
+		// No IPv6 filter call here: each upstream group already stripped IPv6
+		// endpoints from its marked members' replies, and a reply that lost
+		// everything carries the group's synthesized NODATA SOA.
 		resp := s.queryPassthrough(ctx, req, question)
 		if resp == nil {
 			return errorResponse(req, dns.RcodeServerFailure)
-		}
-		if s.opts.DropIPv6 {
-			// Strip IPv6 endpoints from every passthrough type. Checking only
-			// AAAA would let ANY and HTTPS/SVCB (ipv6hint) answers bypass the
-			// policy.
-			resp = resp.Copy()
-			filterIPv6Response(resp, question.Name, question.Qclass)
 		}
 		return buildResponse(req, resp, limit, s.opts.CacheMaxTTL)
 	}
@@ -1483,185 +1413,6 @@ func requestDO(req *dns.Msg) bool {
 	}
 	opt := req.IsEdns0()
 	return opt != nil && opt.Do()
-}
-
-func filterIPv6Response(msg *dns.Msg, qname string, qclass uint16) {
-	originalAnswerLen := len(msg.Answer)
-	answer, removed := filterIPv6Records(msg.Answer)
-	msg.Answer = answer
-
-	filteredAuthority, _ := filterIPv6Records(msg.Ns)
-	authority := make([]dns.RR, 0, len(filteredAuthority)+1)
-	hasSOA := false
-	for _, rr := range filteredAuthority {
-		if rr.Header().Rrtype == dns.TypeSOA {
-			hasSOA = true
-		}
-		authority = append(authority, rr)
-	}
-	// Only a NODATA result gets a synthesized SOA (RFC 2308): the answer must
-	// have been emptied or lost IPv6 records, and the reply must not be
-	// truncated. An NXDOMAIN is excluded even when its answer is empty: RFC 2308
-	// puts the negative SOA at a zone apex, and fabricating one owned by the
-	// qname would assert that a name that does not exist is a zone. Error
-	// replies and positive CNAME-only answers must not gain fabricated SOA data
-	// either.
-	if !hasSOA && !msg.Truncated && msg.Rcode == dns.RcodeSuccess &&
-		noUsableAnswer(msg.Answer) && (removed || originalAnswerLen == 0) {
-		authority = append(authority, minimalSOA(qname, qclass))
-	}
-	msg.Ns = authority
-	msg.Extra, _ = filterIPv6Records(msg.Extra)
-}
-
-// noUsableAnswer reports whether filtering left only CNAME/RRSIG records,
-// meaning the response is NODATA rather than a positive answer.
-func noUsableAnswer(records []dns.RR) bool {
-	for _, rr := range records {
-		switch rr.Header().Rrtype {
-		case dns.TypeCNAME, dns.TypeRRSIG:
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-// filterIPv6Records removes IPv6 endpoints: AAAA records and SVCB/HTTPS
-// ipv6hint values. Signatures covering a modified RRset are removed too, since
-// they no longer validate against the rewritten records. The boolean reports
-// whether any answer payload was modified, not whether a signature was dropped.
-func filterIPv6Records(records []dns.RR) ([]dns.RR, bool) {
-	modified := ipv6Rewrites(records)
-	if len(modified) == 0 {
-		return records, false
-	}
-	changed := true
-	filtered := make([]dns.RR, 0, len(records))
-	for _, rr := range records {
-		switch record := rr.(type) {
-		case *dns.AAAA:
-			continue
-		case *dns.SVCB:
-			record.Value = withoutIPv6Hints(record.Value)
-		case *dns.HTTPS:
-			record.Value = withoutIPv6Hints(record.Value)
-		case *dns.RRSIG:
-			key := rrKey{strings.ToLower(record.Hdr.Name), record.TypeCovered, record.Hdr.Class}
-			if _, gone := modified[key]; gone {
-				continue
-			}
-		}
-		filtered = append(filtered, rr)
-	}
-	return filtered, changed
-}
-
-// ipv6Rewrites returns the RRsets filterIPv6Records will rewrite, keyed by
-// (owner, type, class). It is the one place that rule lives: the filter uses it
-// to decide which signatures to drop, and survivesIPv6Filter uses it to predict
-// what the filter will leave behind.
-//
-// Keyed by the full RRset identity: only the RRset actually rewritten loses its
-// signature. Keying by type alone would drop the signature of every untouched
-// RRset of that type in the section, leaving records still valid but with no
-// way to validate them.
-func ipv6Rewrites(records []dns.RR) map[rrKey]struct{} {
-	rewritten := make(map[rrKey]struct{}, 2)
-	for _, rr := range records {
-		hdr := rr.Header()
-		key := rrKey{strings.ToLower(hdr.Name), hdr.Rrtype, hdr.Class}
-		switch record := rr.(type) {
-		case *dns.AAAA:
-			rewritten[key] = struct{}{}
-		case *dns.SVCB:
-			if usesIPv6Hint(record.Value) {
-				rewritten[key] = struct{}{}
-			}
-		case *dns.HTTPS:
-			if usesIPv6Hint(record.Value) {
-				rewritten[key] = struct{}{}
-			}
-		}
-	}
-	return rewritten
-}
-
-// usesIPv6Hint reports whether a SVCB/HTTPS value list carries an ipv6hint,
-// either directly or through mandatory. Both are rewritten together so the
-// record stays self-consistent.
-func usesIPv6Hint(values []dns.SVCBKeyValue) bool {
-	for _, value := range values {
-		if mandatory, ok := value.(*dns.SVCBMandatory); ok {
-			for _, code := range mandatory.Code {
-				if code == dns.SVCB_IPV6HINT {
-					return true
-				}
-			}
-			continue
-		}
-		if value.Key() == dns.SVCB_IPV6HINT {
-			return true
-		}
-	}
-	return false
-}
-
-// withoutIPv6Hints removes SVCB ipv6hint values, which are IPv6 endpoints
-// embedded in an HTTPS/SVCB record. RFC 9460 requires every key named by
-// mandatory to be present, so ipv6hint is removed from that list as well; a
-// mandatory value left empty is dropped.
-func withoutIPv6Hints(values []dns.SVCBKeyValue) []dns.SVCBKeyValue {
-	if !usesIPv6Hint(values) {
-		return values
-	}
-	out := values[:0]
-	for _, value := range values {
-		if mandatory, ok := value.(*dns.SVCBMandatory); ok {
-			codes := mandatory.Code[:0]
-			for _, code := range mandatory.Code {
-				if code != dns.SVCB_IPV6HINT {
-					codes = append(codes, code)
-				}
-			}
-			if len(codes) == 0 {
-				continue
-			}
-			mandatory.Code = codes
-		} else if value.Key() == dns.SVCB_IPV6HINT {
-			continue
-		}
-		out = append(out, value)
-	}
-	return out
-}
-
-func minimalSOA(qname string, qclass uint16) *dns.SOA {
-	name := dns.Fqdn(qname)
-	// The synthesized SOA answers in the client's class. QCLASS=ANY gets IN:
-	// a wildcard class has no records of its own, and the query is answered
-	// with ordinary IN data.
-	soaClass := qclass
-	if soaClass == dns.ClassANY {
-		soaClass = dns.ClassINET
-	}
-	mailbox := "hostmaster."
-	if name != "." {
-		// Prepending "hostmaster." to a near-maximum-length name would exceed
-		// the 255-octet wire limit and make the whole response unparsable.
-		if _, ok := dns.IsDomainName("hostmaster." + name); ok {
-			mailbox = "hostmaster." + name
-		}
-	}
-	return &dns.SOA{
-		Hdr:     dns.RR_Header{Name: name, Rrtype: dns.TypeSOA, Class: soaClass, Ttl: 60},
-		Ns:      name,
-		Mbox:    mailbox,
-		Minttl:  60,
-		Refresh: 0,
-		Retry:   0,
-		Expire:  0,
-	}
 }
 
 // splitByChina classifies the A records of a message. Callers pass the reply

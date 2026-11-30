@@ -36,6 +36,17 @@ type Group struct {
 	decisive func(*dns.Msg) bool
 }
 
+// Addrs returns the group's upstream addresses in configuration order. It is
+// read-only and exists so a caller can rebuild an equivalent group with
+// different per-member policy.
+func (g *Group) Addrs() []string {
+	addrs := make([]string, len(g.members))
+	for i, m := range g.members {
+		addrs[i] = m.Addr
+	}
+	return addrs
+}
+
 // SetDecisive installs a predicate that must accept a reply before it ends the
 // intra-group race. A nil or non-accepting verdict only keeps the reply as a
 // candidate; it never discards it.

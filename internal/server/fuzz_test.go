@@ -12,6 +12,9 @@ import (
 // that for the shapes someone thought of; these fuzz targets cover the ones
 // nobody did. They are differential by construction: the prediction and the
 // real function run on the same generated message and must agree.
+//
+// The IPv6 prediction target is gone with the predicate itself: the filter now
+// runs in the upstream group, and internal/ipv6 fuzzes the filter directly.
 
 // sanitisableARecords predicts what sanitizeAResponse leaves behind. Any
 // disagreement is either a reply the selector reasons about but the client never
@@ -78,77 +81,6 @@ func FuzzSanitisableARecordsMatchSanitizer(f *testing.F) {
 		if joinStrings(predicted) != joinStrings(delivered) {
 			t.Fatalf("qclass=%d rrs=%q: predicted %v, sanitizer delivered %v",
 				qclass, []string{rr1, rr2, rr3}, predicted, delivered)
-		}
-	})
-}
-
-// survivesIPv6Filter predicts whether filterIPv6Response leaves the client
-// anything usable. It has drifted from the filter three times; this covers the
-// input space rather than the shapes each fix happened to add.
-func FuzzSurvivesIPv6FilterMatchesTheFilter(f *testing.F) {
-	seeds := [][]string{
-		{"t.test. 60 IN AAAA 2001:db8::1"},
-		{"t.test. 60 IN A 1.1.1.1"},
-		{"t.test. 60 IN CNAME a.test."},
-		{"t.test. 60 IN RRSIG AAAA 8 2 60 20300101000000 20200101000000 1 t.test. AAAA"},
-		{"t.test. 60 IN RRSIG TXT 8 2 60 20300101000000 20200101000000 1 t.test. AAAA"},
-		{`t.test. 60 IN HTTPS 1 . ipv6hint="2001:db8::1"`},
-		{`t.test. 60 IN HTTPS 1 . alpn="h2"`},
-		{"t.test. 60 IN AAAA 2001:db8::1", "t.test. 60 IN A 1.1.1.1"},
-	}
-	for _, s := range seeds {
-		f.Add(s[0], "", "", uint16(dns.ClassINET))
-	}
-	f.Fuzz(func(t *testing.T, rr1, rr2, rr3 string, qclass uint16) {
-		if qclass != dns.ClassINET && qclass != dns.ClassANY && qclass != dns.ClassCHAOS {
-			return
-		}
-		for _, qtype := range []uint16{dns.TypeAAAA, dns.TypeA, dns.TypeRRSIG, dns.TypeANY} {
-			msg := new(dns.Msg)
-			msg.SetQuestion("t.test.", qtype)
-			msg.Question[0].Qclass = qclass
-			msg.Response = true
-			msg.Rcode = dns.RcodeSuccess
-			for _, text := range []string{rr1, rr2, rr3} {
-				if text == "" {
-					continue
-				}
-				rr, err := dns.NewRR(text)
-				if err != nil || rr == nil {
-					continue
-				}
-				msg.Answer = append(msg.Answer, rr)
-			}
-			predicted := survivesIPv6Filter(msg, msg.Question[0])
-
-			// The oracle is the filter's own output, read as the caller reads it:
-			// any record other than an AAAA or a signature is data the client can
-			// act on — and for an RRSIG query the signature RRset is the answer.
-			// The oracle needs the qtype for the same reason the predicate does.
-			filtered := new(dns.Msg)
-			filtered.MsgHdr = msg.MsgHdr
-			filtered.Question = append([]dns.Question(nil), msg.Question...)
-			filtered.Answer = append([]dns.RR(nil), msg.Answer...)
-			filterIPv6Response(filtered, "t.test.", qclass)
-			// An empty answer is a legitimate NODATA the filter leaves alone, so
-			// it counts as surviving — the same rule the predicate applies. The
-			// filter's own SOA synthesis does not change that: a synthesized SOA
-			// is a negative statement, not data the client asked for.
-			kept := len(msg.Answer) == 0
-			for _, rr := range filtered.Answer {
-				_, isSig := rr.(*dns.RRSIG)
-				switch {
-				case rr.Header().Rrtype == dns.TypeAAAA:
-				case isSig && qtype != dns.TypeRRSIG:
-				default:
-					kept = true
-				}
-			}
-			if predicted != kept {
-				t.Fatalf("qtype=%s qclass=%d rrs=%q: predicted %v, filter kept usable data=%v (%v -> %v)",
-					dns.TypeToString[qtype], qclass, []string{rr1, rr2, rr3},
-					predicted, kept, msg.Answer, filtered.Answer)
-			}
 		}
 	})
 }
