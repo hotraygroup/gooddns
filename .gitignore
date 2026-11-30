@@ -35,3 +35,7 @@ go.work.sum
 
 # Review-agent probe files (never part of the suite)
 zz_*_test.go
+
+# python
+__pycache__/
+*.pyc
