@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic gooddns split refresh
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=15s
+Unit=gooddns-split-refresh.service
+
+[Install]
+WantedBy=timers.target

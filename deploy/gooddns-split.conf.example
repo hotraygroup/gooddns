@@ -1,0 +1,18 @@
+# gooddns-split configuration
+#
+# Only this tool's own values live here. Every environment value (interface,
+# gateway, overlay table/fwmark, client nameservers) is discovered at runtime.
+
+split_fwmark = 0x100
+split_table = 7125
+split_pref = 106
+
+# gooddns configuration that declares `nftset cn` and the `server ... -group cn` upstreams.
+gooddns_conf = /opt/gooddns/etc/gooddns.conf
+
+# Command whose `status -j` prints the overlay client's JSON status.
+# Leave empty to skip DNAT installation and drift detection.
+client_cmd =
+
+# Seconds to wait at boot for the physical default route and the overlay rules.
+ready_timeout = 60

@@ -1,0 +1,7 @@
+[Unit]
+Description=gooddns split refresh
+After=gooddns-split.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gooddns-split refresh

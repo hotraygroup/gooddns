@@ -1,0 +1,14 @@
+[Unit]
+Description=gooddns host traffic split
+After=network.target
+Wants=network.target
+Before=gooddns.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/gooddns-split apply
+ExecStop=/usr/local/bin/gooddns-split remove
+
+[Install]
+WantedBy=multi-user.target

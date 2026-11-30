@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""Host traffic split for gooddns behind an overlay client.
+
+Design: docs/superpowers/specs/2026-11-30-local-split-deployment-design.md
+
+Actions:
+    apply     create tables/sets/chain/rules; write runtime state
+    refresh   self-heal, update gateway and exclusion set, install DNAT
+    drift     re-read client nameservers and rewrite DNAT when they change
+    status    print rules, routes, counters and checks
+    remove    remove everything this tool created (keeps gooddns sets)
+
+All environment-specific values are discovered at runtime; nothing here
+contains a hostname, address or interface name.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+CONFIG_PATH = Path("/etc/gooddns-split.conf")
+STATE_DIR = Path("/run/gooddns-split")
+STATE_PATH = STATE_DIR / "state.json"
+LOCK_PATH = STATE_DIR / "lock"
+DEFAULT_GOODDNS_CONF = "/opt/gooddns/etc/gooddns.conf"
+MARK_COMMENT = "gooddns-split"
+DNAT_TABLE = "gooddns_dnat"
+NAT_TABLE = "gooddns_nat"
+OVERLAY_SET = "overlay_v4"
+GOODDNS_PROBE = ("127.0.0.1", 1053)
+
+DEFAULTS = {
+    "split_fwmark": 0x100,
+    "split_table": 7125,
+    "split_pref": 106,
+    "gooddns_conf": DEFAULT_GOODDNS_CONF,
+    "client_cmd": "",
+    "ready_timeout": 60,
+}
+
+log = logging.getLogger("gooddns-split")
+
+
+# ---------------------------------------------------------------- plumbing
+
+
+class Runner:
+    def __init__(self, dry_run: bool = False) -> None:
+        self.dry_run = dry_run
+
+    @staticmethod
+    def _read_only(argv: list[str]) -> bool:
+        if argv[:2] in (["ip", "-j"], ["nft", "-j"], ["nft", "list"], ["sysctl", "-n"]):
+            return True
+        return argv[0] in ("ss", "getent")
+
+    def __call__(self, argv: list[str], *, input_text: str | None = None, check: bool = True):
+        if self.dry_run and not self._read_only(argv):
+            log.info("dry-run: %s", " ".join(shlex.quote(a) for a in argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        p = subprocess.run(argv, input=input_text, text=True, capture_output=True)
+        if check and p.returncode != 0:
+            raise RuntimeError(f"{' '.join(argv)} failed: {p.stderr.strip() or p.stdout.strip()}")
+        return p
+
+
+def ip_json(run: Runner, *args: str) -> list[dict]:
+    out = run(["ip", "-j", *args]).stdout
+    return json.loads(out) if out.strip() else []
+
+
+def nft_json(run: Runner, *args: str) -> dict:
+    out = run(["nft", "-j", *args], check=False).stdout
+    return json.loads(out) if out.strip() else {"nftables": []}
+
+
+def nft_apply(run: Runner, script: str) -> None:
+    run(["nft", "-f", "-"], input_text=script)
+
+
+def nft_table_exists(run: Runner, family: str, table: str) -> bool:
+    return any("table" in o and o["table"].get("name") == table and o["table"].get("family") == family
+               for o in nft_json(run, "list", "tables").get("nftables", []))
+
+
+def nft_chain_exists(run: Runner, family: str, table: str, chain: str) -> bool:
+    for o in nft_json(run, "list", "table", family, table).get("nftables", []):
+        if "chain" in o and o["chain"].get("name") == chain:
+            return True
+    return False
+
+
+def nft_set_exists(run: Runner, family: str, table: str, name: str) -> bool:
+    for o in nft_json(run, "list", "table", family, table).get("nftables", []):
+        if "set" in o and o["set"].get("name") == name:
+            return True
+    return False
+
+
+def nft_set_elements(run: Runner, family: str, table: str, name: str) -> set[str]:
+    out: set[str] = set()
+    for o in nft_json(run, "list", "table", family, table).get("nftables", []):
+        if "set" in o and o["set"].get("name") == name:
+            for el in o["set"].get("elem", []) or []:
+                if isinstance(el, str):
+                    out.add(el)
+    return out
+
+
+def nft_counter(run: Runner, family: str, table: str, chain: str, needle: str) -> int:
+    total = 0
+    for o in nft_json(run, "list", "table", family, table).get("nftables", []):
+        if "rule" not in o or o["rule"].get("chain") != chain:
+            continue
+        blob = json.dumps(o["rule"], ensure_ascii=False)
+        if needle not in blob:
+            continue
+        for expr in o["rule"].get("expr", []):
+            if isinstance(expr, dict) and "counter" in expr:
+                total += int(expr["counter"].get("packets", 0))
+    return total
+
+
+# ------------------------------------------------------------ config/state
+
+
+def load_config(path: str | Path = CONFIG_PATH) -> dict:
+    cfg = dict(DEFAULTS)
+    p = Path(path)
+    if not p.exists():
+        return cfg
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if key in ("split_fwmark", "split_table", "split_pref", "ready_timeout"):
+            cfg[key] = int(value, 0)
+        elif key in cfg:
+            cfg[key] = value
+        else:
+            log.warning("unknown config key: %s", key)
+    return cfg
+
+
+def load_state(path: str | Path = STATE_PATH) -> dict:
+    p = Path(path)
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict, path: str | Path = STATE_PATH) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+# -------------------------------------------------------------- discovery
+
+
+def parse_rules(rules: list[dict]) -> list[dict]:
+    return [r for r in rules if "priority" in r]
+
+
+def overlay_params(rules: list[dict], own_fwmark: int) -> tuple[int, str] | None:
+    for rule in rules:
+        fwmark = rule.get("fwmark")
+        table = rule.get("table")
+        if fwmark is None or table is None:
+            continue
+        try:
+            value = int(str(fwmark), 0)
+        except ValueError:
+            continue
+        if value == own_fwmark:
+            continue
+        return int(table), str(fwmark)
+    return None
+
+
+def overlay_dev(routes: list[dict]) -> str | None:
+    for r in routes:
+        if r.get("dst") == "default" and r.get("dev"):
+            return str(r["dev"])
+    return None
+
+
+def physical_default(routes: list[dict], overlay_iface: str | None) -> tuple[str, str] | None:
+    candidates = [
+        r for r in routes
+        if r.get("gateway") and r.get("dev") and r.get("dev") != overlay_iface
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda r: int(r.get("metric", 0)))
+    return str(candidates[0]["dev"]), str(candidates[0]["gateway"])
+
+
+def client_status(run: Runner, cfg: dict) -> dict | None:
+    cmd = (cfg.get("client_cmd") or "").strip()
+    if not cmd:
+        return None
+    p = run(shlex.split(cmd) + ["status", "-j"], check=False)
+    if p.returncode != 0 or not p.stdout.strip():
+        return None
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return None
+
+
+def dnat_targets(status: dict | None) -> list[str]:
+    if not isinstance(status, dict):
+        return []
+    out: set[str] = set()
+    for entry in status.get("dnsServers") or []:
+        if not isinstance(entry, dict) or not entry.get("enabled", True):
+            continue
+        for server in entry.get("servers") or []:
+            if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}", str(server)):
+                out.add(str(server))
+    return sorted(out)
+
+
+def _host_of_uri(uri: str) -> str | None:
+    if "://" in uri:
+        host = urlsplit(uri).hostname
+        return host
+    m = re.match(r"^[a-z]+:([^:?]+)", uri)
+    return m.group(1) if m else None
+
+
+def overlay_hosts(status: dict | None) -> list[str]:
+    if not isinstance(status, dict):
+        return []
+    hosts: set[str] = set()
+    management = status.get("management") or {}
+    if isinstance(management, dict) and management.get("url"):
+        h = _host_of_uri(str(management["url"]))
+        if h:
+            hosts.add(h)
+    relays = status.get("relays") or {}
+    for detail in (relays.get("details") or []) if isinstance(relays, dict) else []:
+        if isinstance(detail, dict) and detail.get("uri"):
+            h = _host_of_uri(str(detail["uri"]))
+            if h:
+                hosts.add(h)
+    return sorted(hosts)
+
+
+def resolve_hosts(hosts: list[str]) -> list[str]:
+    ips: set[str] = set()
+    for host in hosts:
+        p = subprocess.run(["getent", "ahostsv4", host], capture_output=True, text=True)
+        for line in p.stdout.splitlines():
+            ip = line.split()[0] if line.split() else ""
+            if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip):
+                ips.add(ip)
+    return sorted(ips)
+
+
+def established_peers(run: Runner, client_cmd: str) -> list[str]:
+    """Fallback: remote addresses that the client process is already talking to."""
+    cmd = (client_cmd or "").strip()
+    if not cmd:
+        return []
+    name = Path(shlex.split(cmd)[0]).name
+    found: set[str] = set()
+    for line in run(["ss", "-tnp"], check=False).stdout.splitlines():
+        if f'("{name}"' not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        peer = parts[4]
+        host = peer.rsplit(":", 1)[0]
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
+            found.add(host)
+    return sorted(found)
+
+
+def gooddns_targets(conf_path: str | Path) -> dict | None:
+    p = Path(conf_path)
+    if not p.exists():
+        return None
+    table = family = cn = foreign = None
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 3 or parts[0] != "nftset":
+            continue
+        m = re.fullmatch(r"#4:([^#]+)#([^#]+)#(.+)", parts[2])
+        if not m:
+            continue
+        family, tbl, set_name = m.group(1), m.group(2), m.group(3)
+        if parts[1] == "cn":
+            table, cn = tbl, set_name
+        elif parts[1] == "foreign":
+            foreign = set_name
+    if not (family and table and cn):
+        return None
+    return {"family": family, "table": table, "cn": cn, "foreign": foreign}
+
+
+def gooddns_cn_servers(conf_path: str | Path) -> list[str]:
+    p = Path(conf_path)
+    if not p.exists():
+        return []
+    out: list[str] = []
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        parts = raw.strip().split()
+        if len(parts) >= 4 and parts[0] == "server" and "-group" in parts:
+            idx = parts.index("-group")
+            if idx + 1 < len(parts) and parts[idx + 1] == "cn":
+                out.append(parts[1].split(":")[0])
+    return sorted(set(out))
+
+
+def gooddns_upstreams(conf_path: str | Path) -> list[str]:
+    p = Path(conf_path)
+    if not p.exists():
+        return []
+    out: list[str] = []
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        parts = raw.strip().split()
+        if len(parts) >= 2 and parts[0] == "server":
+            out.append(parts[1].split(":")[0])
+    return sorted(set(out))
+
+
+# --------------------------------------------------------------- rendering
+
+
+def render_mark_rule(family: str, table: str, cn_set: str, excl_set: str, fwmark: int) -> str:
+    return (
+        f"table {family} {table} {{\n"
+        f"  chain output {{\n"
+        f'    type route hook output priority mangle; policy accept;\n'
+        f"    ip daddr @{cn_set} ip daddr != @{excl_set} meta mark 0 "
+        f"meta mark set {fwmark:#x} counter comment \"{MARK_COMMENT}\"\n"
+        f"  }}\n"
+        f"}}\n"
+    )
+
+
+def render_route_commands(dev: str, gw: str, table: int) -> str:
+    return f"ip route replace default via {gw} dev {dev} table {table}\n"
+
+
+def dnat_fingerprint(targets: list[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(targets)).encode()).hexdigest()[:16]
+
+
+def render_dnat(targets: list[str]) -> str:
+    lines = [f"table ip {DNAT_TABLE} {{", "  chain output {",
+             "    type nat hook output priority -110; policy accept;"]
+    for target in targets:
+        ip, port = target.rsplit(":", 1)
+        for proto in ("udp", "tcp"):
+            lines.append(f"    ip daddr {ip} {proto} dport {port} dnat to 127.0.0.1:1053")
+    lines += ["  }", "}"]
+    return "\n".join(lines) + "\n"
+
+
+def render_nat(fwmark: int, dev: str) -> str:
+    return (
+        f"table ip {NAT_TABLE} {{\n"
+        f"  chain post {{\n"
+        f"    type nat hook postrouting priority srcnat; policy accept;\n"
+        f"    meta mark {fwmark:#x} oifname \"{dev}\" masquerade\n"
+        f"  }}\n"
+        f"}}\n"
+    )
+
+
+# ----------------------------------------------------------------- checks
+
+
+def probe_gooddns() -> bool:
+    try:
+        with socket.create_connection(GOODDNS_PROBE, timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_gooddns_objects(run: Runner, target: dict, seeds: list[str]) -> None:
+    family, table, cn = target["family"], target["table"], target["cn"]
+    script = []
+    if not nft_table_exists(run, family, table):
+        script.append(f"table {family} {table} {{")
+        script.append(f"  set {cn} {{ type ipv4_addr; }}")
+        if target.get("foreign"):
+            script.append(f"  set {target['foreign']} {{ type ipv4_addr; }}")
+        script.append(f"  set {OVERLAY_SET} {{ type ipv4_addr; }}")
+        script.append("}")
+    else:
+        existing = set()
+        for o in nft_json(run, "list", "table", family, table).get("nftables", []):
+            if "set" in o:
+                existing.add(o["set"].get("name"))
+        for name in [cn, target.get("foreign"), OVERLAY_SET]:
+            if name and name not in existing:
+                script.append(f"add set {family} {table} {name} {{ type ipv4_addr; }}")
+    if script:
+        nft_apply(run, "\n".join(script) + "\n")
+    if seeds:
+        nft_apply(run, f"add element {family} {table} {cn} {{ {', '.join(seeds)} }}\n")
+
+
+def ensure_mark_chain(run: Runner, target: dict, fwmark: int) -> None:
+    family, table, cn = target["family"], target["table"], target["cn"]
+    if nft_chain_exists(run, family, table, "output"):
+        blob = json.dumps(nft_json(run, "list", "table", family, table), ensure_ascii=False)
+        if MARK_COMMENT in blob and f"0x{fwmark:08x}" in blob.lower():
+            return
+        nft_apply(run, f"flush chain {family} {table} output\n")
+        nft_apply(run, f"delete chain {family} {table} output\n")
+    nft_apply(run, render_mark_rule(family, table, cn, OVERLAY_SET, fwmark))
+
+
+def update_overlay_set(run: Runner, target: dict, wanted: set[str]) -> None:
+    family, table = target["family"], target["table"]
+    current = nft_set_elements(run, family, table, OVERLAY_SET)
+    add = sorted(wanted - current)
+    remove = sorted(current - wanted)
+    if add:
+        nft_apply(run, f"add element {family} {table} {OVERLAY_SET} {{ {', '.join(add)} }}\n")
+    if remove:
+        nft_apply(run, f"delete element {family} {table} {OVERLAY_SET} {{ {', '.join(remove)} }}\n")
+
+
+def table_exclusions(run: Runner, table: str) -> set[str]:
+    out: set[str] = set()
+    if not table:
+        return out
+    for route in ip_json(run, "route", "show", "table", str(table)):
+        dst = route.get("dst")
+        if dst and dst != "default":
+            out.add(str(dst).split("/")[0])
+    return out
+
+
+def apply_exclusions(run: Runner, cfg: dict, state: dict) -> None:
+    target = gooddns_targets(cfg["gooddns_conf"])
+    if not target or not state.get("overlay_table"):
+        return
+    excluded = table_exclusions(run, state["overlay_table"])
+    excluded.update(state.get("overlay_host_ips") or [])
+    if excluded:
+        update_overlay_set(run, target, excluded)
+        state["overlay_excluded"] = sorted(excluded)
+
+
+def ensure_route(run: Runner, dev: str, gw: str, table: int) -> None:
+    run(["ip", "route", "replace", "default", "via", gw, "dev", dev, "table", str(table)])
+
+
+def ensure_rule(run: Runner, cfg: dict) -> None:
+    fwmark, table, pref = cfg["split_fwmark"], cfg["split_table"], cfg["split_pref"]
+    for rule in parse_rules(ip_json(run, "rule", "show")):
+        try:
+            if int(rule.get("priority", -1)) != pref:
+                continue
+        except (TypeError, ValueError):
+            continue
+        try:
+            same = int(str(rule.get("table"))) == table and int(str(rule.get("fwmark", "")), 0) == fwmark
+        except (TypeError, ValueError):
+            same = False
+        if same:
+            return
+        run(["ip", "rule", "del", "pref", str(pref)], check=False)
+        break
+    run(["ip", "rule", "add", "fwmark", f"{fwmark:#x}", "lookup", str(table), "pref", str(pref)])
+
+
+def ensure_nat(run: Runner, cfg: dict, dev: str) -> None:
+    if nft_table_exists(run, "ip", NAT_TABLE):
+        blob = json.dumps(nft_json(run, "list", "table", "ip", NAT_TABLE), ensure_ascii=False)
+        if f"{cfg['split_fwmark']:#x}" in blob.lower() and dev in blob:
+            return
+        nft_apply(run, f"delete table ip {NAT_TABLE}\n")
+    nft_apply(run, render_nat(cfg["split_fwmark"], dev))
+
+
+def ensure_dnat(run: Runner, targets: list[str], state: dict) -> None:
+    if not targets or not probe_gooddns():
+        return
+    fp = dnat_fingerprint(targets)
+    if state.get("dnat_fingerprint") == fp and nft_table_exists(run, "ip", DNAT_TABLE):
+        return
+    if nft_table_exists(run, "ip", DNAT_TABLE):
+        nft_apply(run, f"delete table ip {DNAT_TABLE}\n")
+    nft_apply(run, render_dnat(targets))
+    state["dnat_fingerprint"] = fp
+    state["dnat_targets"] = targets
+
+
+# ------------------------------------------------------------------ state
+
+
+def discover(run: Runner, cfg: dict, *, wait: int) -> dict:
+    deadline = time.time() + wait
+    last = "no data"
+    while True:
+        try:
+            rules = parse_rules(ip_json(run, "rule", "show"))
+            overlay = overlay_params(rules, cfg["split_fwmark"])
+            if not overlay:
+                raise RuntimeError("no overlay fwmark rule")
+            overlay_table, overlay_fwmark = overlay
+            overlay_routes = ip_json(run, "route", "show", "table", str(overlay_table))
+            overlay_iface = overlay_dev(overlay_routes)
+            if not overlay_iface:
+                raise RuntimeError(f"table {overlay_table} has no default route")
+            defaults = ip_json(run, "route", "show", "default")
+            phy = physical_default(defaults, overlay_iface)
+            if not phy:
+                raise RuntimeError("no physical default route")
+            dev, gw = phy
+            return {
+                "physical_dev": dev,
+                "physical_gw": gw,
+                "overlay_table": str(overlay_table),
+                "overlay_fwmark": overlay_fwmark,
+                "overlay_dev": overlay_iface,
+            }
+        except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
+            last = str(exc)
+            if time.time() >= deadline:
+                raise RuntimeError(f"readiness wait failed after {wait}s: {last}") from exc
+            time.sleep(1)
+
+
+# ---------------------------------------------------------------- actions
+
+
+def cmd_apply(cfg: dict, run: Runner) -> int:
+    target = gooddns_targets(cfg["gooddns_conf"])
+    if not target:
+        log.error("cannot find an IPv4 cn nftset in %s", cfg["gooddns_conf"])
+        return 1
+    seeds = gooddns_cn_servers(cfg["gooddns_conf"])
+
+    state = discover(run, cfg, wait=cfg["ready_timeout"])
+    state.update({"split_fwmark": cfg["split_fwmark"], "split_table": cfg["split_table"]})
+
+    ensure_gooddns_objects(run, target, seeds)
+    ensure_mark_chain(run, target, cfg["split_fwmark"])
+    ensure_route(run, state["physical_dev"], state["physical_gw"], cfg["split_table"])
+    ensure_rule(run, cfg)
+    ensure_nat(run, cfg, state["physical_dev"])
+
+    status = client_status(run, cfg)
+    targets = dnat_targets(status)
+    if targets:
+        state["dnat_targets"] = targets
+    hosts = overlay_hosts(status)
+    resolved = resolve_hosts(hosts)
+    if not resolved and hosts:
+        resolved = established_peers(run, cfg.get("client_cmd", ""))
+    state["overlay_host_ips"] = sorted(resolved)
+    apply_exclusions(run, cfg, state)
+
+    if not run.dry_run:
+        save_state(state)
+    log.info("applied: %s dev=%s gw=%s table=%s fwmark=%s",
+             target["table"], state["physical_dev"], state["physical_gw"],
+             cfg["split_table"], f"{cfg['split_fwmark']:#x}")
+    return 0
+
+
+def cmd_refresh(cfg: dict, run: Runner) -> int:
+    state = load_state()
+    try:
+        fresh = discover(run, cfg, wait=5)
+    except RuntimeError as exc:
+        log.warning("refresh skipped: %s", exc)
+        return 0
+    state.update(fresh)
+    target = gooddns_targets(cfg["gooddns_conf"])
+    if not target:
+        return 1
+    ensure_gooddns_objects(run, target, gooddns_cn_servers(cfg["gooddns_conf"]))
+    ensure_mark_chain(run, target, cfg["split_fwmark"])
+    ensure_route(run, state["physical_dev"], state["physical_gw"], cfg["split_table"])
+    ensure_rule(run, cfg)
+    ensure_nat(run, cfg, state["physical_dev"])
+
+    apply_exclusions(run, cfg, state)
+    ensure_dnat(run, state.get("dnat_targets") or [], state)
+    if not run.dry_run:
+        save_state(state)
+    return 0
+
+
+def cmd_drift(cfg: dict, run: Runner) -> int:
+    state = load_state()
+    status = client_status(run, cfg)
+    if status is None:
+        log.warning("drift: client status unavailable; keeping current state")
+        return 0
+    changed = False
+
+    targets = dnat_targets(status)
+    if targets:
+        if targets != (state.get("dnat_targets") or []):
+            log.warning("drift: client nameservers changed to %s", ", ".join(targets))
+            state["dnat_targets"] = targets
+            ensure_dnat(run, targets, state)
+            changed = True
+    else:
+        log.warning("drift: no usable client nameservers; keeping current DNAT")
+
+    hosts = overlay_hosts(status)
+    resolved = resolve_hosts(hosts)
+    if not resolved and hosts:
+        resolved = established_peers(run, cfg.get("client_cmd", ""))
+    if resolved and resolved != (state.get("overlay_host_ips") or []):
+        state["overlay_host_ips"] = resolved
+        apply_exclusions(run, cfg, state)
+        changed = True
+
+    if changed and not run.dry_run:
+        save_state(state)
+    return 0
+
+
+def cmd_status(cfg: dict, run: Runner) -> int:
+    rc = 0
+    print("== ip rule ==")
+    print(run(["ip", "-4", "rule", "show"], check=False).stdout.strip())
+    print("\n== split table ==")
+    routes = ip_json(run, "route", "show", "table", str(cfg["split_table"]))
+    print(f"routes: {len(routes)}")
+    print("\n== route probes ==")
+    for label, addr in (("loopback", "127.0.0.1"),):
+        print(f"  {label}: {run(['ip', '-4', 'route', 'get', addr], check=False).stdout.strip()}")
+
+    target = gooddns_targets(cfg["gooddns_conf"])
+    if target:
+        family, table = target["family"], target["table"]
+        mark = nft_counter(run, family, table, "output", MARK_COMMENT)
+        dnat = 0
+        if nft_table_exists(run, "ip", DNAT_TABLE):
+            for o in nft_json(run, "list", "table", "ip", DNAT_TABLE).get("nftables", []):
+                if "rule" in o:
+                    for expr in o["rule"].get("expr", []):
+                        if isinstance(expr, dict) and "counter" in expr:
+                            dnat += int(expr["counter"].get("packets", 0))
+        print(f"\n== counters ==\n  mark={mark}  dnat={dnat}")
+        if mark == 0:
+            print("  note: no marked traffic observed yet")
+        if dnat == 0:
+            print("  note: no DNAT traffic observed yet")
+
+        upstreams = set(gooddns_upstreams(cfg["gooddns_conf"]))
+        clash = upstreams & {t.rsplit(":", 1)[0] for t in (load_state().get("dnat_targets") or [])}
+        if clash:
+            print(f"  WARNING: gooddns upstream overlaps DNAT target: {', '.join(sorted(clash))}")
+            rc = 1
+
+    rp = run(["sysctl", "-n", "net.ipv4.conf.all.rp_filter"], check=False).stdout.strip()
+    print(f"\n== rp_filter ==\n  all={rp or '?'}")
+    if rp == "1":
+        print("  WARNING: strict rp_filter may drop replies on the physical interface")
+        rc = 1
+    return rc
+
+
+def cmd_remove(cfg: dict, run: Runner) -> int:
+    target = gooddns_targets(cfg["gooddns_conf"])
+    if target:
+        family, table = target["family"], target["table"]
+        if nft_chain_exists(run, family, table, "output"):
+            nft_apply(run, f"delete chain {family} {table} output\n")
+        if nft_set_exists(run, family, table, OVERLAY_SET):
+            nft_apply(run, f"delete set {family} {table} {OVERLAY_SET}\n")
+    for tbl in (NAT_TABLE, DNAT_TABLE):
+        if nft_table_exists(run, "ip", tbl):
+            nft_apply(run, f"delete table ip {tbl}\n")
+    run(["ip", "rule", "del", "fwmark", f"{cfg['split_fwmark']:#x}", "pref", str(cfg["split_pref"])], check=False)
+    run(["ip", "route", "flush", "table", str(cfg["split_table"])], check=False)
+    log.info("removed")
+    return 0
+
+
+# ------------------------------------------------------------------- main
+
+ACTIONS = {
+    "apply": cmd_apply,
+    "refresh": cmd_refresh,
+    "drift": cmd_drift,
+    "status": cmd_status,
+    "remove": cmd_remove,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Host traffic split for gooddns")
+    parser.add_argument("action", choices=sorted(ACTIONS))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--config", default=str(CONFIG_PATH))
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    cfg = load_config(args.config)
+    run = Runner(dry_run=args.dry_run)
+
+    if args.action in ("apply", "refresh", "drift", "remove"):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOCK_PATH, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return ACTIONS[args.action](cfg, run)
+    return ACTIONS[args.action](cfg, run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

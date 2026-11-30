@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic gooddns split drift check
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=5min
+Unit=gooddns-split-drift.service
+
+[Install]
+WantedBy=timers.target
