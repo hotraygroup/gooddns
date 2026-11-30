@@ -96,16 +96,21 @@ func run(args []string, stdout io.Writer) error {
 	var chinaPtr atomic.Pointer[chnroute.Set]
 	chinaPtr.Store(china)
 
-	var cnAddrs, foreignAddrs []string
+	// The per-server -drop-ipv6 mark travels with the address into the group
+	// constructor; rebuilding the groups from bare strings here would silently
+	// discard the policy the configuration just parsed. Appending in
+	// configuration order keeps a member's position within each group stable.
+	var cnMembers, foreignMembers []upstream.Member
 	for _, item := range cfg.Upstreams {
+		member := upstream.Member{Addr: item.Addr, DropIPv6: item.DropIPv6}
 		if item.Group == config.GroupCN {
-			cnAddrs = append(cnAddrs, item.Addr)
+			cnMembers = append(cnMembers, member)
 		} else {
-			foreignAddrs = append(foreignAddrs, item.Addr)
+			foreignMembers = append(foreignMembers, member)
 		}
 	}
-	cnGroup := upstream.NewGroup(cnAddrs, cfg.UpstreamTimeout)
-	foreignGroup := upstream.NewGroup(foreignAddrs, cfg.UpstreamTimeout)
+	cnGroup := upstream.NewGroupWith(cnMembers, cfg.UpstreamTimeout)
+	foreignGroup := upstream.NewGroupWith(foreignMembers, cfg.UpstreamTimeout)
 	answerCache := cache.New(cfg.CacheSize, cfg.CacheMaxTTL)
 	nftWriter := nftset.NewWriter(cfg.NftSetCN, cfg.NftSetForeign)
 	dnsServer := server.New(server.Options{
@@ -118,11 +123,25 @@ func run(args []string, stdout io.Writer) error {
 	defer stop()
 	go refreshChina(ctx, cfg, &chinaPtr)
 	slog.Info("starting DNS server", "udp_binds", cfg.UDPBinds, "tcp_binds", cfg.TCPBinds,
-		"cn_upstreams", len(cnAddrs), "foreign_upstreams", len(foreignAddrs), "nftsets_enabled", nftWriter.Enabled())
+		"cn_upstreams", len(cnMembers), "foreign_upstreams", len(foreignMembers),
+		"drop_ipv6_upstreams", countDropIPv6(cnMembers)+countDropIPv6(foreignMembers),
+		"nftsets_enabled", nftWriter.Enabled())
 	if err := dnsServer.Serve(ctx); err != nil {
 		return err
 	}
 	return nil
+}
+
+// countDropIPv6 reports how many upstreams decline to provide IPv6 endpoints,
+// so an operator can see the policy in the startup line.
+func countDropIPv6(members []upstream.Member) int {
+	count := 0
+	for _, member := range members {
+		if member.DropIPv6 {
+			count++
+		}
+	}
+	return count
 }
 
 func configureLogging(name string) {
