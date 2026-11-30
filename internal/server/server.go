@@ -972,8 +972,9 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 
 	if !isA {
 		// No IPv6 filter call here: each upstream group already stripped IPv6
-		// endpoints from its marked members' replies, and a reply that lost
-		// everything carries the group's synthesized NODATA SOA.
+		// endpoints from its marked members' replies. A reply that lost a
+		// legitimate answer carries the group's synthesized NODATA SOA; a junk
+		// reply is passed through for the sanitizer to drop.
 		resp := s.queryPassthrough(ctx, req, question)
 		if resp == nil {
 			return errorResponse(req, dns.RcodeServerFailure)

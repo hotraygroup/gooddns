@@ -1330,11 +1330,13 @@ func TestMarkedUpstreamDropsRRSIGForRemovedAAAA(t *testing.T) {
 // This test used to carry a table of upstream rcodes and assert which ones got a
 // synthesized SOA. With an all-marked pair the upstream is never asked on the
 // AAAA path, so every row became the same NODATA-with-SOA and the table stopped
-// distinguishing anything. Which rcodes a *reply* earns an SOA for is
-// internal/ipv6's Strip contract (TestStripSOAOnlyOnNegativeAnswers, exercised
-// directly on the filter). What is server-level, and what this pins, is the
-// eligible-side error: here the REFUSED reply is a protocol failure, so the
-// NODATA must come from the group that *was* skipped.
+// distinguishing anything. Which rcodes a *reply* earns an SOA for moved with
+// the synthesis to internal/upstream
+// (TestMarkedUpstreamSOASynthesisOnlyForNegativeReplies), while internal/ipv6's
+// TestRemoveNeverSynthesizesSOA pins the other half, that Remove itself never
+// synthesizes. What is server-level, and what this pins, is the eligible-side
+// error: here the REFUSED reply is a protocol failure, so the NODATA must come
+// from the group that *was* skipped.
 func TestMarkedUpstreamSOAForRefusedUpstream(t *testing.T) {
 	refused := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
@@ -2834,7 +2836,7 @@ func TestSanitizeRRSIGMatchingIsExact(t *testing.T) {
 	})
 
 	// The cross-class signature rule moved with the filter: it lives in
-	// internal/ipv6's TestStripDoesNotCrossClasses now, because the filter no
+	// internal/ipv6's TestRemoveDoesNotCrossClasses now, because the filter no
 	// longer runs in this package.
 }
 

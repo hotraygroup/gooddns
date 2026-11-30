@@ -64,7 +64,7 @@ type Upstream struct {
 按查询类型分三种情况。`isA` 沿用服务端的定义：`qtype == A && qclass == IN`。
 
 1. **AAAA 查询**：标记上游**不被查询**。组内其余上游正常竞速。整组的成员都被标记时，`QueryWith` 立即返回哨兵错误 `ErrNoEligibleUpstream`，不发起任何网络请求。
-2. **非 A 查询**（ANY、HTTPS、SVCB、TXT、RRSIG、AAAA 以外的类型）：照常查询全部上游。标记上游的应答在**进入 classify 之前**剥离 AAAA 与 `ipv6hint`；剥离后为空的 NOERROR 由过滤器补一条合成 SOA，与今天的形状一致。
+2. **非 A 查询**（ANY、HTTPS、SVCB、TXT、RRSIG、AAAA 以外的类型）：照常查询全部上游。标记上游的应答在**进入 classify 之前**剥离 AAAA 与 `ipv6hint`；剥离清空的是这个问题本可使用的应答时，按 NODATA 处理并在 qname 上补一条合成 SOA；被剥离的记录若本就只是消毒器会丢掉的垃圾，则整个应答原样透传，绝不因此打开负缓存宽限窗口。
 3. **A 查询**：不做任何 v6 过滤，与今天的 A 路径完全一致。
 
 第 1 条与第 2 条的分界是「这台上游是否被允许提供 v6 端点」，第 3 条的分界是「A 路径本来就与 v6 无关」。把第 3 条排除在外是有意的：今天的全局过滤器也只作用在 passthrough 路径上，A 查询的额外区段（例如 NS 的 AAAA glue）从未被剥过。让标记只改变它该改变的东西。
