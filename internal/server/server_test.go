@@ -6796,3 +6796,49 @@ func TestNoEligibleUpstreamDoesNotOverrideARealAnswer(t *testing.T) {
 		t.Fatalf("AAAA = %s, want the foreign address unchanged", got)
 	}
 }
+
+// A known limitation, pinned so that changing it is a decision rather than an
+// accident. When one group has no eligible upstream and the other group has an
+// unmarked member that merely failed, the client is still told NODATA — with a
+// cacheable SOA — even though an upstream that could answer exists.
+//
+// The rule in finishPassthrough is "at least one group reported
+// ErrNoEligibleUpstream and nothing usable came back". It cannot tell "no
+// unmarked member anywhere" (a configuration fact, correctly NODATA) from "an
+// unmarked member exists but is down" (a transient failure, which should be
+// SERVFAIL so the client retries). Distinguishing them needs the per-group mark
+// state at the server, which the design deliberately keeps out of that layer.
+//
+// See spec §7, "已知限制". If this test starts failing, someone changed the
+// behaviour — decide deliberately and update the spec with it.
+func TestKnownLimitationMarkedGroupPlusFailedPeerAnswersCacheableNodata(t *testing.T) {
+	marked, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		return msg
+	})
+	// Unmarked, but refusing service right now.
+	refusing, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		msg.Rcode = dns.RcodeRefused
+		return msg
+	})
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute},
+		withDrop(t, marked), refusing,
+		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nftset.NewWriter(nil, nil))
+
+	resp := s.Handle(requestForName("t.test.", dns.TypeAAAA))
+	if resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("rcode = %s, want NOERROR (the known limitation): %v", dns.RcodeToString[resp.Rcode], resp)
+	}
+	if len(resp.Answer) != 0 {
+		t.Fatalf("answer = %v, want none", resp.Answer)
+	}
+	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
+		t.Fatalf("authority = %v, want the synthesized SOA a downstream may cache", resp.Ns)
+	}
+	if ttl := resp.Ns[0].Header().Ttl; ttl == 0 {
+		t.Fatal("the synthesized SOA has TTL 0, so it is not cacheable; the limitation would not matter")
+	}
+}
