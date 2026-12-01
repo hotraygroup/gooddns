@@ -8,7 +8,7 @@ gooddns 是一个用 Go 编写的精简版 SmartDNS 转发器。它并发查询�
 - 并发查询两组，根据 APNIC 中国 IPv4 网段判断采用哪组结果；一组失败时使用另一组的成功结果。
 - 支持 UDP 与 TCP 客户端连接，以及上游 UDP 查询失败或截断时回退到 TCP。
 - 支持 A 记录答案缓存、客户端 EDNS0 缓冲限制和 UDP 截断。
-- AAAA 默认透传。用 `-drop-ipv6` 标记的上游不接收 AAAA 查询，其应答中的 AAAA 与 `ipv6hint` 会被剥离；标记全部上游即等价于全局丢弃，此时 AAAA 查询立即返回 NODATA（带 SOA）而不是等满超时。
+- AAAA 默认透传。用 `-drop-ipv6` 标记的上游不接收 AAAA 查询；它对其他类型查询的应答中，AAAA 记录与 HTTPS/SVCB 的 `ipv6hint` 会被剥离。类 IN 的 A 查询不受该标记影响。所有上游都被标记时，AAAA 查询不发给任何上游，立即返回 NODATA（带合成 SOA）而不是等满超时；这与旧的全局 `drop-ipv6` 不同——后者会查询后剥离、保留 CNAME 链，且每条 AAAA 查询都要等满预算。
 - 可选地将最终答案中的中国和非中国 IPv4 地址分别写入 nftables set。set 需要预先创建，gooddns 不会创建或清理 set 元素。
 - 仓库提供 APNIC 数据快照：`etc/china_ip_list.txt`，于 2026-11-27 生成，含 5,499 个 IPv4 前缀；配置的 `chnroute-file` 不可读时会自动尝试该快照及常见安装位置，便于离线启动。运行时会按 `chnroute-refresh` 周期从 APNIC 更新。
 
@@ -32,7 +32,7 @@ go build -o gooddns ./cmd/gooddns
 |---|---|
 | `bind <host:port>` | UDP 监听地址，可重复；默认 `[::]:53` |
 | `bind-tcp <host:port>` | TCP 监听地址，可重复；默认 `[::]:53` |
-| `server <ip[:port]> [-group cn\|foreign] [-drop-ipv6]` | 上游 DNS，可重复；未指定组时默认为 `foreign`；`cn` 与 `foreign` 都至少需要一个上游。`-drop-ipv6` 标记该上游不提供 IPv6 端点：AAAA 查询不会发给它，其应答中的 AAAA 记录与 HTTPS/SVCB 的 `ipv6hint` 也会被剥离 |
+| `server <ip[:port]> [-group cn\|foreign] [-drop-ipv6]` | 上游 DNS，可重复；未指定组时默认为 `foreign`；`cn` 与 `foreign` 都至少需要一个上游。`-drop-ipv6` 标记该上游不提供 IPv6 端点：类 IN 的 AAAA 查询不会发给它；它对其他类型查询的应答中，AAAA 记录与 HTTPS/SVCB 的 `ipv6hint` 会被剥离。类 IN 的 A 查询完全不受影响 |
 | `nftset cn #4:<family>#<table>#<set>` | 中国 IP 的 nftables 目标；可省略 |
 | `nftset foreign #4:<family>#<table>#<set>` | 非中国 IP 的 nftables 目标；可省略 |
 | `chnroute-file <path>` | 中国 IP 前缀本地文件；默认 `/var/lib/gooddns/china_ip.txt`。若使用符号链接，请直接配置真实文件：刷新会替换链接本身而非写入其目标 |
@@ -52,7 +52,9 @@ bind-tcp 127.0.0.1:53
 server 223.5.5.5 -group cn
 server 119.29.29.29 -group cn
 server 8.8.8.8 -group foreign
-server 1.1.1.1 -group foreign
+# -drop-ipv6：该上游不提供 IPv6 端点。AAAA 查询不发给它，其他应答中的
+# AAAA 与 ipv6hint 会被剥离；A 查询不受影响。
+# server 1.1.1.1 -group foreign -drop-ipv6
 
 nftset cn #4:inet#gooddns#cn_v4
 nftset foreign #4:inet#gooddns#foreign_v4
@@ -88,7 +90,13 @@ nft add set inet gooddns foreign_v4 '{ type ipv4_addr; }'
 
 ## 迁移
 
-全局 `drop-ipv6` 指令已移除，含该指令的旧配置会在启动时报 `unknown directive "drop-ipv6"` 失败；需要丢弃 v6 的上游改用 `server` 行的 `-drop-ipv6` 标记。
+全局 `drop-ipv6` 指令已移除，含该指令的旧配置会在启动时报 `unknown directive "drop-ipv6"` 失败。删除该行，并按原意给对应的 `server` 行加 `-drop-ipv6`：
+
+- 原来写 `drop-ipv6 yes`，希望所有上游都不提供 v6：给每一行 `server` 加 `-drop-ipv6`。
+- 只想禁用境外上游（常见情形）：只给 `-group foreign` 的行加标记，国内上游的 AAAA 仍然可用。
+- 原来写 `drop-ipv6 no`：直接删掉，无需添加任何标记。
+
+注意全局 `yes` 与「全部标记」不完全等价：前者查询上游后剥离并保留 CNAME 链，后者根本不查询、AAAA 查询立即返回 NODATA。若需要旧的剥离行为，只能逐台保留未标记并接受 v6 记录到达客户端。
 
 ## 中国 IP 数据说明
 
