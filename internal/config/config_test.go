@@ -405,3 +405,44 @@ func TestParseRejectsTheRemovedGlobalDropIPv6Directive(t *testing.T) {
 		t.Fatalf("error = %v, want it to name the directive as unknown", err)
 	}
 }
+
+func TestParseQueryLogFile(t *testing.T) {
+	c, err := Parse(strings.NewReader("query-log-file /run/gooddns/query.fifo\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.QueryLogFile != "/run/gooddns/query.fifo" {
+		t.Fatalf("QueryLogFile = %q", c.QueryLogFile)
+	}
+}
+
+func TestQueryLogFileIsDisabledByDefault(t *testing.T) {
+	c, err := Parse(strings.NewReader("server 8.8.8.8 -group foreign\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.QueryLogFile != "" {
+		t.Fatalf("QueryLogFile = %q, want empty (disabled)", c.QueryLogFile)
+	}
+}
+
+func TestQueryLogFileRejectsARelativePath(t *testing.T) {
+	// A relative path resolves against whatever working directory the service
+	// manager happens to use, so the pipe the operator watches and the one the
+	// daemon writes need not be the same file.
+	_, err := Parse(strings.NewReader("query-log-file query.fifo\n"))
+	if err == nil {
+		t.Fatal("a relative path was accepted")
+	}
+	if !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("error = %v, want it to say the path must be absolute", err)
+	}
+}
+
+func TestQueryLogFileRequiresExactlyOneArgument(t *testing.T) {
+	for _, in := range []string{"query-log-file\n", "query-log-file /a /b\n"} {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("Parse(%q) expected an error", in)
+		}
+	}
+}

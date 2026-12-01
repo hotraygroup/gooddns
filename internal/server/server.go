@@ -22,6 +22,7 @@ import (
 	"gooddns/internal/chnroute"
 	"gooddns/internal/ipv6"
 	"gooddns/internal/nftset"
+	"gooddns/internal/querylog"
 	"gooddns/internal/selector"
 
 	"gooddns/internal/upstream"
@@ -65,6 +66,9 @@ type Server struct {
 	cache    *cache.Cache
 	nft      *nftset.Writer
 	inflight chan struct{}
+	// queryLog receives one line per answered query. A nil writer disables it;
+	// querylog.Writer tolerates being nil so no call site needs a check.
+	queryLog *querylog.Writer
 
 	nftLogMu sync.Mutex
 	nftLogAt time.Time
@@ -134,6 +138,12 @@ func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.S
 }
 
 func (s *Server) cacheLen() int { return s.cache.Len() }
+
+// SetQueryLog installs the pipe that receives one line per answered query. It
+// must be called before Serve; the field is read without a lock on the query
+// path, which is safe under "construct, then start serving" but not if it
+// changes while queries run.
+func (s *Server) SetQueryLog(w *querylog.Writer) { s.queryLog = w }
 
 type upstreamResult struct {
 	group int
@@ -875,13 +885,21 @@ func cloneRRs(records []dns.RR) []dns.RR {
 }
 
 func (s *Server) Handle(req *dns.Msg) *dns.Msg {
-	return s.handle(req, 0)
+	return s.handle(req, 0, nil)
+}
+
+// queryStats carries the facts about a query that are only visible inside
+// handle and that the query log reports. A nil pointer means "not collecting",
+// which is the path every non-logging caller takes.
+type queryStats struct {
+	cacheHit bool
 }
 
 // handle builds a response for one request. limit is the maximum packed size;
 // zero derives it from the request as a UDP query, while TCP callers pass
-// dns.MaxMsgSize so a large answer is not truncated on the wire.
-func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
+// dns.MaxMsgSize so a large answer is not truncated on the wire. stats, when
+// non-nil, is filled in as the query is served.
+func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 	if req == nil || len(req.Question) == 0 {
 		return errorResponse(req, dns.RcodeFormatError)
 	}
@@ -958,6 +976,9 @@ func (s *Server) handle(req *dns.Msg, limit int) *dns.Msg {
 	if cacheAllowed {
 		key := cache.Key(question.Name, question.Qtype, question.Qclass, do, cd, gen)
 		if cached, ok := s.cache.Get(key); ok {
+			if stats != nil {
+				stats.cacheHit = true
+			}
 			return s.respond(req, cached, limit, s.opts.CacheMaxTTL, china)
 		}
 	}
@@ -1577,14 +1598,48 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {
 	}()
 
 	limit := 0
+	transport := "UDP"
 	if _, tcp := w.RemoteAddr().(*net.TCPAddr); tcp {
 		limit = dns.MaxMsgSize
+		transport = "TCP"
 	}
-	if resp := s.handle(req, limit); resp != nil {
+	started := time.Now()
+	var stats queryStats
+	if resp := s.handle(req, limit, &stats); resp != nil {
+		// Log before writing: a WriteMsg that fails still produced an answer,
+		// and the operator watching the pipe wants to see the query either way.
+		s.logQuery(req, resp, transport, remoteString(w), time.Since(started), stats.cacheHit)
 		if err := w.WriteMsg(resp); err != nil {
 			slog.Warn("failed to write DNS response", "error", err)
 		}
 	}
+}
+
+// logQuery writes one line to the query pipe. Every field is chosen so a
+// single line answers "who asked what, and what did they get": the peer, the
+// transport, the question, the rcode, the latency, the answer count, and
+// whether the cache served it.
+func (s *Server) logQuery(req, resp *dns.Msg, transport, remote string, elapsed time.Duration, cacheHit bool) {
+	if s.queryLog == nil || req == nil || len(req.Question) == 0 {
+		return
+	}
+	question := req.Question[0]
+	rcode := "-"
+	answers := 0
+	if resp != nil {
+		rcode = dns.RcodeToString[resp.Rcode]
+		answers = len(resp.Answer)
+	}
+	cache := "miss"
+	if cacheHit {
+		cache = "hit"
+	}
+	// A single WriteString: the pipe is shared by concurrent queries, and two
+	// writes for one line could interleave with another query's line.
+	s.queryLog.Write(fmt.Sprintf("%s %s %s %s %s %s %s %dans cache=%s\n",
+		time.Now().Format(time.RFC3339Nano), transport, remote,
+		dns.Fqdn(question.Name), dns.TypeToString[question.Qtype],
+		rcode, elapsed.Round(time.Millisecond), answers, cache))
 }
 
 // writeServerFailure answers req with SERVFAIL, swallowing any error and,

@@ -42,6 +42,7 @@ go build -o gooddns ./cmd/gooddns
 | `upstream-timeout <duration>` | 单个上游的总预算（含 UDP 尝试与 TCP 重试）；默认 `2s`，最小 `2ns` |
 | `max-inflight <n>` | 同时处理的**客户端查询**上限；默认 `256`，最大 `1048576`。一个配额代表一次需要转发上游的查询（它会向两个组各发起一次，组内再按上游数并发）；命中缓存的查询不占用配额；达到上限后新查询直接返回 SERVFAIL |
 | `log-level <debug\|info\|warn\|error>` | 日志级别；默认 `info` |
+| `query-log-file <绝对路径>` | 实时查询日志的命名管道；默认不启用。程序启动时创建（已存在的路径会被先删除再重建），退出时删除。每行一条查询：时间、协议、客户端、名称、类型、rcode、耗时、应答条数、缓存命中。无读端时丢弃该行，绝不阻塞查询 |
 
 示例配置：
 
@@ -66,6 +67,7 @@ cache-max-ttl 600
 upstream-timeout 2s
 max-inflight 256
 log-level info
+# query-log-file /var/lib/gooddns/query.fifo
 ```
 
 只配置一个或两个 `nftset` 都有效；两行都省略时程序不会访问 nftables。解析完成后可使用：
@@ -73,6 +75,24 @@ log-level info
 ```sh
 dig @127.0.0.1 www.baidu.com A
 ```
+
+### 实时查询日志
+
+配置 `query-log-file` 后，程序创建一个命名管道并逐条写入查询摘要：
+
+```
+2026-12-01T12:20:48.800+08:00 UDP 127.0.0.1:55647 www.baidu.com. A NOERROR 0s 3ans cache=hit
+```
+
+字段依次为：时间、协议、客户端地址、查询名称、类型、rcode、耗时、应答条数、缓存是否命中。
+
+**用 `cat` 查看，不要用 `tail -f`。** GNU `tail -f` 靠 `stat` 判断文件是否增长，而命名管道的大小恒为 0，所以它不会跟随输出：
+
+```sh
+cat /var/lib/gooddns/query.fifo
+```
+
+程序启动时会删除该路径上已有的任何内容再重建管道，退出时删除它。没有读端时写入会被丢弃（并计数），绝不会阻塞 DNS 查询——这是有意的：一个没人看的日志行不值得让一个查询卡住。
 
 ### nftables 准备
 

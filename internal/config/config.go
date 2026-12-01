@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -60,6 +61,9 @@ type Config struct {
 	UpstreamTimeout time.Duration
 	MaxInflight     int
 	LogLevel        string
+	// QueryLogFile is the named pipe that receives one line per query. Empty
+	// disables the feature.
+	QueryLogFile string
 }
 
 const (
@@ -312,6 +316,19 @@ func (p *parser) parseLine(line string) error {
 			return fmt.Errorf("log-level: want debug, info, warn or error, got %q", fields[1])
 		}
 		p.logLevelSet = true
+		return nil
+	case "query-log-file":
+		if err := wantArgs(fields, 1); err != nil {
+			return err
+		}
+		// A relative path would be resolved against whatever working directory
+		// the service manager happens to use, so the pipe the operator watches
+		// and the one the daemon writes need not be the same file. Require an
+		// absolute path and say why.
+		if !filepath.IsAbs(fields[1]) {
+			return fmt.Errorf("query-log-file: path must be absolute, got %q", fields[1])
+		}
+		p.cfg.QueryLogFile = fields[1]
 		return nil
 	default:
 		return fmt.Errorf("unknown directive %q", fields[0])

@@ -20,6 +20,7 @@ import (
 	"gooddns/internal/chnroute"
 	"gooddns/internal/config"
 	"gooddns/internal/nftset"
+	"gooddns/internal/querylog"
 	"gooddns/internal/server"
 	"gooddns/internal/upstream"
 )
@@ -118,6 +119,25 @@ func run(args []string, stdout io.Writer) error {
 		UpstreamTimeout: cfg.UpstreamTimeout, CacheMaxTTL: cfg.CacheMaxTTL,
 		MaxInflight: cfg.MaxInflight,
 	}, cnGroup, foreignGroup, chinaPtr.Load, answerCache, nftWriter)
+
+	// The query pipe is opened before serving and removed on the way out, so a
+	// stopped daemon leaves no FIFO behind for the next start to trip over. A
+	// failure here is not fatal: losing the debug stream must never cost DNS
+	// service.
+	queryLog, err := querylog.Open(cfg.QueryLogFile)
+	if err != nil {
+		slog.Warn("could not open the query log pipe; continuing without it",
+			"path", cfg.QueryLogFile, "error", err)
+		queryLog = nil
+	}
+	if queryLog != nil {
+		defer func() {
+			if err := queryLog.Close(); err != nil {
+				slog.Warn("failed to remove the query log pipe", "path", cfg.QueryLogFile, "error", err)
+			}
+		}()
+	}
+	dnsServer.SetQueryLog(queryLog)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
