@@ -38,7 +38,7 @@ go build -o gooddns ./cmd/gooddns
 | `chnroute-file <path>` | 中国 IP 前缀本地文件；默认 `/var/lib/gooddns/china_ip.txt`。若使用符号链接，请直接配置真实文件：刷新会替换链接本身而非写入其目标 |
 | `chnroute-refresh <duration>` | APNIC 刷新周期；默认 `24h`，最小 `1s`（更短的周期会退化成对 APNIC 的连续轮询） |
 | `cache-size <n>` | 缓存条目上限；默认 `4096`，`0` 禁用缓存，最大 `1048576`。单条应答超过 8 KiB 时不缓存（仍正常返回） |
-| `cache-max-ttl <seconds>` | 缓存 TTL 上限；默认 `600` 秒，`0` 禁用缓存。同时作为返回给客户端的 TTL 上限，避免客户端缓存时间超过本进程允许的时限 |
+| `cache-max-ttl <seconds>` | 缓存 TTL 上限；默认 `600` 秒，`0` 禁用缓存。同时作为返回给客户端的 TTL 上限，避免客户端缓存时间超过本进程允许的时限。注意这是**上限**：它只会截短上游给的 TTL，不会延长；上游给 47 秒的应答仍然只缓存 47 秒 |
 | `upstream-timeout <duration>` | 单个上游的总预算（含 UDP 尝试与 TCP 重试）；默认 `2s`，最小 `2ns` |
 | `max-inflight <n>` | 同时处理的**客户端查询**上限；默认 `256`，最大 `1048576`。一个配额代表一次需要转发上游的查询（它会向两个组各发起一次，组内再按上游数并发）；命中缓存的查询不占用配额；达到上限后新查询直接返回 SERVFAIL |
 | `log-level <debug\|info\|warn\|error>` | 日志级别；默认 `info` |
@@ -75,6 +75,18 @@ log-level info
 ```sh
 dig @127.0.0.1 www.baidu.com A
 ```
+
+### 缓存覆盖范围
+
+缓存只覆盖**类 IN 的 A 记录查询**。以下查询一律直连上游，不读也不写缓存：
+
+- AAAA、ANY、HTTPS、SVCB、TXT、MX、NS 等所有非 A 类型
+- 非 IN 类的查询（例如 CHAOS）
+- 携带 ECS（EDNS Client Subnet）或 DAU/DHU/N3U 的查询——这些会让上游返回客户端专属的答案，缓存它们等于把一个人的答案发给所有人
+
+非 A 查询不缓存还有一个原因：每条应答都要按 `-drop-ipv6` 规则剥离 IPv6 端点，缓存收益低且容易出错。
+
+实践中的表现是：`dig AAAA` 永远走上游，而 `dig A` 在 TTL 内会命中。这正是查询日志里同一条 `cache=miss` 反复出现在 AAAA 上的原因。
 
 ### 实时查询日志
 
