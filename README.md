@@ -8,7 +8,8 @@ gooddns 是一个用 Go 编写的精简版 SmartDNS 转发器。它并发查询�
 - 并发查询两组，根据 APNIC 中国 IPv4 网段判断采用哪组结果；一组失败时使用另一组的成功结果。
 - 支持 UDP 与 TCP 客户端连接，以及上游 UDP 查询失败或截断时回退到 TCP。
 - 支持 A 记录答案缓存、客户端 EDNS0 缓冲限制和 UDP 截断。
-- AAAA 默认透传。用 `-drop-ipv6` 标记的上游不接收 AAAA 查询；它对其他类型查询的应答中，AAAA 记录与 HTTPS/SVCB 的 `ipv6hint` 会被剥离。类 IN 的 A 查询不受该标记影响。所有上游都被标记时，AAAA 查询不发给任何上游，立即返回 NODATA（带合成 SOA）而不是等满超时；这与旧的全局 `drop-ipv6` 不同——后者会查询后剥离、保留 CNAME 链，且每条 AAAA 查询都要等满预算。
+- AAAA、HTTPS、SVCB 跟随同一域名的 IPv4 路由：IPv4 选中 cn 就用 cn 的应答，IPv4 选中 foreign 或没有结论就用 foreign。优先组没有该类型记录（NODATA）或查询失败时回退到另一组；优先组返回 NXDOMAIN 时不回退。首次 AAAA 查询会并发探测 cn 的 A 记录来确定路由，结论按域名缓存，受 `cache-max-ttl` 约束。
+- 用 `-drop-ipv6` 标记的上游不接收 AAAA 查询；它对其他类型查询的应答中，AAAA 记录与 HTTPS/SVCB 的 `ipv6hint` 会被剥离。类 IN 的 A 查询不受该标记影响。优先组的上游全部被标记时，AAAA 回退到另一组；两组全部被标记时，AAAA 查询不发给任何上游，立即返回 NODATA（带合成 SOA）。
 - 可选地将最终答案中的中国和非中国 IPv4 地址分别写入 nftables set。set 需要预先创建，gooddns 不会创建或清理 set 元素。
 - 仓库提供 APNIC 数据快照：`etc/china_ip_list.txt`，于 2026-11-27 生成，含 5,499 个 IPv4 前缀；配置的 `chnroute-file` 不可读时会自动尝试该快照及常见安装位置，便于离线启动。运行时会按 `chnroute-refresh` 周期从 APNIC 更新。
 
@@ -32,7 +33,7 @@ go build -o gooddns ./cmd/gooddns
 |---|---|
 | `bind <host:port>` | UDP 监听地址，可重复；默认 `[::]:53` |
 | `bind-tcp <host:port>` | TCP 监听地址，可重复；默认 `[::]:53` |
-| `server <ip[:port]> [-group cn\|foreign] [-drop-ipv6]` | 上游 DNS，可重复；未指定组时默认为 `foreign`；`cn` 与 `foreign` 都至少需要一个上游。`-drop-ipv6` 标记该上游不提供 IPv6 端点：类 IN 的 AAAA 查询不会发给它；它对其他类型查询的应答中，AAAA 记录与 HTTPS/SVCB 的 `ipv6hint` 会被剥离。类 IN 的 A 查询完全不受影响 |
+| `server <ip[:port]> [-group cn\|foreign] [-drop-ipv6]` | 上游 DNS，可重复；未指定组时默认为 `foreign`；`cn` 与 `foreign` 都至少需要一个上游。`-drop-ipv6` 标记该上游不提供 IPv6 端点：类 IN 的 AAAA 查询不会发给它；它对其他类型查询的应答中，AAAA 记录与 HTTPS/SVCB 的 `ipv6hint` 会被剥离。类 IN 的 A 查询完全不受影响。AAAA/HTTPS/SVCB 的优先组由同一域名的 A 记录路由决定，详见下文「IPv6 选路」 |
 | `nftset cn #4:<family>#<table>#<set>` | 中国 IP 的 nftables 目标；可省略 |
 | `nftset foreign #4:<family>#<table>#<set>` | 非中国 IP 的 nftables 目标；可省略 |
 | `chnroute-file <path>` | 中国 IP 前缀本地文件；默认 `/var/lib/gooddns/china_ip.txt`。若使用符号链接，请直接配置真实文件：刷新会替换链接本身而非写入其目标 |
@@ -87,6 +88,23 @@ dig @127.0.0.1 www.baidu.com A
 非 A 查询不缓存还有一个原因：每条应答都要按 `-drop-ipv6` 规则剥离 IPv6 端点，缓存收益低且容易出错。
 
 实践中的表现是：`dig AAAA` 永远走上游，而 `dig A` 在 TTL 内会命中。这正是查询日志里同一条 `cache=miss` 反复出现在 AAAA 上的原因。
+
+### IPv6 选路
+
+AAAA、HTTPS、SVCB 不参与中国/非中国地址判定，但它们**跟随同一域名的 IPv4 路由**：
+
+- A 记录全部是中国 IP → 优先使用 cn 组
+- A 记录含非中国 IP、没有 A 记录、查询失败，或没有可用的 IPv4 结论 → 优先使用 foreign 组
+
+优先组给出该类型的记录时直接使用，即使另一组先应答；优先组返回 NXDOMAIN 时也保留 NXDOMAIN。优先组没有该类型记录（NODATA）、被截断、返回 REFUSED 等失败应答、超时，或该组所有上游都带 `-drop-ipv6` 时，使用另一组的应答。两组都没有可用应答且至少一组「没有可用上游」时返回 NOERROR + 合成 SOA，否则 SERVFAIL。
+
+路由结论的来源：
+
+- 已经查过该域名的 A 记录：直接复用选择结果
+- 只查了 AAAA：并发向 cn 组探测一次 A 记录（与 AAAA 查询并行，不增加串行等待），再用同样的「全部是中国地址」规则判定
+- 结论按域名和网段表 generation 缓存，TTL 取自 A 应答并受 `cache-max-ttl` 约束；携带 ECS/DAU/DHU/N3U 的查询会转发这些选项但不写路由缓存
+
+路由结论依赖答案缓存：`cache-size 0` 或 `cache-max-ttl 0` 时不保留路由结论，每条 AAAA 都会重新探测 A。完整语义见 `docs/superpowers/specs/2026-12-02-ipv6-follows-ipv4-route-design.md`。
 
 ### 实时查询日志
 
