@@ -51,11 +51,21 @@ const (
 
 	routeCacheMaxEntries    = 8192
 	routeCacheSweepInterval = time.Minute
+
+	// routeProbeGrace bounds how long an undecided IPv6 query waits for the A
+	// probe once both groups have already replied. It gives a normally-fast
+	// probe time to win the route while keeping a hung A server from adding
+	// the whole upstream timeout to the client's latency.
+	routeProbeGrace = 50 * time.Millisecond
 )
 
 type routeKey struct {
 	name string
 	gen  uint64
+	// cd separates decisions observed with and without Checking Disabled: a
+	// validating upstream may hand back data in one mode that it refuses in the
+	// other, so the A answer behind the decision can differ.
+	cd bool
 }
 
 type routeEntry struct {
@@ -586,11 +596,11 @@ func selectByRoute(req *dns.Msg, question dns.Question, primary, fallback evalua
 	return nil
 }
 
-func (s *Server) getRouteDecision(name string, gen uint64) (isCN bool, ok bool) {
+func (s *Server) getRouteDecision(name string, gen uint64, cd bool) (isCN bool, ok bool) {
 	if !s.cache.Enabled() {
 		return false, false
 	}
-	key := routeKey{name: strings.ToLower(dns.Fqdn(name)), gen: gen}
+	key := routeKey{name: strings.ToLower(dns.Fqdn(name)), gen: gen, cd: cd}
 	now := time.Now()
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()
@@ -608,7 +618,19 @@ func (s *Server) getRouteDecision(name string, gen uint64) (isCN bool, ok bool) 
 	return entry.isCN, true
 }
 
-func (s *Server) setRouteDecision(name string, gen uint64, isCN bool, ttl time.Duration) {
+func (s *Server) setRouteDecision(name string, gen uint64, cd, isCN bool, ttl time.Duration) {
+	s.storeRouteDecision(name, gen, cd, isCN, ttl, true)
+}
+
+// setRouteDecisionIfAbsent stores a probe observation only when no live
+// decision exists. The A path is authoritative: a probe that started before an
+// A query completed must not overwrite that newer selection with its older
+// observation.
+func (s *Server) setRouteDecisionIfAbsent(name string, gen uint64, cd, isCN bool, ttl time.Duration) {
+	s.storeRouteDecision(name, gen, cd, isCN, ttl, false)
+}
+
+func (s *Server) storeRouteDecision(name string, gen uint64, cd, isCN bool, ttl time.Duration, overwrite bool) {
 	if !s.cache.Enabled() || ttl <= 0 {
 		return
 	}
@@ -621,12 +643,15 @@ func (s *Server) setRouteDecision(name string, gen uint64, isCN bool, ttl time.D
 	if ttl <= 0 {
 		return
 	}
-	key := routeKey{name: strings.ToLower(dns.Fqdn(name)), gen: gen}
+	key := routeKey{name: strings.ToLower(dns.Fqdn(name)), gen: gen, cd: cd}
 	now := time.Now()
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()
 	if s.routeSeen == nil {
 		s.routeSeen = make(map[routeKey]routeEntry)
+	}
+	if entry, found := s.routeSeen[key]; found && now.Before(entry.expiresAt) && !overwrite {
+		return
 	}
 	if now.Sub(s.routeSwept) >= routeCacheSweepInterval {
 		for k, entry := range s.routeSeen {
@@ -644,17 +669,16 @@ func (s *Server) setRouteDecision(name string, gen uint64, isCN bool, ttl time.D
 
 func (s *Server) probeCNRoute(ctx context.Context, origReq *dns.Msg, qname string, china *chnroute.Set, gen uint64, cacheSafe bool) bool {
 	fqdn := dns.Fqdn(qname)
+	cd := origReq != nil && origReq.CheckingDisabled
 	aQuestion := dns.Question{Name: fqdn, Qtype: dns.TypeA, Qclass: dns.ClassINET}
 
 	aReq := new(dns.Msg)
 	aReq.SetQuestion(fqdn, dns.TypeA)
 	aReq.RecursionDesired = true
-	if origReq != nil {
-		aReq.CheckingDisabled = origReq.CheckingDisabled
-		if !cacheSafe {
-			if origOpt := origReq.IsEdns0(); origOpt != nil {
-				aReq.Extra = append(aReq.Extra, dns.Copy(origOpt))
-			}
+	aReq.CheckingDisabled = cd
+	if origReq != nil && !cacheSafe {
+		if origOpt := origReq.IsEdns0(); origOpt != nil {
+			aReq.Extra = append(aReq.Extra, dns.Copy(origOpt))
 		}
 	}
 	out := upstreamRequest(aReq)
@@ -691,7 +715,7 @@ func (s *Server) probeCNRoute(ctx context.Context, origReq *dns.Msg, qname strin
 				}
 			}
 			if ttl > 0 {
-				s.setRouteDecision(fqdn, gen, isCN, ttl)
+				s.setRouteDecisionIfAbsent(fqdn, gen, cd, isCN, ttl)
 			}
 		}
 		return isCN
@@ -701,7 +725,7 @@ func (s *Server) probeCNRoute(ctx context.Context, origReq *dns.Msg, qname strin
 		return runProbe(ctx)
 	}
 
-	key := routeKey{name: strings.ToLower(fqdn), gen: gen}
+	key := routeKey{name: strings.ToLower(fqdn), gen: gen, cd: cd}
 	s.routeMu.Lock()
 	// Re-check under the same lock: a probe that finished between the caller's
 	// lookup and this point has already stored the decision, and creating a
@@ -754,8 +778,9 @@ func (s *Server) queryByIPv4Route(ctx context.Context, req *dns.Msg, question dn
 
 	routeCN := false
 	decided := false
+	cd := req != nil && req.CheckingDisabled
 	if cacheSafe {
-		routeCN, decided = s.getRouteDecision(question.Name, gen)
+		routeCN, decided = s.getRouteDecision(question.Name, gen, cd)
 	}
 
 	// Query both groups even when the route is known: the route group's reply
@@ -770,6 +795,16 @@ func (s *Server) queryByIPv4Route(ctx context.Context, req *dns.Msg, question dn
 	if !decided {
 		probeCh = make(chan bool, 1)
 		go func() {
+			// This goroutine is outside both the handler's and the group's
+			// recover. A panic in the probe setup must not take down the
+			// process, and the waiter still needs an answer.
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("recovered from panic in route probe setup",
+						"qname", question.Name, "panic", r, "stack", string(debug.Stack()))
+					probeCh <- false
+				}
+			}()
 			probeCh <- s.probeCNRoute(ctx, req, question.Name, china, gen, cacheSafe)
 		}()
 	}
@@ -777,10 +812,26 @@ func (s *Server) queryByIPv4Route(ctx context.Context, req *dns.Msg, question dn
 	var cnDone, foreignDone bool
 	cnRes := evaluatedResult{rank: -1}
 	foreignRes := evaluatedResult{rank: -1}
+	var probeTimer *time.Timer
+	var probeGrace <-chan time.Time
 
 	tryFinish := func() (*dns.Msg, bool) {
 		if !decided {
-			return nil, false
+			if !cnDone || !foreignDone || probeCh == nil {
+				return nil, false
+			}
+			// Both groups already answered and only the A probe is still
+			// outstanding. Give a normally-fast probe a short grace window;
+			// if it misses that too, settle with the documented undecided
+			// default (foreign) and let the flight warm the route cache. This
+			// keeps a hung A server from adding the whole upstream timeout.
+			if probeTimer == nil {
+				probeTimer = time.NewTimer(routeProbeGrace)
+				probeGrace = probeTimer.C
+				return nil, false
+			}
+			routeCN = false
+			decided = true
 		}
 		primaryDone, primaryRes := foreignDone, foreignRes
 		fallbackDone, fallbackRes := cnDone, cnRes
@@ -840,9 +891,20 @@ func (s *Server) queryByIPv4Route(ctx context.Context, req *dns.Msg, question dn
 		select {
 		case <-ctx.Done():
 			return settle()
+		case <-probeGrace:
+			// The probe missed its grace window; use the undecided default.
+			probeGrace = nil
+			routeCN = false
+			decided = true
+			if msg, ok := tryFinish(); ok {
+				return msg
+			}
 		case routeCN = <-probeCh:
 			decided = true
 			probeCh = nil
+			if probeTimer != nil {
+				probeTimer.Stop()
+			}
 			if msg, ok := tryFinish(); ok {
 				return msg
 			}
@@ -1472,7 +1534,7 @@ func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 			cappedTTL := min(ttl, s.opts.CacheMaxTTL)
 			s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do, cd, gen), choice.Response, cappedTTL)
 			isCN := choice.Source == selector.SourceCN && answerIsAllChina(cnResp, china)
-			s.setRouteDecision(question.Name, gen, isCN, cappedTTL)
+			s.setRouteDecision(question.Name, gen, cd, isCN, cappedTTL)
 		}
 	}
 	return s.respond(req, choice.Response, limit, s.opts.CacheMaxTTL, china)

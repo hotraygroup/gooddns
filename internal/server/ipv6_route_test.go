@@ -21,6 +21,7 @@ type scriptedUpstream struct {
 	answers map[uint16][]string
 	rcodes  map[uint16]int
 	delay   time.Duration
+	delays  map[uint16]time.Duration
 
 	mu        sync.Mutex
 	queries   []dns.Question
@@ -49,6 +50,9 @@ func (u *scriptedUpstream) handle(req *dns.Msg) *dns.Msg {
 	answers := u.answers[q.Qtype]
 	rcode := u.rcodes[q.Qtype]
 	delay := u.delay
+	if byType, ok := u.delays[q.Qtype]; ok {
+		delay = byType
+	}
 	u.mu.Unlock()
 
 	if delay > 0 {
@@ -201,8 +205,6 @@ func TestAAAAFollowsAForeignARoute(t *testing.T) {
 	}
 }
 
-// The route group has no AAAA of its own: the user asked for the foreign IPv6
-// answer in that case rather than a synthesized NODATA.
 // Concurrent AAAA queries for one unknown name share a single A probe; the
 // flight also gives the race detector something to look at.
 func TestConcurrentAAAAQueriesShareOneRouteProbe(t *testing.T) {
@@ -232,6 +234,8 @@ func TestConcurrentAAAAQueriesShareOneRouteProbe(t *testing.T) {
 	}
 }
 
+// The route group has no AAAA of its own: the user asked for the foreign IPv6
+// answer in that case rather than a synthesized NODATA.
 func TestAAAAFallsBackToForeignWhenTheRouteGroupHasNoAAAA(t *testing.T) {
 	cn := newScriptedUpstream(t, map[uint16][]string{
 		dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
@@ -308,7 +312,9 @@ func TestAAAAPrefersTheRouteGroupOverAFasterFallback(t *testing.T) {
 		dns.TypeA:    {"test.com. 60 IN A 1.1.1.1"},
 		dns.TypeAAAA: {"test.com. 60 IN AAAA 2400:cb00::1"},
 	})
-	cn.delay = 80 * time.Millisecond
+	// The A probe (and therefore the route) is fast; only the cn AAAA answer
+	// is slow. The route group must still win when both replies are in.
+	cn.delays = map[uint16]time.Duration{dns.TypeAAAA: 80 * time.Millisecond}
 	foreign := newScriptedUpstream(t, map[uint16][]string{
 		dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
 	})
@@ -318,20 +324,20 @@ func TestAAAAPrefersTheRouteGroupOverAFasterFallback(t *testing.T) {
 	}
 }
 
-// A hung route group must not starve the fallback of the one timeout budget:
-// both queries start together, so the fallback answer is already waiting when
-// the primary is cancelled.
-func TestAAAAFallbackSurvivesAHungRouteGroup(t *testing.T) {
-	cnScript := newScriptedUpstream(t, map[uint16][]string{
-		dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
-	})
+// silentGroup answers queries through respond but silently drops the ones
+// ignore selects, simulating an upstream that accepts a packet and never
+// replies.
+func silentGroup(t *testing.T, ignore func(*dns.Msg) bool, respond func(*dns.Msg) *dns.Msg) *upstream.Group {
+	t.Helper()
 	pc, listener := listenUDPAndTCP(t)
 	mux := dns.NewServeMux()
 	mux.HandleFunc(".", func(w dns.ResponseWriter, req *dns.Msg) {
-		if req.Question[0].Qtype == dns.TypeAAAA {
+		if ignore(req) {
 			return
 		}
-		_ = w.WriteMsg(cnScript.handle(req))
+		if msg := respond(req); msg != nil {
+			_ = w.WriteMsg(msg)
+		}
 	})
 	udpServer := &dns.Server{PacketConn: pc, Handler: mux, UDPSize: 4096}
 	tcpServer := &dns.Server{Listener: listener, Handler: mux}
@@ -341,7 +347,19 @@ func TestAAAAFallbackSurvivesAHungRouteGroup(t *testing.T) {
 		_ = udpServer.Shutdown()
 		_ = tcpServer.Shutdown()
 	})
-	cn := upstream.NewGroup([]string{listener.Addr().String()}, 200*time.Millisecond)
+	return upstream.NewGroup([]string{listener.Addr().String()}, time.Second)
+}
+
+// A hung route group must not starve the fallback of the one timeout budget:
+// both queries start together, so the fallback answer is already waiting when
+// the primary is cancelled.
+func TestAAAAFallbackSurvivesAHungRouteGroup(t *testing.T) {
+	cnScript := newScriptedUpstream(t, map[uint16][]string{
+		dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
+	})
+	cn := silentGroup(t, func(req *dns.Msg) bool {
+		return req.Question[0].Qtype == dns.TypeAAAA
+	}, cnScript.handle)
 
 	foreign := newScriptedUpstream(t, map[uint16][]string{
 		dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
@@ -357,6 +375,84 @@ func TestAAAAFallbackSurvivesAHungRouteGroup(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("fallback took %v; the cancelled primary starved it", elapsed)
+	}
+}
+
+func waitForRouteFlights(t *testing.T, s *Server, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.routeMu.Lock()
+		got := len(s.routeFlights)
+		s.routeMu.Unlock()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("route flights = %d, want %d", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Both IPv6 answers are in hand; a hung A probe must not add the whole
+// upstream timeout to the query. The undecided default (foreign) settles it,
+// and the probe keeps running to warm the route cache.
+func TestFastIPv6AnswersDoNotWaitForAHungRouteProbe(t *testing.T) {
+	cnScript := newScriptedUpstream(t, map[uint16][]string{
+		dns.TypeAAAA: {"test.com. 60 IN AAAA 2400:cb00::1"},
+	})
+	cn := silentGroup(t, func(req *dns.Msg) bool {
+		return req.Question[0].Qtype == dns.TypeA
+	}, cnScript.handle)
+	foreign := newScriptedUpstream(t, map[uint16][]string{
+		dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
+	})
+	s := New(Options{UpstreamTimeout: 400 * time.Millisecond, CacheMaxTTL: time.Minute},
+		cn, foreign.group(t), func() *chnroute.Set { return chinaSet(t) },
+		cache.New(8, time.Minute), nftset.NewWriter(nil, nil))
+
+	started := time.Now()
+	resp := s.Handle(request(dns.TypeAAAA))
+	if got := aaaaAnswer(t, resp); got != "2606:4700::1" {
+		t.Fatalf("AAAA = %s, want the undecided default (foreign)", got)
+	}
+	if elapsed := time.Since(started); elapsed > 150*time.Millisecond {
+		t.Fatalf("query waited %v for a hung A probe; both AAAA answers were already in hand", elapsed)
+	}
+}
+
+// A probe that started before an A query completed must not overwrite the newer
+// A-path decision when it finally returns.
+func TestLateProbeDoesNotOverwriteANewerAPathDecision(t *testing.T) {
+	cnScript := newScriptedUpstream(t, map[uint16][]string{
+		dns.TypeA:    {"test.com. 60 IN A 8.8.8.8"},
+		dns.TypeAAAA: {"test.com. 60 IN AAAA 2400:cb00::1"},
+	})
+	cnScript.delays = map[uint16]time.Duration{dns.TypeA: 120 * time.Millisecond}
+	foreign := newScriptedUpstream(t, map[uint16][]string{
+		dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
+	})
+	s := New(Options{UpstreamTimeout: time.Second, CacheMaxTTL: time.Minute},
+		cnScript.group(t), foreign.group(t), func() *chnroute.Set { return chinaSet(t) },
+		cache.New(8, time.Minute), nftset.NewWriter(nil, nil))
+	_, gen := s.chinaSnapshot()
+
+	done := make(chan *dns.Msg, 1)
+	go func() { done <- s.Handle(request(dns.TypeAAAA)) }()
+	waitForRouteFlights(t, s, 1)
+	// An A query completes while the probe is still on the wire and says the
+	// name is China-routed.
+	s.setRouteDecision("test.com.", gen, false, true, time.Minute)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("AAAA query did not finish")
+	}
+	// Let the older probe return and try to store its (foreign) conclusion.
+	waitForRouteFlights(t, s, 0)
+	if isCN, ok := s.getRouteDecision("test.com.", gen, false); !ok || !isCN {
+		t.Fatalf("late probe overwrote the A-path decision: isCN=%v ok=%v", isCN, ok)
 	}
 }
 
@@ -468,15 +564,36 @@ func TestAAAARouteProbeCarriesECSButIsNotCached(t *testing.T) {
 func TestRouteDecisionCacheIsKeyedAndExpires(t *testing.T) {
 	s := &Server{cache: cache.New(8, time.Minute)}
 	const gen = 7
-	s.setRouteDecision("Example.COM.", gen, true, 30*time.Millisecond)
-	if isCN, ok := s.getRouteDecision("example.com.", gen); !ok || !isCN {
+	s.setRouteDecision("Example.COM.", gen, false, true, 30*time.Millisecond)
+	if isCN, ok := s.getRouteDecision("example.com.", gen, false); !ok || !isCN {
 		t.Fatalf("lookup = %v, %v; want the stored cn decision", isCN, ok)
 	}
-	if _, ok := s.getRouteDecision("example.com.", gen+1); ok {
+	if _, ok := s.getRouteDecision("example.com.", gen+1, false); ok {
 		t.Fatal("a route decision survived a route-table generation change")
 	}
+	if _, ok := s.getRouteDecision("example.com.", gen, true); ok {
+		t.Fatal("a CD=0 decision was served to a CD=1 query")
+	}
 	time.Sleep(40 * time.Millisecond)
-	if _, ok := s.getRouteDecision("example.com.", gen); ok {
+	if _, ok := s.getRouteDecision("example.com.", gen, false); ok {
 		t.Fatal("an expired route decision was still served")
+	}
+}
+
+func TestProbeDecisionDoesNotOverwriteALiveAPathDecision(t *testing.T) {
+	s := &Server{cache: cache.New(8, time.Minute)}
+	const gen = 7
+	// The A path is authoritative.
+	s.setRouteDecision("test.com.", gen, false, true, time.Minute)
+	s.setRouteDecisionIfAbsent("test.com.", gen, false, false, time.Minute)
+	if isCN, ok := s.getRouteDecision("test.com.", gen, false); !ok || !isCN {
+		t.Fatalf("probe overwrote the A-path decision: isCN=%v ok=%v", isCN, ok)
+	}
+	// An expired entry may be replaced by a fresh probe.
+	s.setRouteDecision("expired.test.", gen, false, true, time.Millisecond)
+	time.Sleep(2 * time.Millisecond)
+	s.setRouteDecisionIfAbsent("expired.test.", gen, false, false, time.Minute)
+	if isCN, ok := s.getRouteDecision("expired.test.", gen, false); !ok || isCN {
+		t.Fatalf("expired decision was not replaced: isCN=%v ok=%v", isCN, ok)
 	}
 }
