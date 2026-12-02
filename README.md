@@ -118,6 +118,8 @@ nft add set inet gooddns cn_v4 '{ type ipv4_addr; }'
 nft add set inet gooddns foreign_v4 '{ type ipv4_addr; }'
 ```
 
+gooddns 同时兼容普通单 IP 集合（`{ type ipv4_addr; }`）与带 `flags interval` 的区间集合（如 OpenWrt `fw4` 或与 CIDR 网段共用的集合）：检测到 `flags interval` 时会自动写入闭合的 `[IP, IP+1)` 单地址区间。
+
 绑定 53 端口需要 root 或 `CAP_NET_BIND_SERVICE`。配置了 nftset 时，写入 set 需要 root 或 `CAP_NET_ADMIN`；未配置 nftset 时不需要该权限。nftables 元素永久保留，需要由系统管理规则决定何时清理。
 
 示例验证脚本位于 `scripts/verify.sh`，会查询配置的公开上游并检查 nftables set。
