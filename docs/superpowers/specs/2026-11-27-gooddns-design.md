@@ -393,7 +393,7 @@ func Select(cn, foreign *dns.Msg, china *chnroute.Set) Choice
 
 **只缓存 A 记录查询**：非 A 查询（AAAA 等）不进缓存——每次都要取上游最新结果，标记上游的应答每次都要重新剥离 AAAA，缓存收益低且语义易出错。
 
-**路由结论缓存**：A 查询选中后额外记录「该域名的 A 记录是否全部在中国」的布尔值，供 AAAA/HTTPS/SVCB 选路使用。键为域名 + 中国网段表 generation，TTL 取自该 A 应答并受 `cache-max-ttl` 约束，条目上限 8192，按窗口清理过期项。它不保存应答内容，只保存选路结论；`cache-size 0` / `cache-max-ttl 0` 时不保留，每条 IPv6 查询重新探测。完整语义见 `2026-12-02-ipv6-follows-ipv4-route-design.md`。
+**路由结论缓存**：A 查询选中后额外记录「该域名的 A 记录是否全部在中国」的布尔值，供 AAAA/HTTPS/SVCB 选路使用。键为域名 + 中国网段表 generation + CD 位（DO 只影响 RRSIG，不改变 A 记录，故不参与），TTL 取自该 A 应答并受 `cache-max-ttl` 约束，条目上限 8192，按窗口清理过期项。它不保存应答内容，只保存选路结论；`cache-size 0` / `cache-max-ttl 0` 时不保留，每条 IPv6 查询重新探测。完整语义见 `2026-12-02-ipv6-follows-ipv4-route-design.md`。
 
 **与 nft set 的关系**：缓存命中时**仍然**执行 nft set 写入（元素永久保留且幂等，重复写入无害），确保防火墙侧不丢失条目。未配置任何 nftset 时此步骤整体跳过。
 

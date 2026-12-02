@@ -101,8 +101,8 @@ AAAA、HTTPS、SVCB 不参与中国/非中国地址判定，但它们**跟随同
 路由结论的来源：
 
 - 已经查过该域名的 A 记录：直接复用选择结果
-- 只查了 AAAA：并发向 cn 组探测一次 A 记录（与 AAAA 查询并行，不增加串行等待），再用同样的「全部是中国地址」规则判定
-- 结论按域名和网段表 generation 缓存，TTL 取自 A 应答并受 `cache-max-ttl` 约束；携带 ECS/DAU/DHU/N3U 的查询会转发这些选项但不写路由缓存
+- 只查了 AAAA：并发向 cn 组探测一次 A 记录（与 AAAA 查询并行），再用同样的「全部是中国地址」规则判定；若两个组的 IPv6 应答都已到达而探测仍未完成，最多再等 50ms，然后按未定默认 foreign 返回
+- 结论按域名、网段表 generation 和 CD 位缓存，TTL 取自 A 应答并受 `cache-max-ttl` 约束；携带 ECS/DAU/DHU/N3U 的查询会转发这些选项但不写路由缓存
 
 路由结论依赖答案缓存：`cache-size 0` 或 `cache-max-ttl 0` 时不保留路由结论，每条 AAAA 都会重新探测 A。完整语义见 `docs/superpowers/specs/2026-12-02-ipv6-follows-ipv4-route-design.md`。
 
