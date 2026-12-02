@@ -3633,3 +3633,23 @@ func hintPresent(rr dns.RR) bool {
 	}
 	return false
 }
+
+func TestDropsAllAAAATracksEveryMember(t *testing.T) {
+	if (&Group{}).DropsAllAAAA() {
+		t.Fatal("an empty group reports no eligible upstream; it must not claim the IPv6 policy")
+	}
+	if (*Group)(nil).DropsAllAAAA() {
+		t.Fatal("a nil group must not claim the IPv6 policy")
+	}
+	marked := NewGroupWith([]Member{{Addr: "127.0.0.1", DropIPv6: true}}, time.Second)
+	if !marked.DropsAllAAAA() {
+		t.Fatal("a fully marked group must report it")
+	}
+	mixed := NewGroupWith([]Member{
+		{Addr: "127.0.0.1", DropIPv6: true},
+		{Addr: "127.0.0.2", DropIPv6: false},
+	}, time.Second)
+	if mixed.DropsAllAAAA() {
+		t.Fatal("one unmarked member must clear the policy")
+	}
+}

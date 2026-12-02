@@ -156,3 +156,17 @@ func (c *Cache) Len() int {
 	}
 	return c.lru.Len()
 }
+
+// Enabled reports whether the cache is configured with both positive capacity
+// and positive maximum TTL.
+func (c *Cache) Enabled() bool {
+	return c != nil && c.lru != nil && c.maxTTL > 0
+}
+
+// MaxTTL returns the configured maximum TTL, or 0 if c is nil.
+func (c *Cache) MaxTTL() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.maxTTL
+}

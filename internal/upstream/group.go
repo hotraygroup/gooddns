@@ -47,6 +47,21 @@ func (g *Group) Addrs() []string {
 	return addrs
 }
 
+// DropsAllAAAA reports whether every configured member in g carries DropIPv6.
+// A nil or empty group returns false so unconfigured/broken test servers return
+// SERVFAIL rather than a synthesized NODATA.
+func (g *Group) DropsAllAAAA() bool {
+	if g == nil || len(g.members) == 0 {
+		return false
+	}
+	for _, m := range g.members {
+		if !m.DropIPv6 {
+			return false
+		}
+	}
+	return true
+}
+
 // SetDecisive installs a predicate that must accept a reply before it ends the
 // intra-group race. A nil or non-accepting verdict only keeps the reply as a
 // candidate; it never discards it.
