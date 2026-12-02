@@ -48,7 +48,25 @@ const (
 	// TCP service. The cap is generous — a resolver needs far fewer — and a
 	// connection past it waits in the accept backlog rather than failing.
 	maxTCPConnections = 1024
+
+	routeCacheMaxEntries    = 8192
+	routeCacheSweepInterval = time.Minute
 )
+
+type routeKey struct {
+	name string
+	gen  uint64
+}
+
+type routeEntry struct {
+	isCN      bool
+	expiresAt time.Time
+}
+
+type routeFlight struct {
+	done chan struct{}
+	isCN bool
+}
 
 type Options struct {
 	UDPBinds        []string
@@ -76,6 +94,11 @@ type Server struct {
 	nftMu    sync.Mutex
 	nftSeen  map[[32]byte]time.Time
 	nftSwept time.Time
+
+	routeMu      sync.Mutex
+	routeSeen    map[routeKey]routeEntry
+	routeSwept   time.Time
+	routeFlights map[routeKey]*routeFlight
 
 	// chinaGen is bumped whenever the route table changes identity, and it is
 	// part of the cache key. A cached answer was selected against the table of
@@ -450,6 +473,10 @@ func (s *Server) finishPassthrough(req *dns.Msg, question dns.Question, best *dn
 	if !ineligible {
 		return nil
 	}
+	return syntheticNODATA(req, question)
+}
+
+func syntheticNODATA(req *dns.Msg, question dns.Question) *dns.Msg {
 	resp := new(dns.Msg)
 	resp.SetReply(req)
 	resp.Rcode = dns.RcodeSuccess
@@ -459,6 +486,381 @@ func (s *Server) finishPassthrough(req *dns.Msg, question dns.Question, best *dn
 	// No EDNS here on purpose: buildResponse adds OPT and echoes the DO bit, so
 	// nothing downstream depends on this message carrying its own.
 	return resp
+}
+
+func followsIPv4Route(q dns.Question) bool {
+	if q.Qclass != dns.ClassINET {
+		return false
+	}
+	switch q.Qtype {
+	case dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB:
+		return true
+	default:
+		return false
+	}
+}
+
+func minAnswerTTL(msg *dns.Msg) time.Duration {
+	if msg == nil || len(msg.Answer) == 0 {
+		return 0
+	}
+	lowest := msg.Answer[0].Header().Ttl
+	for _, rr := range msg.Answer[1:] {
+		if rr.Header().Ttl < lowest {
+			lowest = rr.Header().Ttl
+		}
+	}
+	return time.Duration(lowest) * time.Second
+}
+
+type evaluatedResult struct {
+	msg        *dns.Msg
+	rank       int
+	ineligible bool
+}
+
+// complete reports whether this group has an answer that settles the route.
+// NXDOMAIN is definitive. A NOERROR reply without a record of the requested
+// type is NODATA: the route group has no address family to offer, so the other
+// group is allowed to answer. This is what makes an IPv4-China name whose cn
+// resolver has no AAAA fall back to the foreign AAAA instead of reporting
+// "no IPv6".
+func (r evaluatedResult) complete(question dns.Question) bool {
+	if r.msg == nil || r.rank < 3 {
+		return false
+	}
+	if r.msg.Rcode == dns.RcodeNameError {
+		return true
+	}
+	for _, rr := range r.msg.Answer {
+		if !classMatches(rr.Header().Class, question.Qclass) {
+			continue
+		}
+		if question.Qtype == dns.TypeANY || rr.Header().Rrtype == question.Qtype {
+			return true
+		}
+	}
+	return false
+}
+
+func evalGroupResult(result upstreamResult, question dns.Question) evaluatedResult {
+	ineligible := errors.Is(result.err, upstream.ErrNoEligibleUpstream)
+	rawAnswerLen := 0
+	if result.msg != nil {
+		rawAnswerLen = len(result.msg.Answer)
+	}
+	msg := sanitizePassthroughAnswer(result.msg, question)
+	if msg == nil {
+		return evaluatedResult{rank: -1, ineligible: ineligible}
+	}
+	score := passthroughScore(msg, question)
+	if score < 0 {
+		return evaluatedResult{rank: -1, ineligible: ineligible}
+	}
+	sanitizedAway := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && rawAnswerLen > 0
+	return evaluatedResult{
+		msg:        msg,
+		rank:       passthroughRank(msg, score, sanitizedAway),
+		ineligible: ineligible,
+	}
+}
+
+func selectByRoute(req *dns.Msg, question dns.Question, primary, fallback evaluatedResult) *dns.Msg {
+	if primary.complete(question) {
+		return primary.msg
+	}
+	if fallback.msg != nil && fallback.rank > primary.rank {
+		return fallback.msg
+	}
+	if primary.msg != nil {
+		return primary.msg
+	}
+	// Nothing usable came back. When either group says the deployment has no
+	// upstream for this query, the result is the deployment stating "no data
+	// here", not a transient failure: SERVFAIL would make clients retry a
+	// query no configured server will ever answer. This mirrors the
+	// passthrough path's finishPassthrough.
+	if primary.ineligible || fallback.ineligible {
+		return syntheticNODATA(req, question)
+	}
+	return nil
+}
+
+func (s *Server) getRouteDecision(name string, gen uint64) (isCN bool, ok bool) {
+	if !s.cache.Enabled() {
+		return false, false
+	}
+	key := routeKey{name: strings.ToLower(dns.Fqdn(name)), gen: gen}
+	now := time.Now()
+	s.routeMu.Lock()
+	defer s.routeMu.Unlock()
+	if s.routeSeen == nil {
+		return false, false
+	}
+	entry, found := s.routeSeen[key]
+	if !found {
+		return false, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(s.routeSeen, key)
+		return false, false
+	}
+	return entry.isCN, true
+}
+
+func (s *Server) setRouteDecision(name string, gen uint64, isCN bool, ttl time.Duration) {
+	if !s.cache.Enabled() || ttl <= 0 {
+		return
+	}
+	if maxTTL := s.cache.MaxTTL(); maxTTL > 0 && ttl > maxTTL {
+		ttl = maxTTL
+	}
+	if s.opts.CacheMaxTTL > 0 && ttl > s.opts.CacheMaxTTL {
+		ttl = s.opts.CacheMaxTTL
+	}
+	if ttl <= 0 {
+		return
+	}
+	key := routeKey{name: strings.ToLower(dns.Fqdn(name)), gen: gen}
+	now := time.Now()
+	s.routeMu.Lock()
+	defer s.routeMu.Unlock()
+	if s.routeSeen == nil {
+		s.routeSeen = make(map[routeKey]routeEntry)
+	}
+	if now.Sub(s.routeSwept) >= routeCacheSweepInterval {
+		for k, entry := range s.routeSeen {
+			if !now.Before(entry.expiresAt) {
+				delete(s.routeSeen, k)
+			}
+		}
+		s.routeSwept = now
+	}
+	if len(s.routeSeen) >= routeCacheMaxEntries {
+		clear(s.routeSeen)
+	}
+	s.routeSeen[key] = routeEntry{isCN: isCN, expiresAt: now.Add(ttl)}
+}
+
+func (s *Server) probeCNRoute(ctx context.Context, origReq *dns.Msg, qname string, china *chnroute.Set, gen uint64, cacheSafe bool) bool {
+	fqdn := dns.Fqdn(qname)
+	aQuestion := dns.Question{Name: fqdn, Qtype: dns.TypeA, Qclass: dns.ClassINET}
+
+	aReq := new(dns.Msg)
+	aReq.SetQuestion(fqdn, dns.TypeA)
+	aReq.RecursionDesired = true
+	if origReq != nil {
+		aReq.CheckingDisabled = origReq.CheckingDisabled
+		if !cacheSafe {
+			if origOpt := origReq.IsEdns0(); origOpt != nil {
+				aReq.Extra = append(aReq.Extra, dns.Copy(origOpt))
+			}
+		}
+	}
+	out := upstreamRequest(aReq)
+
+	runProbe := func(probeCtx context.Context) (isCN bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("recovered from panic in route probe",
+					"qname", fqdn, "panic", r, "stack", string(debug.Stack()))
+				isCN = false
+			}
+		}()
+		if s.cn == nil {
+			return false
+		}
+		decisive := func(msg *dns.Msg) bool {
+			return answerIsAllChina(msg, china)
+		}
+		cnResp, _ := s.cn.QueryWith(probeCtx, out, decisive)
+		wasNonEmpty := strippedToNothing(cnResp)
+		cnResp = sanitizeAResponse(cnResp, aQuestion)
+		stripped := wasNonEmpty && emptySuccess(cnResp)
+		isCN = answerIsAllChina(cnResp, china)
+
+		if cacheSafe && cnResp != nil && !cnResp.Truncated && !stripped &&
+			(cnResp.Rcode == dns.RcodeSuccess || cnResp.Rcode == dns.RcodeNameError) {
+			var ttl time.Duration
+			if hasAnyARecord(cnResp) {
+				ttl = minAnswerTTL(cnResp)
+			} else {
+				ttl = selector.NegativeTTL(cnResp)
+				if ttl > 0 && len(cnResp.Answer) > 0 {
+					ttl = min(ttl, minAnswerTTL(cnResp))
+				}
+			}
+			if ttl > 0 {
+				s.setRouteDecision(fqdn, gen, isCN, ttl)
+			}
+		}
+		return isCN
+	}
+
+	if !cacheSafe {
+		return runProbe(ctx)
+	}
+
+	key := routeKey{name: strings.ToLower(fqdn), gen: gen}
+	s.routeMu.Lock()
+	// Re-check under the same lock: a probe that finished between the caller's
+	// lookup and this point has already stored the decision, and creating a
+	// second flight would query the A record again for no reason.
+	if entry, found := s.routeSeen[key]; found {
+		if time.Now().Before(entry.expiresAt) {
+			s.routeMu.Unlock()
+			return entry.isCN
+		}
+		delete(s.routeSeen, key)
+	}
+	if s.routeFlights == nil {
+		s.routeFlights = make(map[routeKey]*routeFlight)
+	}
+	flight, exists := s.routeFlights[key]
+	if !exists {
+		flight = &routeFlight{done: make(chan struct{})}
+		s.routeFlights[key] = flight
+		s.routeMu.Unlock()
+		go func() {
+			probeCtx, cancel := context.WithTimeout(context.Background(), s.opts.UpstreamTimeout)
+			defer func() {
+				cancel()
+				s.routeMu.Lock()
+				delete(s.routeFlights, key)
+				s.routeMu.Unlock()
+				close(flight.done)
+			}()
+			flight.isCN = runProbe(probeCtx)
+		}()
+	} else {
+		s.routeMu.Unlock()
+	}
+
+	select {
+	case <-flight.done:
+		return flight.isCN
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Server) queryByIPv4Route(ctx context.Context, req *dns.Msg, question dns.Question, china *chnroute.Set, gen uint64, cacheSafe bool) *dns.Msg {
+	// If every configured upstream on both sides is marked as not providing
+	// IPv6 endpoints, no query can carry an AAAA answer. Answer NODATA without
+	// a pointless probe and without waiting out the budget.
+	if question.Qtype == dns.TypeAAAA && s.cn.DropsAllAAAA() && s.foreign.DropsAllAAAA() {
+		return syntheticNODATA(req, question)
+	}
+
+	routeCN := false
+	decided := false
+	if cacheSafe {
+		routeCN, decided = s.getRouteDecision(question.Name, gen)
+	}
+
+	// Query both groups even when the route is known: the route group's reply
+	// decides, but starting the other group now is what makes "no IPv6 there,
+	// use the foreign answer" possible within one timeout. The fallback is
+	// cancelled as soon as the route group settles the query, so its reply is
+	// only used when the route group has none.
+	groupCh, cancel := s.startQueries(ctx, req, nil, nil)
+	defer cancel()
+
+	var probeCh chan bool
+	if !decided {
+		probeCh = make(chan bool, 1)
+		go func() {
+			probeCh <- s.probeCNRoute(ctx, req, question.Name, china, gen, cacheSafe)
+		}()
+	}
+
+	var cnDone, foreignDone bool
+	cnRes := evaluatedResult{rank: -1}
+	foreignRes := evaluatedResult{rank: -1}
+
+	tryFinish := func() (*dns.Msg, bool) {
+		if !decided {
+			return nil, false
+		}
+		primaryDone, primaryRes := foreignDone, foreignRes
+		fallbackDone, fallbackRes := cnDone, cnRes
+		if routeCN {
+			primaryDone, primaryRes = cnDone, cnRes
+			fallbackDone, fallbackRes = foreignDone, foreignRes
+		}
+		if primaryDone && primaryRes.complete(question) {
+			return primaryRes.msg, true
+		}
+		if primaryDone && fallbackDone {
+			return selectByRoute(req, question, primaryRes, fallbackRes), true
+		}
+		return nil, false
+	}
+
+	applyGroupResult := func(result upstreamResult) {
+		if result.group == 0 {
+			cnRes = evalGroupResult(result, question)
+			cnDone = true
+		} else {
+			foreignRes = evalGroupResult(result, question)
+			foreignDone = true
+		}
+	}
+
+	// settle picks a side when the deadline arrives or the loop cannot make
+	// further progress. A probe result that is already available still counts.
+	settle := func() *dns.Msg {
+		if !decided {
+			select {
+			case routeCN = <-probeCh:
+				decided = true
+			default:
+			}
+		}
+		for range 2 {
+			if groupCh == nil {
+				break
+			}
+			select {
+			case result := <-groupCh:
+				applyGroupResult(result)
+			default:
+			}
+		}
+		if !decided {
+			routeCN = false
+		}
+		if routeCN {
+			return selectByRoute(req, question, cnRes, foreignRes)
+		}
+		return selectByRoute(req, question, foreignRes, cnRes)
+	}
+
+	for !decided || !cnDone || !foreignDone {
+		select {
+		case <-ctx.Done():
+			return settle()
+		case routeCN = <-probeCh:
+			decided = true
+			probeCh = nil
+			if msg, ok := tryFinish(); ok {
+				return msg
+			}
+		case result := <-groupCh:
+			applyGroupResult(result)
+			if cnDone && foreignDone {
+				groupCh = nil
+			}
+			if msg, ok := tryFinish(); ok {
+				return msg
+			}
+		}
+	}
+
+	if msg, ok := tryFinish(); ok {
+		return msg
+	}
+	return settle()
 }
 
 // passthroughRank refines passthroughScore into the order the race uses. The
@@ -996,7 +1398,12 @@ func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 		// endpoints from its marked members' replies. A reply that lost a
 		// legitimate answer carries the group's synthesized NODATA SOA; a junk
 		// reply is passed through for the sanitizer to drop.
-		resp := s.queryPassthrough(ctx, req, question)
+		var resp *dns.Msg
+		if followsIPv4Route(question) {
+			resp = s.queryByIPv4Route(ctx, req, question, china, gen, cacheSafe)
+		} else {
+			resp = s.queryPassthrough(ctx, req, question)
+		}
 		if resp == nil {
 			return errorResponse(req, dns.RcodeServerFailure)
 		}
@@ -1057,9 +1464,15 @@ func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 		ttl := choice.TTL
 		if ttl <= 0 && !hasAnyARecord(choice.Response) {
 			ttl = selector.NegativeTTL(choice.Response)
+			if ttl > 0 && len(choice.Response.Answer) > 0 {
+				ttl = min(ttl, minAnswerTTL(choice.Response))
+			}
 		}
 		if ttl > 0 {
-			s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do, cd, gen), choice.Response, min(ttl, s.opts.CacheMaxTTL))
+			cappedTTL := min(ttl, s.opts.CacheMaxTTL)
+			s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do, cd, gen), choice.Response, cappedTTL)
+			isCN := choice.Source == selector.SourceCN && answerIsAllChina(cnResp, china)
+			s.setRouteDecision(question.Name, gen, isCN, cappedTTL)
 		}
 	}
 	return s.respond(req, choice.Response, limit, s.opts.CacheMaxTTL, china)

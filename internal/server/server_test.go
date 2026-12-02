@@ -351,10 +351,9 @@ func TestHandleCapsAuthorityTTLToo(t *testing.T) {
 	}
 }
 
-// AAAA answers pass through untouched when no upstream is marked. This is the
-// only test pinning the unmarked passthrough path now that the server no longer
-// has a global switch to compare against.
-func TestHandlePassesThroughAAAAUnchanged(t *testing.T) {
+// AAAA routing must preserve the upstream answer shape: the CNAME chain and the
+// AAAA record at its target reach the client unchanged.
+func TestAAAAAnswerKeepsCNAMEChain(t *testing.T) {
 	answer := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
