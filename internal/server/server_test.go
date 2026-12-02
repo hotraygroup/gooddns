@@ -1322,20 +1322,10 @@ func TestMarkedUpstreamDropsRRSIGForRemovedAAAA(t *testing.T) {
 	}
 }
 
-// A group with no eligible upstream beside one that refuses still yields NOERROR
-// + SOA, not SERVFAIL: the marked side is documented as "no IPv6 source here",
-// and the refusal is not a statement about the name, so the synthesis must fire.
-//
-// This test used to carry a table of upstream rcodes and assert which ones got a
-// synthesized SOA. With an all-marked pair the upstream is never asked on the
-// AAAA path, so every row became the same NODATA-with-SOA and the table stopped
-// distinguishing anything. Which rcodes a *reply* earns an SOA for moved with
-// the synthesis to internal/upstream
-// (TestMarkedUpstreamSOASynthesisOnlyForNegativeReplies), while internal/ipv6's
-// TestRemoveNeverSynthesizesSOA pins the other half, that Remove itself never
-// synthesizes. What is server-level, and what this pins, is the eligible-side
-// error: here the REFUSED reply is a protocol failure, so the NODATA must come
-// from the group that *was* skipped.
+// A routed group with no eligible upstream beside a peer that refuses still
+// yields NOERROR + SOA, not SERVFAIL: the marked side is documented as "no
+// IPv6 source here", and the peer's refusal does not apply because the name
+// routes to the marked side.
 func TestMarkedUpstreamSOAForRefusedUpstream(t *testing.T) {
 	refused := func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
@@ -1345,7 +1335,9 @@ func TestMarkedUpstreamSOAForRefusedUpstream(t *testing.T) {
 	}
 	plain, _ := fakeGroupHandler(t, refused)
 	marked, _ := fakeGroupHandler(t, refused)
-	resp := testServer(t, withDrop(t, marked), plain).Handle(request(dns.TypeAAAA))
+	// cn (plain) refuses the A route probe, so IPv4 routing selects foreign
+	// (marked -drop-ipv6), which synthesizes NODATA + SOA without querying.
+	resp := testServer(t, plain, withDrop(t, marked)).Handle(request(dns.TypeAAAA))
 	if resp.Rcode != dns.RcodeSuccess {
 		t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[resp.Rcode])
 	}
@@ -5769,9 +5761,17 @@ func TestSynthesizedSOACarriesTheQuestionClass(t *testing.T) {
 			upstreamAddr := listenFakeUpstream(t, func(req *dns.Msg) *dns.Msg {
 				msg := new(dns.Msg)
 				msg.SetReply(req)
+				// IN AAAA follows the IPv4 route, so answer IN A with a China IP
+				// so the probe routes to the marked cn group and the server
+				// synthesizes the IN SOA.
+				if req.Question[0].Qtype == dns.TypeA && req.Question[0].Qclass == dns.ClassINET {
+					rr, _ := dns.NewRR("chaos.probe.test. 60 IN A 1.1.1.1")
+					msg.Answer = []dns.RR{rr}
+					return msg
+				}
 				// An AAAA the filter will remove, leaving an empty answer for it
-				// to synthesize an SOA for. (An IN query never reaches here: the
-				// marked group skips it and the server synthesizes the SOA.)
+				// to synthesize an SOA for. (An IN AAAA query never reaches here:
+				// the marked group skips it and the server synthesizes the SOA.)
 				rr, err := dns.NewRR("chaos.probe.test. 60 " +
 					dns.ClassToString[tc.qclass] + " AAAA 2001:db8::1")
 				if err != nil {
@@ -6796,21 +6796,13 @@ func TestNoEligibleUpstreamDoesNotOverrideARealAnswer(t *testing.T) {
 	}
 }
 
-// A known limitation, pinned so that changing it is a decision rather than an
-// accident. When one group has no eligible upstream and the other group has an
-// unmarked member that merely failed, the client is still told NODATA — with a
-// cacheable SOA — even though an upstream that could answer exists.
-//
-// The rule in finishPassthrough is "at least one group reported
-// ErrNoEligibleUpstream and nothing usable came back". It cannot tell "no
-// unmarked member anywhere" (a configuration fact, correctly NODATA) from "an
-// unmarked member exists but is down" (a transient failure, which should be
-// SERVFAIL so the client retries). Distinguishing them needs the per-group mark
-// state at the server, which the design deliberately keeps out of that layer.
-//
-// See spec §7, "已知限制". If this test starts failing, someone changed the
-// behaviour — decide deliberately and update the spec with it.
-func TestKnownLimitationMarkedGroupPlusFailedPeerAnswersCacheableNodata(t *testing.T) {
+// With strict IPv4-guided routing (no fallback), when cn is marked -drop-ipv6
+// and returns no China A record, the query routes strictly to foreign; a
+// REFUSED failure from foreign must yield SERVFAIL rather than being masked by
+// the unchosen marked group's ErrNoEligibleUpstream into a cacheable NODATA.
+// (Non-IN passthrough queries still retain the shared finishPassthrough rule
+// documented in spec §7 of 2026-11-30-per-upstream-drop-ipv6-design.md.)
+func TestMarkedUnchosenGroupDoesNotMaskFailedRouteGroup(t *testing.T) {
 	marked, _ := fakeGroupHandler(t, func(req *dns.Msg) *dns.Msg {
 		msg := new(dns.Msg)
 		msg.SetReply(req)
@@ -6828,16 +6820,10 @@ func TestKnownLimitationMarkedGroupPlusFailedPeerAnswersCacheableNodata(t *testi
 		func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nftset.NewWriter(nil, nil))
 
 	resp := s.Handle(requestForName("t.test.", dns.TypeAAAA))
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("rcode = %s, want NOERROR (the known limitation): %v", dns.RcodeToString[resp.Rcode], resp)
+	if resp.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("rcode = %s, want SERVFAIL: %v", dns.RcodeToString[resp.Rcode], resp)
 	}
-	if len(resp.Answer) != 0 {
-		t.Fatalf("answer = %v, want none", resp.Answer)
-	}
-	if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA {
-		t.Fatalf("authority = %v, want the synthesized SOA a downstream may cache", resp.Ns)
-	}
-	if ttl := resp.Ns[0].Header().Ttl; ttl == 0 {
-		t.Fatal("the synthesized SOA has TTL 0, so it is not cacheable; the limitation would not matter")
+	if len(resp.Answer) != 0 || len(resp.Ns) != 0 {
+		t.Fatalf("answer=%v authority=%v, want empty SERVFAIL", resp.Answer, resp.Ns)
 	}
 }

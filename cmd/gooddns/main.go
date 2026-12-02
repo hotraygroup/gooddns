@@ -97,6 +97,17 @@ func run(args []string, stdout io.Writer) error {
 	var chinaPtr atomic.Pointer[chnroute.Set]
 	chinaPtr.Store(china)
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	domainLists, err := loadDomainLists(ctx, cfg, nil)
+	if err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+
 	// The per-server -drop-ipv6 mark travels with the address into the group
 	// constructor; rebuilding the groups from bare strings here would silently
 	// discard the policy the configuration just parsed. Appending in
@@ -118,6 +129,7 @@ func run(args []string, stdout io.Writer) error {
 		UDPBinds: cfg.UDPBinds, TCPBinds: cfg.TCPBinds,
 		UpstreamTimeout: cfg.UpstreamTimeout, CacheMaxTTL: cfg.CacheMaxTTL,
 		MaxInflight: cfg.MaxInflight,
+		DomainList:  domainLists.Matcher,
 	}, cnGroup, foreignGroup, chinaPtr.Load, answerCache, nftWriter)
 
 	// The query pipe is opened before serving and removed on the way out, so a
@@ -139,12 +151,12 @@ func run(args []string, stdout io.Writer) error {
 	}
 	dnsServer.SetQueryLog(queryLog)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	go refreshChina(ctx, cfg, &chinaPtr)
+	go domainLists.Refresh(ctx)
 	slog.Info("starting DNS server", "udp_binds", cfg.UDPBinds, "tcp_binds", cfg.TCPBinds,
 		"cn_upstreams", len(cnMembers), "foreign_upstreams", len(foreignMembers),
 		"drop_ipv6_upstreams", countDropIPv6(cnMembers)+countDropIPv6(foreignMembers),
+		"domain_lists", len(cfg.DomainLists), "domain_list_rules", domainLists.Matcher().Len(),
 		"nftsets_enabled", nftWriter.Enabled())
 	if err := dnsServer.Serve(ctx); err != nil {
 		return err

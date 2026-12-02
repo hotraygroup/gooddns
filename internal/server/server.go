@@ -20,6 +20,8 @@ import (
 	"golang.org/x/net/netutil"
 	"gooddns/internal/cache"
 	"gooddns/internal/chnroute"
+	"gooddns/internal/config"
+	"gooddns/internal/domainlist"
 	"gooddns/internal/ipv6"
 	"gooddns/internal/nftset"
 	"gooddns/internal/querylog"
@@ -52,12 +54,23 @@ const (
 	routeCacheMaxEntries    = 8192
 	routeCacheSweepInterval = time.Minute
 
-	// routeProbeGrace bounds how long an undecided IPv6 query waits for the A
-	// probe once both groups have already replied. It gives a normally-fast
-	// probe time to win the route while keeping a hung A server from adding
-	// the whole upstream timeout to the client's latency.
-	routeProbeGrace = 50 * time.Millisecond
+	// routeProbeMaxWait caps how long an undecided IPv6 query waits for the
+	// cn A probe before falling back to the undecided default (foreign). It
+	// also never exceeds half of UpstreamTimeout, so a hung cn upstream cannot
+	// consume the whole query budget and starve the foreign IPv6 query.
+	routeProbeMaxWait = 500 * time.Millisecond
 )
+
+func routeProbeBudget(upstreamTimeout time.Duration) time.Duration {
+	half := upstreamTimeout / 2
+	if half <= 0 {
+		return upstreamTimeout
+	}
+	if half > routeProbeMaxWait {
+		return routeProbeMaxWait
+	}
+	return half
+}
 
 type routeKey struct {
 	name string
@@ -84,6 +97,7 @@ type Options struct {
 	UpstreamTimeout time.Duration
 	CacheMaxTTL     time.Duration
 	MaxInflight     int
+	DomainList      func() *domainlist.Matcher
 }
 
 type Server struct {
@@ -91,6 +105,7 @@ type Server struct {
 	cn       *upstream.Group
 	foreign  *upstream.Group
 	china    func() *chnroute.Set
+	domains  func() *domainlist.Matcher
 	cache    *cache.Cache
 	nft      *nftset.Writer
 	inflight chan struct{}
@@ -110,13 +125,14 @@ type Server struct {
 	routeSwept   time.Time
 	routeFlights map[routeKey]*routeFlight
 
-	// chinaGen is bumped whenever the route table changes identity, and it is
-	// part of the cache key. A cached answer was selected against the table of
-	// its own generation; serving it after a refresh would apply the old
-	// policy to a new table, which is the one promise the cache must not
-	// break.
+	// chinaGen is bumped whenever the route table or domain list changes
+	// identity, and it is part of the cache key. A cached answer was selected
+	// against the policy of its own generation; serving it after a refresh
+	// would apply the old policy to a new table, which is the one promise the
+	// cache must not break.
 	chinaGenMu sync.Mutex
 	chinaLast  *chnroute.Set
+	domainLast *domainlist.Matcher
 	chinaGen   uint64
 }
 
@@ -127,18 +143,35 @@ func (s *Server) currentChinaGeneration() uint64 {
 	return gen
 }
 
+// policySnapshot returns the current China IP table and domain-list matcher
+// together with their generation. The generation advances whenever either
+// pointer changes, so cached answers and route decisions turn stale immediately
+// after a policy refresh.
+func (s *Server) policySnapshot() (*chnroute.Set, *domainlist.Matcher, uint64) {
+	var china *chnroute.Set
+	if s.china != nil {
+		china = s.china()
+	}
+	var domains *domainlist.Matcher
+	if s.domains != nil {
+		domains = s.domains()
+	}
+	s.chinaGenMu.Lock()
+	defer s.chinaGenMu.Unlock()
+	if s.chinaLast != china || s.domainLast != domains {
+		s.chinaLast = china
+		s.domainLast = domains
+		s.chinaGen++
+	}
+	return china, domains, s.chinaGen
+}
+
 // chinaSnapshot returns the current route table together with its generation.
 // The generation changes when the table pointer changes, so callers can key
 // work on which policy produced it.
 func (s *Server) chinaSnapshot() (*chnroute.Set, uint64) {
-	set := s.china()
-	s.chinaGenMu.Lock()
-	defer s.chinaGenMu.Unlock()
-	if s.chinaLast != set {
-		s.chinaLast = set
-		s.chinaGen++
-	}
-	return set, s.chinaGen
+	china, _, gen := s.policySnapshot()
+	return china, gen
 }
 
 // New builds a Server. chinaFunc must return the *same pointer* for as long as
@@ -157,6 +190,10 @@ func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.S
 	if chinaFunc == nil {
 		chinaFunc = func() *chnroute.Set { return nil }
 	}
+	domainFunc := opts.DomainList
+	if domainFunc == nil {
+		domainFunc = func() *domainlist.Matcher { return nil }
+	}
 	if answerCache == nil {
 		answerCache = cache.New(0, 0)
 	}
@@ -165,7 +202,7 @@ func New(opts Options, cn, foreign *upstream.Group, chinaFunc func() *chnroute.S
 	// the nft write use. Installing a fixed predicate here would read the live
 	// table and could disagree with them after a refresh.
 	return &Server{
-		opts: opts, cn: cn, foreign: foreign, china: chinaFunc, cache: answerCache, nft: nft,
+		opts: opts, cn: cn, foreign: foreign, china: chinaFunc, domains: domainFunc, cache: answerCache, nft: nft,
 		inflight: make(chan struct{}, opts.MaxInflight),
 	}
 }
@@ -362,32 +399,100 @@ func (s *Server) startQueries(ctx context.Context, req *dns.Msg, cnDecisive, for
 // answer the China/foreign policy will certainly select: nothing downstream
 // then depends on the foreign group, so waiting for a slow one only adds its
 // latency to every such lookup.
-func (s *Server) queryBoth(ctx context.Context, req *dns.Msg, cnDecisive func(*dns.Msg) bool) (*dns.Msg, *dns.Msg) {
+func (s *Server) queryBoth(ctx context.Context, req *dns.Msg, cnDecisive func(*dns.Msg) bool) (cnRes, foreignRes upstreamResult, foreignEarlyExit bool) {
 	ch, cancel := s.startQueries(ctx, req, cnDecisive, nil)
 	defer cancel()
 
-	var cn, foreign *dns.Msg
 	for range 2 {
 		result := <-ch
 		if result.group == 0 {
-			cn = result.msg
-			if cnDecisive != nil && cn != nil && cnDecisive(cn) {
+			cnRes = result
+			if cnDecisive != nil && result.msg != nil && cnDecisive(result.msg) {
 				// The foreign reply cannot change the outcome. Stop here; the
 				// deferred cancel aborts the outstanding query.
-				return cn, nil
+				return cnRes, foreignRes, true
 			}
 			continue
 		}
-		foreign = result.msg
+		foreignRes = result
 	}
-	return cn, foreign
+	return cnRes, foreignRes, false
+}
+
+func (s *Server) groupFor(group config.Group) *upstream.Group {
+	switch group {
+	case config.GroupCN:
+		return s.cn
+	case config.GroupForeign:
+		return s.foreign
+	default:
+		return nil
+	}
+}
+
+func (s *Server) querySingleGroup(ctx context.Context, req *dns.Msg, g *upstream.Group) upstreamResult {
+	out := upstreamRequest(req)
+	var msg *dns.Msg
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				group := 0
+				if g == s.foreign {
+					group = 1
+				}
+				slog.Error("recovered from panic in upstream query",
+					"group", group, "panic", r, "stack", string(debug.Stack()))
+				msg = nil
+			}
+		}()
+		if g != nil {
+			msg, err = g.QueryWith(ctx, out, nil)
+		}
+	}()
+	return upstreamResult{msg: msg, err: err}
+}
+
+func (s *Server) queryForcedPassthrough(ctx context.Context, req *dns.Msg, question dns.Question, forcedGroup config.Group, stats *queryStats) *dns.Msg {
+	g := s.groupFor(forcedGroup)
+	setForcedStats := func(target string) {
+		if stats == nil {
+			return
+		}
+		stats.route = "rule:" + string(forcedGroup)
+		if forcedGroup == config.GroupCN {
+			stats.cn = target
+			stats.foreign = "skip"
+		} else {
+			stats.foreign = target
+			stats.cn = "skip"
+		}
+	}
+
+	if question.Qclass == dns.ClassINET && question.Qtype == dns.TypeAAAA && g.DropsAllAAAA() {
+		setForcedStats("drop(drop-ipv6)")
+		return syntheticNODATA(req, question)
+	}
+	raw := s.querySingleGroup(ctx, req, g)
+	res := evalGroupResult(raw, question)
+	summary := summarizeRawEval(raw, res)
+	if res.msg != nil {
+		setForcedStats("use(" + summary + ")")
+		return res.msg
+	}
+	if res.ineligible {
+		setForcedStats("drop(" + summary + ")")
+		return syntheticNODATA(req, question)
+	}
+	setForcedStats("drop(" + summary + ")")
+	return nil
 }
 
 // queryPassthrough handles queries that do not use China/foreign selection.
 // It returns as soon as one group supplies an actual answer, so a slow or
 // broken group cannot delay a usable response, and otherwise picks the most
 // useful response (an answer beats NODATA/NXDOMAIN/REFUSED).
-func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dns.Question) *dns.Msg {
+func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dns.Question, stats *queryStats) *dns.Msg {
 	// Passthrough answers are not subject to the China/foreign policy. The
 	// IPv6 filter is not applied here either: each upstream group already ran
 	// it over its own replies, before its intra-group race, so what arrives
@@ -397,52 +502,72 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 
 	var best *dns.Msg
 	bestRank := -1
+	bestGroup := -1
+	var cnDone, foreignDone bool
+	var cnRaw, foreignRaw upstreamResult
+	cnEval := evaluatedResult{rank: -1}
+	foreignEval := evaluatedResult{rank: -1}
 	// A group whose every member declined this query reports that in its error
 	// rather than in a message. Tracking it lets the final reply say "no source
 	// for this type here" instead of SERVFAIL.
 	ineligible := false
-	// consider folds one result into the running best and reports the rank it
-	// was given, or -1 when it is not selectable. Both select arms below use it:
-	// they must judge a reply identically, and the previous version carried two
-	// copies of this logic that differed — the deadline arm had no tie-break and
-	// no sanitized-away test.
+
 	consider := func(result upstreamResult) int {
-		if errors.Is(result.err, upstream.ErrNoEligibleUpstream) {
+		eval := evalGroupResult(result, question)
+		if result.group == 0 {
+			cnRaw, cnEval, cnDone = result, eval, true
+		} else {
+			foreignRaw, foreignEval, foreignDone = result, eval, true
+		}
+		if eval.ineligible {
 			ineligible = true
 		}
-		// The sanitizer rewrites its argument in place, so the raw answer
-		// length has to be captured first.
-		rawAnswerLen := 0
-		if result.msg != nil {
-			rawAnswerLen = len(result.msg.Answer)
-		}
-		// Sanitize before ranking so unrelated records can neither win the
-		// race nor reach the client.
-		msg := sanitizePassthroughAnswer(result.msg, question)
-		if msg == nil {
+		if eval.msg == nil {
 			return -1
 		}
-		score := passthroughScore(msg, question)
-		if score < 0 {
-			// Not selectable: a protocol failure is not a statement about the
-			// name, so it cannot become the answer even as a fallback.
-			return -1
-		}
-		// A NOERROR the sanitizer emptied of records it never asked for is not
-		// a NODATA: the upstream answered with junk. Scoring it as one let a
-		// hostile cn upstream turn a peer's genuine NXDOMAIN into a "name
-		// exists, no data" and strip the SOA with it.
-		sanitizedAway := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && rawAnswerLen > 0
-		r := passthroughRank(msg, score, sanitizedAway)
 		switch {
-		case r > bestRank:
-			best, bestRank = msg, r
-		case r == bestRank && result.group == 0:
+		case eval.rank > bestRank:
+			best, bestRank, bestGroup = eval.msg, eval.rank, result.group
+		case eval.rank == bestRank && result.group == 0:
 			// Equal statements: the cn group keeps its tie advantage.
-			best = msg
+			best, bestGroup = eval.msg, 0
 		}
-		return r
+		return eval.rank
 	}
+
+	finish := func(resp *dns.Msg) *dns.Msg {
+		if stats != nil {
+			cnWon := resp != nil && best != nil && resp == best && bestGroup == 0
+			foreignWon := resp != nil && best != nil && resp == best && bestGroup == 1
+			synth := resp != nil && !cnWon && !foreignWon
+			switch {
+			case cnWon:
+				stats.route = "passthrough:cn"
+			case foreignWon:
+				stats.route = "passthrough:foreign"
+			case synth:
+				stats.route = "passthrough:drop-ipv6"
+			default:
+				stats.route = "passthrough:none"
+			}
+			if cnWon {
+				stats.cn = "use(" + summarizeRawEval(cnRaw, cnEval) + ")"
+			} else if !cnDone {
+				stats.cn = skippedOrTimedOut(ctx)
+			} else {
+				stats.cn = "drop(" + summarizeRawEval(cnRaw, cnEval) + ")"
+			}
+			if foreignWon {
+				stats.foreign = "use(" + summarizeRawEval(foreignRaw, foreignEval) + ")"
+			} else if !foreignDone {
+				stats.foreign = skippedOrTimedOut(ctx)
+			} else {
+				stats.foreign = "drop(" + summarizeRawEval(foreignRaw, foreignEval) + ")"
+			}
+		}
+		return resp
+	}
+
 	for range 2 {
 		select {
 		case <-ctx.Done():
@@ -455,17 +580,17 @@ func (s *Server) queryPassthrough(ctx context.Context, req *dns.Msg, question dn
 				consider(result)
 			default:
 			}
-			return s.finishPassthrough(req, question, best, ineligible)
+			return finish(s.finishPassthrough(req, question, best, ineligible))
 		case result := <-ch:
 			// Only a complete answer the client can actually use ends the race
 			// early; a negative or a truncated reply still lets the other group
 			// finish.
 			if consider(result) == 6 {
-				return s.finishPassthrough(req, question, best, ineligible)
+				return finish(s.finishPassthrough(req, question, best, ineligible))
 			}
 		}
 	}
-	return s.finishPassthrough(req, question, best, ineligible)
+	return finish(s.finishPassthrough(req, question, best, ineligible))
 }
 
 // finishPassthrough turns the race's outcome into the reply. When no group had
@@ -524,33 +649,10 @@ func minAnswerTTL(msg *dns.Msg) time.Duration {
 }
 
 type evaluatedResult struct {
-	msg        *dns.Msg
-	rank       int
-	ineligible bool
-}
-
-// complete reports whether this group has an answer that settles the route.
-// NXDOMAIN is definitive. A NOERROR reply without a record of the requested
-// type is NODATA: the route group has no address family to offer, so the other
-// group is allowed to answer. This is what makes an IPv4-China name whose cn
-// resolver has no AAAA fall back to the foreign AAAA instead of reporting
-// "no IPv6".
-func (r evaluatedResult) complete(question dns.Question) bool {
-	if r.msg == nil || r.rank < 3 {
-		return false
-	}
-	if r.msg.Rcode == dns.RcodeNameError {
-		return true
-	}
-	for _, rr := range r.msg.Answer {
-		if !classMatches(rr.Header().Class, question.Qclass) {
-			continue
-		}
-		if question.Qtype == dns.TypeANY || rr.Header().Rrtype == question.Qtype {
-			return true
-		}
-	}
-	return false
+	msg           *dns.Msg
+	rank          int
+	ineligible    bool
+	sanitizedAway bool
 }
 
 func evalGroupResult(result upstreamResult, question dns.Question) evaluatedResult {
@@ -569,31 +671,11 @@ func evalGroupResult(result upstreamResult, question dns.Question) evaluatedResu
 	}
 	sanitizedAway := msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0 && rawAnswerLen > 0
 	return evaluatedResult{
-		msg:        msg,
-		rank:       passthroughRank(msg, score, sanitizedAway),
-		ineligible: ineligible,
+		msg:           msg,
+		rank:          passthroughRank(msg, score, sanitizedAway),
+		ineligible:    ineligible,
+		sanitizedAway: sanitizedAway,
 	}
-}
-
-func selectByRoute(req *dns.Msg, question dns.Question, primary, fallback evaluatedResult) *dns.Msg {
-	if primary.complete(question) {
-		return primary.msg
-	}
-	if fallback.msg != nil && fallback.rank > primary.rank {
-		return fallback.msg
-	}
-	if primary.msg != nil {
-		return primary.msg
-	}
-	// Nothing usable came back. When either group says the deployment has no
-	// upstream for this query, the result is the deployment stating "no data
-	// here", not a transient failure: SERVFAIL would make clients retry a
-	// query no configured server will ever answer. This mirrors the
-	// passthrough path's finishPassthrough.
-	if primary.ineligible || fallback.ineligible {
-		return syntheticNODATA(req, question)
-	}
-	return nil
 }
 
 func (s *Server) getRouteDecision(name string, gen uint64, cd bool) (isCN bool, ok bool) {
@@ -768,11 +850,16 @@ func (s *Server) probeCNRoute(ctx context.Context, origReq *dns.Msg, qname strin
 	}
 }
 
-func (s *Server) queryByIPv4Route(ctx context.Context, req *dns.Msg, question dns.Question, china *chnroute.Set, gen uint64, cacheSafe bool) *dns.Msg {
+func (s *Server) queryByIPv4Route(ctx context.Context, req *dns.Msg, question dns.Question, china *chnroute.Set, gen uint64, cacheSafe bool, stats *queryStats) *dns.Msg {
 	// If every configured upstream on both sides is marked as not providing
 	// IPv6 endpoints, no query can carry an AAAA answer. Answer NODATA without
-	// a pointless probe and without waiting out the budget.
+	// probing or querying either upstream.
 	if question.Qtype == dns.TypeAAAA && s.cn.DropsAllAAAA() && s.foreign.DropsAllAAAA() {
+		if stats != nil {
+			stats.route = "ipv6:drop-ipv6"
+			stats.cn = "drop(drop-ipv6)"
+			stats.foreign = "drop(drop-ipv6)"
+		}
 		return syntheticNODATA(req, question)
 	}
 
@@ -782,147 +869,52 @@ func (s *Server) queryByIPv4Route(ctx context.Context, req *dns.Msg, question dn
 	if cacheSafe {
 		routeCN, decided = s.getRouteDecision(question.Name, gen, cd)
 	}
-
-	// Query both groups even when the route is known: the route group's reply
-	// decides, but starting the other group now is what makes "no IPv6 there,
-	// use the foreign answer" possible within one timeout. The fallback is
-	// cancelled as soon as the route group settles the query, so its reply is
-	// only used when the route group has none.
-	groupCh, cancel := s.startQueries(ctx, req, nil, nil)
-	defer cancel()
-
-	var probeCh chan bool
 	if !decided {
-		probeCh = make(chan bool, 1)
-		go func() {
-			// This goroutine is outside both the handler's and the group's
-			// recover. A panic in the probe setup must not take down the
-			// process, and the waiter still needs an answer.
-			defer func() {
-				if r := recover(); r != nil {
-					slog.Error("recovered from panic in route probe setup",
-						"qname", question.Name, "panic", r, "stack", string(debug.Stack()))
-					probeCh <- false
-				}
-			}()
-			probeCh <- s.probeCNRoute(ctx, req, question.Name, china, gen, cacheSafe)
-		}()
+		probeCtx, cancel := context.WithTimeout(ctx, routeProbeBudget(s.opts.UpstreamTimeout))
+		routeCN = s.probeCNRoute(probeCtx, req, question.Name, china, gen, cacheSafe)
+		cancel()
 	}
 
-	var cnDone, foreignDone bool
-	cnRes := evaluatedResult{rank: -1}
-	foreignRes := evaluatedResult{rank: -1}
-	var probeTimer *time.Timer
-	var probeGrace <-chan time.Time
-
-	tryFinish := func() (*dns.Msg, bool) {
-		if !decided {
-			if !cnDone || !foreignDone || probeCh == nil {
-				return nil, false
-			}
-			// Both groups already answered and only the A probe is still
-			// outstanding. Give a normally-fast probe a short grace window;
-			// if it misses that too, settle with the documented undecided
-			// default (foreign) and let the flight warm the route cache. This
-			// keeps a hung A server from adding the whole upstream timeout.
-			if probeTimer == nil {
-				probeTimer = time.NewTimer(routeProbeGrace)
-				probeGrace = probeTimer.C
-				return nil, false
-			}
-			routeCN = false
-			decided = true
+	// Strictly follow the IPv4 routing decision without falling back or
+	// leaking queries to the unchosen group.
+	target := s.foreign
+	targetName := "foreign"
+	if routeCN {
+		target = s.cn
+		targetName = "cn"
+	}
+	setStats := func(targetStatus string) {
+		if stats == nil {
+			return
 		}
-		primaryDone, primaryRes := foreignDone, foreignRes
-		fallbackDone, fallbackRes := cnDone, cnRes
+		stats.route = "ipv6:" + targetName
 		if routeCN {
-			primaryDone, primaryRes = cnDone, cnRes
-			fallbackDone, fallbackRes = foreignDone, foreignRes
-		}
-		if primaryDone && primaryRes.complete(question) {
-			return primaryRes.msg, true
-		}
-		if primaryDone && fallbackDone {
-			return selectByRoute(req, question, primaryRes, fallbackRes), true
-		}
-		return nil, false
-	}
-
-	applyGroupResult := func(result upstreamResult) {
-		if result.group == 0 {
-			cnRes = evalGroupResult(result, question)
-			cnDone = true
+			stats.cn = targetStatus
+			stats.foreign = "skip"
 		} else {
-			foreignRes = evalGroupResult(result, question)
-			foreignDone = true
+			stats.foreign = targetStatus
+			stats.cn = "skip"
 		}
 	}
 
-	// settle picks a side when the deadline arrives or the loop cannot make
-	// further progress. A probe result that is already available still counts.
-	settle := func() *dns.Msg {
-		if !decided {
-			select {
-			case routeCN = <-probeCh:
-				decided = true
-			default:
-			}
-		}
-		for range 2 {
-			if groupCh == nil {
-				break
-			}
-			select {
-			case result := <-groupCh:
-				applyGroupResult(result)
-			default:
-			}
-		}
-		if !decided {
-			routeCN = false
-		}
-		if routeCN {
-			return selectByRoute(req, question, cnRes, foreignRes)
-		}
-		return selectByRoute(req, question, foreignRes, cnRes)
+	if question.Qtype == dns.TypeAAAA && target.DropsAllAAAA() {
+		setStats("drop(drop-ipv6)")
+		return syntheticNODATA(req, question)
 	}
 
-	for !decided || !cnDone || !foreignDone {
-		select {
-		case <-ctx.Done():
-			return settle()
-		case <-probeGrace:
-			// The probe missed its grace window; use the undecided default.
-			probeGrace = nil
-			routeCN = false
-			decided = true
-			if msg, ok := tryFinish(); ok {
-				return msg
-			}
-		case routeCN = <-probeCh:
-			decided = true
-			probeCh = nil
-			if probeTimer != nil {
-				probeTimer.Stop()
-			}
-			if msg, ok := tryFinish(); ok {
-				return msg
-			}
-		case result := <-groupCh:
-			applyGroupResult(result)
-			if cnDone && foreignDone {
-				groupCh = nil
-			}
-			if msg, ok := tryFinish(); ok {
-				return msg
-			}
-		}
+	raw := s.querySingleGroup(ctx, req, target)
+	res := evalGroupResult(raw, question)
+	summary := summarizeRawEval(raw, res)
+	if res.msg != nil {
+		setStats("use(" + summary + ")")
+		return res.msg
 	}
-
-	if msg, ok := tryFinish(); ok {
-		return msg
+	if res.ineligible {
+		setStats("drop(" + summary + ")")
+		return syntheticNODATA(req, question)
 	}
-	return settle()
+	setStats("drop(" + summary + ")")
+	return nil
 }
 
 // passthroughRank refines passthroughScore into the order the race uses. The
@@ -1357,6 +1349,9 @@ func (s *Server) Handle(req *dns.Msg) *dns.Msg {
 // which is the path every non-logging caller takes.
 type queryStats struct {
 	cacheHit bool
+	route    string
+	cn       string
+	foreign  string
 }
 
 // handle builds a response for one request. limit is the maximum packed size;
@@ -1364,17 +1359,23 @@ type queryStats struct {
 // dns.MaxMsgSize so a large answer is not truncated on the wire. stats, when
 // non-nil, is filled in as the query is served.
 func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
+	reject := func(rcode int) *dns.Msg {
+		if stats != nil {
+			stats.route = "reject"
+		}
+		return errorResponse(req, rcode)
+	}
 	if req == nil || len(req.Question) == 0 {
-		return errorResponse(req, dns.RcodeFormatError)
+		return reject(dns.RcodeFormatError)
 	}
 	if len(req.Question) != 1 {
-		return errorResponse(req, dns.RcodeFormatError)
+		return reject(dns.RcodeFormatError)
 	}
 	if req.Response {
-		return errorResponse(req, dns.RcodeFormatError)
+		return reject(dns.RcodeFormatError)
 	}
 	if req.Opcode != dns.OpcodeQuery {
-		return errorResponse(req, dns.RcodeNotImplemented)
+		return reject(dns.RcodeNotImplemented)
 	}
 	// A query carries no answer data: RFC 1035 defines Answer and Authority as
 	// empty in a request, and Additional holds at most one OPT. Accepting more
@@ -1382,36 +1383,39 @@ func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 	// in Answer would carry ECS past the cache guard while still reaching the
 	// upstream — a subnet-specific answer cached under a non-ECS key.
 	if len(req.Answer) != 0 || len(req.Ns) != 0 {
-		return errorResponse(req, dns.RcodeFormatError)
+		return reject(dns.RcodeFormatError)
 	}
 	// RFC 6891 §6.1.1: more than one OPT is a format error, and answering it
 	// is mandatory. countOPT is checked on every section so an OPT cannot be
 	// smuggled past by placing it outside Additional.
 	if countOPT(req.Extra)+countOPT(req.Answer)+countOPT(req.Ns) > 1 {
-		return errorResponse(req, dns.RcodeFormatError)
+		return reject(dns.RcodeFormatError)
 	}
 	// gooddns rewrites the response header and EDNS section, so it cannot
 	// preserve a transaction signature. Reject rather than return an unsigned
 	// reply to a client that asked for one: TSIG and SIG(0) are both affected.
 	if req.IsTsig() != nil {
-		return errorResponse(req, dns.RcodeNotImplemented)
+		return reject(dns.RcodeNotImplemented)
 	}
 	for _, rr := range req.Extra {
 		switch rr.Header().Rrtype {
 		case dns.TypeOPT:
 			continue
 		case dns.TypeSIG:
-			return errorResponse(req, dns.RcodeNotImplemented)
+			return reject(dns.RcodeNotImplemented)
 		default:
 			// A query carries no data in Additional. Forwarding a client-chosen
 			// record would multiply it across every upstream in both groups.
-			return errorResponse(req, dns.RcodeFormatError)
+			return reject(dns.RcodeFormatError)
 		}
 	}
 	// RFC 6891 §6.1.3: an unsupported EDNS version must be answered with
 	// BADVERS. This daemon speaks version 0; answering a version-1 query from
 	// the version-0 cache would tell the client its extension was understood.
 	if opt := req.IsEdns0(); opt != nil && opt.Version() != 0 {
+		if stats != nil {
+			stats.route = "reject"
+		}
 		resp := new(dns.Msg)
 		resp.SetReply(req)
 		resp.Rcode = dns.RcodeBadVers
@@ -1435,22 +1439,28 @@ func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 	// generation and then the table separately would let a refresh land between
 	// them: the key would name the old policy while the nft split used the new
 	// table, and the A path below has the same requirement.
-	china, gen := s.chinaSnapshot()
+	china, domains, gen := s.policySnapshot()
 	cacheAllowed := isA && cacheSafe
 	if cacheAllowed {
 		key := cache.Key(question.Name, question.Qtype, question.Qclass, do, cd, gen)
 		if cached, ok := s.cache.Get(key); ok {
 			if stats != nil {
 				stats.cacheHit = true
+				stats.route = "cache"
 			}
 			return s.respond(req, cached, limit, s.opts.CacheMaxTTL, china)
 		}
 	}
 
 	if !s.acquireInflight() {
+		if stats != nil {
+			stats.route = "inflight-limit"
+		}
 		return errorResponse(req, dns.RcodeServerFailure)
 	}
 	defer s.releaseInflight()
+
+	forcedGroup, forced := domains.Match(question.Name)
 
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.UpstreamTimeout)
 	defer cancel()
@@ -1461,10 +1471,13 @@ func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 		// legitimate answer carries the group's synthesized NODATA SOA; a junk
 		// reply is passed through for the sanitizer to drop.
 		var resp *dns.Msg
-		if followsIPv4Route(question) {
-			resp = s.queryByIPv4Route(ctx, req, question, china, gen, cacheSafe)
-		} else {
-			resp = s.queryPassthrough(ctx, req, question)
+		switch {
+		case forced:
+			resp = s.queryForcedPassthrough(ctx, req, question, forcedGroup, stats)
+		case followsIPv4Route(question):
+			resp = s.queryByIPv4Route(ctx, req, question, china, gen, cacheSafe, stats)
+		default:
+			resp = s.queryPassthrough(ctx, req, question, stats)
 		}
 		if resp == nil {
 			return errorResponse(req, dns.RcodeServerFailure)
@@ -1472,32 +1485,43 @@ func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 		return buildResponse(req, resp, limit, s.opts.CacheMaxTTL)
 	}
 
-	// The snapshot taken above serves the whole query: the early-exit decision,
-	// the selection and the nftables write all classify with it.
-	// One predicate serves both jobs in the cn group: it decides whether a
-	// reply settles the intra-group race, and whether the raffle can end
-	// without the foreign group. Both must use this query's snapshot — reading
-	// the live table would let a refresh between decisions make them disagree.
-	cnDecisive := func(msg *dns.Msg) bool {
-		if len(msg.Question) != 1 {
-			return true
+	var cnRes, foreignRes upstreamResult
+	var foreignEarlyExit bool
+	if forced {
+		res := s.querySingleGroup(ctx, req, s.groupFor(forcedGroup))
+		if forcedGroup == config.GroupCN {
+			cnRes = res
+		} else {
+			foreignRes = res
 		}
-		if msg.Question[0].Qtype != dns.TypeA || msg.Question[0].Qclass != dns.ClassINET {
-			// Not subject to the policy: settle immediately.
-			return true
+	} else {
+		// The snapshot taken above serves the whole query: the early-exit decision,
+		// the selection and the nftables write all classify with it.
+		// One predicate serves both jobs in the cn group: it decides whether a
+		// reply settles the intra-group race, and whether the raffle can end
+		// without the foreign group. Both must use this query's snapshot — reading
+		// the live table would let a refresh between decisions make them disagree.
+		cnDecisive := func(msg *dns.Msg) bool {
+			if len(msg.Question) != 1 {
+				return true
+			}
+			if msg.Question[0].Qtype != dns.TypeA || msg.Question[0].Qclass != dns.ClassINET {
+				// Not subject to the policy: settle immediately.
+				return true
+			}
+			return answerIsAllChina(msg, china)
 		}
-		return answerIsAllChina(msg, china)
+		cnRes, foreignRes, foreignEarlyExit = s.queryBoth(ctx, req, cnDecisive)
 	}
-	cnResp, foreignResp := s.queryBoth(ctx, req, cnDecisive)
 	// Capture the raw answer sizes before sanitizing: a reply whose whole answer
 	// the sanitizer strips is not a NODATA, and Select needs to tell them apart.
 	// The sanitizers rewrite their arguments in place.
 	sanitizedAway := selector.Stripped{
-		CN:      strippedToNothing(cnResp),
-		Foreign: strippedToNothing(foreignResp),
+		CN:      strippedToNothing(cnRes.msg),
+		Foreign: strippedToNothing(foreignRes.msg),
 	}
-	cnResp = sanitizeAResponse(cnResp, question)
-	foreignResp = sanitizeAResponse(foreignResp, question)
+	cnResp := sanitizeAResponse(cnRes.msg, question)
+	foreignResp := sanitizeAResponse(foreignRes.msg, question)
 	// A reply is "stripped" only if it is still a success with an empty answer
 	// after sanitizing. strippedToNothing measured the raw side; complete the
 	// pair here, where both halves are visible.
@@ -1505,6 +1529,49 @@ func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 	sanitizedAway.Foreign = sanitizedAway.Foreign && emptySuccess(foreignResp)
 
 	choice := selector.Select(cnResp, foreignResp, china, sanitizedAway)
+	if stats != nil {
+		if forced {
+			stats.route = "rule:" + string(forcedGroup)
+			if forcedGroup == config.GroupCN {
+				stats.foreign = "skip"
+				sum := summarizeAResult(cnRes, cnResp, sanitizedAway.CN)
+				if choice.Response != nil {
+					stats.cn = "use(" + sum + ")"
+				} else {
+					stats.cn = "drop(" + sum + ")"
+				}
+			} else {
+				stats.cn = "skip"
+				sum := summarizeAResult(foreignRes, foreignResp, sanitizedAway.Foreign)
+				if choice.Response != nil {
+					stats.foreign = "use(" + sum + ")"
+				} else {
+					stats.foreign = "drop(" + sum + ")"
+				}
+			}
+		} else {
+			cnSum := summarizeAResult(cnRes, cnResp, sanitizedAway.CN)
+			foreignSum := summarizeAResult(foreignRes, foreignResp, sanitizedAway.Foreign)
+			switch {
+			case choice.Response == nil:
+				stats.route = "auto:none"
+				stats.cn = "drop(" + cnSum + ")"
+				stats.foreign = "drop(" + foreignSum + ")"
+			case choice.Source == selector.SourceCN:
+				stats.route = "auto:cn"
+				stats.cn = "use(" + cnSum + ")"
+				if foreignEarlyExit && foreignRes.msg == nil && foreignRes.err == nil {
+					stats.foreign = "skip"
+				} else {
+					stats.foreign = "drop(" + foreignSum + ")"
+				}
+			default:
+				stats.route = "auto:foreign"
+				stats.cn = "drop(" + cnSum + ")"
+				stats.foreign = "use(" + foreignSum + ")"
+			}
+		}
+	}
 	if choice.Response == nil {
 		return errorResponse(req, dns.RcodeServerFailure)
 	}
@@ -1533,8 +1600,10 @@ func (s *Server) handle(req *dns.Msg, limit int, stats *queryStats) *dns.Msg {
 		if ttl > 0 {
 			cappedTTL := min(ttl, s.opts.CacheMaxTTL)
 			s.cache.Set(cache.Key(question.Name, question.Qtype, question.Qclass, do, cd, gen), choice.Response, cappedTTL)
-			isCN := choice.Source == selector.SourceCN && answerIsAllChina(cnResp, china)
-			s.setRouteDecision(question.Name, gen, cd, isCN, cappedTTL)
+			if !forced {
+				isCN := choice.Source == selector.SourceCN && answerIsAllChina(cnResp, china)
+				s.setRouteDecision(question.Name, gen, cd, isCN, cappedTTL)
+			}
 		}
 	}
 	return s.respond(req, choice.Response, limit, s.opts.CacheMaxTTL, china)
@@ -2079,22 +2148,208 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {
 		transport = "TCP"
 	}
 	started := time.Now()
-	var stats queryStats
-	if resp := s.handle(req, limit, &stats); resp != nil {
+	var stats *queryStats
+	if s.queryLog != nil {
+		stats = &queryStats{}
+	}
+	if resp := s.handle(req, limit, stats); resp != nil {
 		// Log before writing: a WriteMsg that fails still produced an answer,
 		// and the operator watching the pipe wants to see the query either way.
-		s.logQuery(req, resp, transport, remoteString(w), time.Since(started), stats.cacheHit)
+		s.logQuery(req, resp, transport, remoteString(w), time.Since(started), stats)
 		if err := w.WriteMsg(resp); err != nil {
 			slog.Warn("failed to write DNS response", "error", err)
 		}
 	}
 }
 
-// logQuery writes one line to the query pipe. Every field is chosen so a
-// single line answers "who asked what, and what did they get": the peer, the
-// transport, the question, the rcode, the latency, the answer count, and
-// whether the cache served it.
-func (s *Server) logQuery(req, resp *dns.Msg, transport, remote string, elapsed time.Duration, cacheHit bool) {
+func sanitizeLogToken(s string, maxLen int) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	truncated := false
+	for i := 0; i < len(s); i++ {
+		if maxLen > 0 && b.Len() >= maxLen {
+			truncated = true
+			break
+		}
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f {
+			b.WriteByte('_')
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	if truncated {
+		return b.String() + "..."
+	}
+	return b.String()
+}
+
+func qtypeName(qtype uint16) string {
+	if s := dns.TypeToString[qtype]; s != "" {
+		return s
+	}
+	return fmt.Sprintf("TYPE%d", qtype)
+}
+
+func formatIPs(records []dns.RR, maxItems, maxBytes int) string {
+	if len(records) == 0 {
+		return ""
+	}
+	var ips []string
+	var seen map[string]struct{}
+	addIP := func(ip net.IP) {
+		if len(ip) == 0 {
+			return
+		}
+		s := ip.String()
+		if s == "" || s == "<nil>" {
+			return
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		ips = append(ips, s)
+	}
+	collectHints := func(values []dns.SVCBKeyValue) {
+		for _, v := range values {
+			switch h := v.(type) {
+			case *dns.SVCBIPv4Hint:
+				for _, ip := range h.Hint {
+					addIP(ip)
+				}
+			case *dns.SVCBIPv6Hint:
+				for _, ip := range h.Hint {
+					addIP(ip)
+				}
+			}
+		}
+	}
+	for _, rr := range records {
+		switch r := rr.(type) {
+		case *dns.A:
+			addIP(r.A)
+		case *dns.AAAA:
+			addIP(r.AAAA)
+		case *dns.HTTPS:
+			collectHints(r.Value)
+		case *dns.SVCB:
+			collectHints(r.Value)
+		}
+	}
+	if len(ips) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for i, ip := range ips {
+		extra := len(ip)
+		if count > 0 {
+			extra++
+		}
+		if (maxItems > 0 && count >= maxItems) || (maxBytes > 0 && b.Len() > 0 && b.Len()+extra > maxBytes) {
+			fmt.Fprintf(&b, ",+%d", len(ips)-i)
+			break
+		}
+		if count > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(ip)
+		count++
+	}
+	return b.String()
+}
+
+func rcodeName(rcode int) string {
+	if s := dns.RcodeToString[rcode]; s != "" {
+		return s
+	}
+	return fmt.Sprintf("RCODE%d", rcode)
+}
+
+func summarizeUpstreamResult(msg *dns.Msg, err error, sanitizedAway bool) string {
+	if errors.Is(err, upstream.ErrNoEligibleUpstream) {
+		return "drop-ipv6"
+	}
+	if msg == nil {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			return "timeout"
+		case errors.Is(err, context.Canceled):
+			return "canceled"
+		case err != nil:
+			return "error"
+		default:
+			return "empty"
+		}
+	}
+	if msg.Rcode != dns.RcodeSuccess {
+		return rcodeName(msg.Rcode)
+	}
+	if sanitizedAway {
+		return "stripped"
+	}
+	if len(msg.Answer) == 0 {
+		if msg.Truncated {
+			return "TC"
+		}
+		return "NODATA"
+	}
+	summary := formatIPs(msg.Answer, 4, 128)
+	if summary == "" {
+		summary = "NOERROR"
+	}
+	if msg.Truncated {
+		summary += ",TC"
+	}
+	return summary
+}
+
+func summarizeRawEval(raw upstreamResult, eval evaluatedResult) string {
+	if eval.ineligible {
+		return "drop-ipv6"
+	}
+	if raw.msg == nil {
+		return summarizeUpstreamResult(nil, raw.err, false)
+	}
+	if raw.msg.Rcode != dns.RcodeSuccess && raw.msg.Rcode != dns.RcodeNameError {
+		return rcodeName(raw.msg.Rcode)
+	}
+	if eval.msg == nil {
+		return "invalid"
+	}
+	return summarizeUpstreamResult(eval.msg, nil, eval.sanitizedAway)
+}
+
+func summarizeAResult(raw upstreamResult, sanitized *dns.Msg, sanitizedAway bool) string {
+	if raw.msg == nil {
+		return summarizeUpstreamResult(nil, raw.err, false)
+	}
+	if sanitized == nil {
+		return "invalid"
+	}
+	return summarizeUpstreamResult(sanitized, raw.err, sanitizedAway)
+}
+
+func skippedOrTimedOut(ctx context.Context) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "drop(timeout)"
+	}
+	if ctx.Err() != nil {
+		return "drop(canceled)"
+	}
+	return "skip"
+}
+
+// logQuery writes one compact line to the query pipe so a single line answers
+// who asked what, how it routed, and the IP summary returned by each group (or
+// from cache).
+func (s *Server) logQuery(req, resp *dns.Msg, transport, remote string, elapsed time.Duration, stats *queryStats) {
 	if s.queryLog == nil || req == nil || len(req.Question) == 0 {
 		return
 	}
@@ -2102,19 +2357,50 @@ func (s *Server) logQuery(req, resp *dns.Msg, transport, remote string, elapsed 
 	rcode := "-"
 	answers := 0
 	if resp != nil {
-		rcode = dns.RcodeToString[resp.Rcode]
+		rcode = rcodeName(resp.Rcode)
 		answers = len(resp.Answer)
 	}
 	cache := "miss"
-	if cacheHit {
-		cache = "hit"
+	route := "-"
+	if stats != nil {
+		if stats.cacheHit {
+			cache = "hit"
+		}
+		if stats.route != "" {
+			route = stats.route
+		}
 	}
-	// A single WriteString: the pipe is shared by concurrent queries, and two
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s %s %s %s %s %s %dans cache=%s route=%s",
+		time.Now().Format(time.RFC3339), transport, sanitizeLogToken(remote, 128),
+		sanitizeLogToken(dns.Fqdn(question.Name), 255), qtypeName(question.Qtype),
+		rcode, elapsed.Round(time.Millisecond), answers, cache, route)
+	switch {
+	case stats != nil && stats.cacheHit:
+		if resp != nil {
+			if ips := formatIPs(resp.Answer, 4, 128); ips != "" {
+				b.WriteString(" resp=")
+				b.WriteString(ips)
+			}
+		}
+	case stats != nil && (stats.cn != "" || stats.foreign != ""):
+		cn := stats.cn
+		if cn == "" {
+			cn = "-"
+		}
+		foreign := stats.foreign
+		if foreign == "" {
+			foreign = "-"
+		}
+		b.WriteString(" cn=")
+		b.WriteString(cn)
+		b.WriteString(" foreign=")
+		b.WriteString(foreign)
+	}
+	b.WriteByte('\n')
+	// A single Write: the pipe is shared by concurrent queries, and two
 	// writes for one line could interleave with another query's line.
-	s.queryLog.Write(fmt.Sprintf("%s %s %s %s %s %s %s %dans cache=%s\n",
-		time.Now().Format(time.RFC3339Nano), transport, remote,
-		dns.Fqdn(question.Name), dns.TypeToString[question.Qtype],
-		rcode, elapsed.Round(time.Millisecond), answers, cache))
+	s.queryLog.Write(b.String())
 }
 
 // writeServerFailure answers req with SERVFAIL, swallowing any error and,

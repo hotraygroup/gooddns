@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -444,5 +445,144 @@ func TestQueryLogFileRequiresExactlyOneArgument(t *testing.T) {
 		if _, err := Parse(strings.NewReader(in)); err == nil {
 			t.Errorf("Parse(%q) expected an error", in)
 		}
+	}
+}
+
+func TestParseDomainListLocalAndRemote(t *testing.T) {
+	c, err := Parse(strings.NewReader(`
+chnroute-file /var/cache/gooddns/china_ip.txt
+domain-list cn /etc/gooddns/direct.txt
+domain-list cn /etc/gooddns/direct-watch.txt -refresh 10m
+domain-list foreign https://example.com/gfw.txt
+domain-list foreign https://example.com/proxy.txt -file /var/cache/gooddns/proxy.txt -refresh 6h
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(c.DomainLists) != 4 {
+		t.Fatalf("DomainLists = %d, want 4", len(c.DomainLists))
+	}
+
+	localStatic := c.DomainLists[0]
+	if localStatic.Group != GroupCN || localStatic.Path != "/etc/gooddns/direct.txt" || localStatic.URL != "" || localStatic.CacheFile != "" || localStatic.Refresh != 0 {
+		t.Errorf("localStatic = %+v", localStatic)
+	}
+
+	localWatch := c.DomainLists[1]
+	if localWatch.Group != GroupCN || localWatch.Path != "/etc/gooddns/direct-watch.txt" || localWatch.Refresh != 10*time.Minute {
+		t.Errorf("localWatch = %+v", localWatch)
+	}
+
+	remoteDefault := c.DomainLists[2]
+	if remoteDefault.Group != GroupForeign || remoteDefault.URL != "https://example.com/gfw.txt" || remoteDefault.Refresh != defaultChnrouteRefresh {
+		t.Errorf("remoteDefault = %+v", remoteDefault)
+	}
+	if filepath.Dir(remoteDefault.CacheFile) != "/var/cache/gooddns" || !strings.HasPrefix(filepath.Base(remoteDefault.CacheFile), "domain-list-foreign-") {
+		t.Errorf("remoteDefault.CacheFile = %q, want under /var/cache/gooddns", remoteDefault.CacheFile)
+	}
+
+	remoteCustom := c.DomainLists[3]
+	if remoteCustom.Group != GroupForeign || remoteCustom.CacheFile != "/var/cache/gooddns/proxy.txt" || remoteCustom.Refresh != 6*time.Hour {
+		t.Errorf("remoteCustom = %+v", remoteCustom)
+	}
+}
+
+func TestParseDomainListRejectsInvalidSyntax(t *testing.T) {
+	cases := []string{
+		"domain-list\n",
+		"domain-list foreign\n",
+		"domain-list unknown /etc/gooddns/list.txt\n",
+		"domain-list cn /etc/gooddns/list.txt -file /var/lib/gooddns/cache.txt\n",
+		"domain-list foreign ftp://example.com/gfw.txt\n",
+		"domain-list foreign file:///etc/passwd\n",
+		"domain-list foreign https:///missing-host.txt\n",
+		"domain-list foreign https://:443/gfw.txt\n",
+		"domain-list foreign https://example.com/gfw.txt -file\n",
+		"domain-list foreign https://example.com/gfw.txt -file -refresh 1h\n",
+		"domain-list foreign https://example.com/gfw.txt -file /a -file /b\n",
+		"domain-list foreign https://example.com/gfw.txt -refresh\n",
+		"domain-list foreign https://example.com/gfw.txt -refresh 500ms\n",
+		"domain-list foreign https://example.com/gfw.txt -refresh 1m -refresh 2m\n",
+		"domain-list foreign https://example.com/gfw.txt -bogus\n",
+	}
+	for _, in := range cases {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("Parse(%q) expected error, got nil", strings.TrimSpace(in))
+		}
+	}
+}
+
+func TestValidateDomainLists(t *testing.T) {
+	base := func(lists []DomainList) *Config {
+		return &Config{
+			Upstreams: []Upstream{
+				{Addr: "223.5.5.5:53", Group: GroupCN},
+				{Addr: "8.8.8.8:53", Group: GroupForeign},
+			},
+			ChnrouteFile:    "/var/lib/gooddns/china_ip.txt",
+			ChnrouteRefresh: time.Hour,
+			UpstreamTimeout: time.Second,
+			MaxInflight:     16,
+			DomainLists:     lists,
+		}
+	}
+
+	// Duplicate cache files between two remote lists.
+	dupCfg := base([]DomainList{
+		{Group: GroupForeign, URL: "https://a.example/list.txt", CacheFile: "/var/lib/gooddns/shared.txt"},
+		{Group: GroupCN, URL: "https://b.example/list.txt", CacheFile: "/var/lib/gooddns/../gooddns/shared.txt"},
+	})
+	if err := dupCfg.Validate(); err == nil {
+		t.Error("Validate accepted duplicate cache paths")
+	}
+
+	// Remote cache file colliding with chnroute-file.
+	chnCollide := base([]DomainList{
+		{Group: GroupForeign, URL: "https://a.example/list.txt", CacheFile: "/var/lib/gooddns/china_ip.txt"},
+	})
+	if err := chnCollide.Validate(); err == nil {
+		t.Error("Validate accepted cache path colliding with chnroute-file")
+	}
+
+	// Remote cache file colliding with query-log-file.
+	logCollide := base([]DomainList{
+		{Group: GroupForeign, URL: "https://a.example/list.txt", CacheFile: "/run/gooddns/query.fifo"},
+	})
+	logCollide.QueryLogFile = "/run/gooddns/query.fifo"
+	if err := logCollide.Validate(); err == nil {
+		t.Error("Validate accepted cache path colliding with query-log-file")
+	}
+
+	// Remote cache file colliding with local domain-list path (even when remote comes first).
+	localCollide := base([]DomainList{
+		{Group: GroupForeign, URL: "https://a.example/list.txt", CacheFile: "/etc/gooddns/custom.txt"},
+		{Group: GroupCN, Path: "/etc/gooddns/custom.txt"},
+	})
+	if err := localCollide.Validate(); err == nil {
+		t.Error("Validate accepted cache path colliding with local domain-list path")
+	}
+
+	// Invalid programmatic DomainList entries.
+	badEntries := [][]DomainList{
+		{{Group: Group("other"), Path: "/etc/gooddns/a.txt"}},
+		{{Group: GroupCN}},
+		{{Group: GroupCN, Path: "/etc/gooddns/a.txt", URL: "https://a.example/list.txt"}},
+		{{Group: GroupCN, URL: "ftp://a.example/list.txt"}},
+		{{Group: GroupCN, Path: "/etc/gooddns/a.txt", CacheFile: "/var/lib/gooddns/cache.txt"}},
+		{{Group: GroupCN, Path: "/etc/gooddns/a.txt", Refresh: 100 * time.Millisecond}},
+	}
+	for i, lists := range badEntries {
+		if err := base(lists).Validate(); err == nil {
+			t.Errorf("case %d: Validate accepted invalid DomainLists %+v", i, lists)
+		}
+	}
+
+	// Valid programmatic DomainLists pass.
+	validCfg := base([]DomainList{
+		{Group: GroupCN, Path: "/etc/gooddns/direct.txt"},
+		{Group: GroupForeign, URL: "https://a.example/gfw.txt", CacheFile: "/var/lib/gooddns/gfw.txt", Refresh: time.Minute},
+	})
+	if err := validCfg.Validate(); err != nil {
+		t.Errorf("Validate rejected valid config: %v", err)
 	}
 }

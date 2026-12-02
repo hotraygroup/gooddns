@@ -6,23 +6,23 @@
 
 ### 1.1 目标
 
-A 与 AAAA 分别竞速时，同一个域名可能拿到不同组的地址：A 被判定为中国站点而走 cn，AAAA 却因为 foreign 先应答而走境外。客户端随后优先使用 IPv6，实际流量绕过基于 IPv4 的策略路由。
+A 与 AAAA 分别竞速时，同一个域名可能拿到不同组的地址：A 被判定为中国站点而走 cn，AAAA 却因为 foreign 先应答而走境外；另一方面，若在已选中一组的情况下仍并发向另一组发包或允许回退，会导致境外域名的 AAAA 泄漏给国内 DNS 或拿到错误分组的 IPv6 地址。
 
-改造后，**IPv6 端点跟随 IPv4 的路由结论**：
+改造后，**IPv6 端点严格跟随 IPv4 的路由结论，不回退、不向未选中组发包**：
 
-- IPv4 选中 cn → IPv6 优先使用 cn 的应答
-- IPv4 选中 foreign（或没有可用的 IPv4 结论）→ IPv6 优先使用 foreign 的应答
-- 选中的组没有该类型的应答（NODATA）或查询失败时，使用另一组的应答
+- IPv4 选中 cn → IPv6 仅查询并使用 cn 组
+- IPv4 选中 foreign（或没有可用的中国 IPv4 结论）→ IPv6 仅查询并使用 foreign 组
+- 未选中组零发包，选中的组无此记录 / `-drop-ipv6` / 查询失败时绝不回退到另一组
 
 ### 1.2 范围
 
 **包含：**
 
-- AAAA、HTTPS、SVCB 三种类 IN 查询按 IPv4 路由选择优先组
-- 没有已缓存的 IPv4 结论时，并发查询 cn 的 A 记录来确定路由
+- AAAA、HTTPS、SVCB 三种类 IN 查询按 IPv4 路由选择唯一目标组
+- 没有已缓存的 IPv4 结论时，先向 cn 组探测一次 A 记录来确定路由（等待上限 `min(upstream-timeout/2, 500ms)`）
 - 路由结论按域名缓存，键包含中国网段表 generation 与 CD 位，TTL 受 `cache-max-ttl` 约束
-- 优先组无该类型数据时回退到另一组；优先组 NXDOMAIN 时不回退
-- 两组的所有上游都标记了 `-drop-ipv6` 时，AAAA 仍立即返回 NODATA，不发起查询
+- 目标组无该类型数据（NODATA）、NXDOMAIN 或查询失败时严格保留该组结论（失败返回 `SERVFAIL`），不回退到另一组
+- 两组的所有上游或所选目标组的所有上游标记了 `-drop-ipv6` 时，AAAA 立即返回 NODATA（带合成 SOA），不发起 AAAA 查询
 
 **不包含：**
 
@@ -46,14 +46,16 @@ TTL  = 该 A 应答的缓存寿命（已按 cache-max-ttl 截断）
 
 这样客户端常见的「先 A 后 AAAA」模式不需要额外探测。选择来源是 cn 但不是全中国地址（例如 foreign 故障时回退到 cn 的混合应答）时记为 foreign：IPv6 应跟地址归属走，而不是跟一次故障回退走。
 
-### 2.2 没有结论时并发探测 A
+### 2.2 没有结论时探测 cn 的 A 记录
 
-客户端可能直接查询 AAAA（浏览器常并发发起 A 与 AAAA，AAAA 先到）。此时服务端：
+客户端可能直接查询 AAAA（或同时发起 A 与 AAAA，AAAA 先到）。此时服务端：
 
-1. 并发向两个组发起 AAAA 查询（和以前一样）
-2. 同时向 **cn 组**发起一次 A 查询，用与 A 路径相同的「全部是中国地址」规则判定
-3. 探测与 AAAA 查询并行。若两个组的 IPv6 应答都已到达而探测仍未完成，最多再等 50ms 宽限窗口，然后按未定默认 foreign 处理；探测继续在后台完成并写入缓存，下一条查询即可受益。这样正常探测不会增加串行等待，A 探测挂起时也不会把整个 `upstream-timeout` 加到客户端延迟上。
-4. 探测结果按域名 + 网段表 generation + CD 位缓存；CD 会改变验证型上游是否返回未验证数据，A 应答可能不同（DO 只增加 RRSIG，不改变 A 记录，因此不参与键）
+1. 若 `cn` 和 `foreign` 两组的所有上游都标记了 `-drop-ipv6`，AAAA 查询直接在入口合成 NODATA（`NOERROR` + SOA），连 A 探测也不发起。
+2. 否则向 **cn 组**发起一次 A 查询（等待上下文受限于 `min(upstream-timeout/2, 500ms)`），用与 A 路径相同的「全部是中国地址」规则判定目标组：
+   - cn 返回全中国 A → 选 `cn`
+   - cn 没有可用 A、返回非中国地址、失败、NXDOMAIN 或探测超时 → 选 `foreign`
+3. 等待上限避免 `cn` 挂起耗尽整个 `upstream-timeout` 预算而饿死后续的 `foreign` 查询；单飞探测 goroutine 仍携带完整 `upstream-timeout` 在后台完成并写入缓存，下一条查询即可直接复用。
+4. 探测结果按域名 + 网段表 generation + CD 位缓存；CD 会改变验证型上游是否返回未验证数据，A 应答可能不同（DO 只增加 RRSIG，不改变 A 记录，因此不参与键）。
 
 探测只问 cn 组：cn 有全中国 A → cn；cn 没有可用 A、返回非中国地址、失败或 NXDOMAIN → foreign。这与 A 路径的选择规则一致，不需要为了判定再问 foreign。
 
@@ -77,60 +79,42 @@ TTL  = 该 A 应答的缓存寿命（已按 cache-max-ttl 截断）
 - 转发客户端的 EDNS 选项（ECS 等），使探测结果对应该客户端子网
 - **不写入**路由缓存，避免把一个子网的结论发给其他客户端
 
-## 3. AAAA / HTTPS / SVCB 的选择规则
+## 3. AAAA / HTTPS / SVCB 的严格单组选路规则
 
-两个组始终并发查询。路由结论已知时优先组是结论对应的组，否则先按 foreign 处理（探测完成后以探测结果为准）。
+先确定唯一目标组（命中已缓存的路由结论，或未命中时通过 `probeCNRoute` 判定；未定默认 `foreign`），随后**仅向目标组查询**，未选中组不接收任何 `AAAA` / `HTTPS` / `SVCB` 请求：
 
-按以下顺序选出最终应答：
+1. **目标组（或两组）全部成员标记了 `-drop-ipv6`（且查询类型为 `IN AAAA`）** → 不发送任何 AAAA 查询，立即返回 `NOERROR` + 合成 SOA 的 NODATA。
+2. **目标组给出有效应答、NODATA 或 NXDOMAIN** → 直接返回该应答（HTTPS/SVCB 即使不含 `ipv6hint` 也按目标组返回），**不回退**。
+3. **目标组查询失败（超时、REFUSED 等）** → 直接返回 `SERVFAIL`，**不回退**到另一组。
 
-1. **优先组给出 NXDOMAIN** → 使用它。名称不存在是确定结论，另一组的 AAAA 不能推翻。
-2. **优先组给出该类型的记录** → 使用它，即使另一组先应答。AAAA 看 AAAA 记录；HTTPS/SVCB 看对应的记录。HTTPS/SVCB 记录即使不含 `ipv6hint` 也算有效：该记录描述的是优先组的端点，混用另一组的记录会破坏与 IPv4 的一致性。
-3. **优先组 NODATA、截断、协议失败、超时，或该组的上游全部被 `-drop-ipv6` 标记** → 使用另一组的可用应答。
-4. **两组都没有可用应答** → 若至少一组报告「没有可用的上游」（全部被标记），返回 NOERROR + 合成 SOA 的 NODATA；否则 SERVFAIL。
+### 3.1 为什么不并发查询另一组、也不回退
 
-「优先组没有该类型记录」与「优先组查询失败」都触发回退，这是用户要求的「IPv6 若有则用 cn，否则用 foreign」。NXDOMAIN 是唯一不回退的否定结论。
-
-### 3.1 与 `-drop-ipv6` 的交互
-
-- 优先组的上游全部被标记时，AAAA 查询在该组内立即得到 `ErrNoEligibleUpstream`，不发起网络请求；随后回退到另一组。
-- 只有**两组**的上游全部被标记时，才在查询入口直接合成 NODATA。
-- 对 HTTPS/SVCB，标记上游仍会被查询，但其应答中的 `ipv6hint` 在组内被剥离；优先组的记录仍然优先。
-
-### 3.2 为什么两组都查询
-
-回退必须在一个 `upstream-timeout` 预算内可用。若先查优先组、失败后再查另一组，优先组超时会耗尽整个预算，另一组拿到的是已取消的 context——「cn 没有 IPv6 就用 foreign」在 cn 故障时正好失效。
-
-两组并发、优先组胜出后取消另一组，兼顾：
-
-- 优先组正常时结果与串行一致
-- 优先组故障时另一组的应答已经在途，不需要第二个超时
-- 代价是优先组正常时另一组也会收到一次查询；A 路径本来就是这样并发查询两组的
+- 防止 DNS 泄漏：域名属于 `foreign`（例如 `time.apple.com`）而 `foreign` 上游标记了 `-drop-ipv6` 时，若仍查询 `cn` 或回退到 `cn`，会把境外域名泄漏给国内上游，并返回国内线路 IPv6 破坏分流。
+- 路由一致性：若客户端流量按 IPv4 规则走代理或直连，IPv6 必须严格遵守同一分组决策；当目标组明确禁用了 IPv6（`-drop-ipv6`）时，应当返回无 IPv6（NODATA）让客户端走 IPv4，而不是拿另一组线路的地址凑数。
 
 ## 4. 测试
 
-- 只有 A 记录、直接查询 AAAA：cn A 全中国 → cn AAAA；cn A 非中国 → foreign AAAA
-- 先 A 后 AAAA：AAAA 不再重复探测 A
-- 优先组 AAAA NODATA → 使用 foreign AAAA
-- 优先组 AAAA REFUSED/超时 → 使用 foreign AAAA
-- 优先组 NXDOMAIN → 保留 NXDOMAIN，不使用 foreign AAAA
-- 优先组全部被 `-drop-ipv6` 标记 → 使用 foreign AAAA
+- 只有 A 记录、直接查询 AAAA：cn A 全中国 → 仅问 cn 拿 cn AAAA（foreign 0 次 AAAA）；cn A 非中国 → 仅问 foreign 拿 foreign AAAA（cn 0 次 AAAA）
+- 先 A 后 AAAA：AAAA 不再重复探测 A，且未选中组 0 次查询
+- 目标组（cn 或 foreign）AAAA NODATA → 直接保留 NODATA，不回退且另一组 0 次 AAAA
+- 目标组（cn 或 foreign）全部标记 `-drop-ipv6` → 立即返回合成 NODATA，两组均 0 次 AAAA
+- 目标组 AAAA REFUSED 或挂起超时 → 直接返回 SERVFAIL，另一组 0 次 AAAA
+- 目标组 NXDOMAIN → 保留 NXDOMAIN，另一组 0 次 AAAA
 - 两组全部标记 → 立即 NODATA，零上游查询
-- 优先组较慢但最终有 AAAA → 仍使用优先组，不被较快的 foreign 抢走
-- 优先组挂起 → foreign 回退仍能在预算内返回
-- HTTPS/SVCB 使用优先组记录；优先组 NODATA 时回退
+- HTTPS/SVCB 使用目标组记录；目标组 NODATA 时不回退且另一组 0 次查询
 - ECS 查询的探测携带 ECS，且不写路由缓存
 - 路由缓存按域名大小写归一、按 generation 与 CD 区分、按 TTL 过期
-- 两个 IPv6 应答已到达、A 探测挂起时，50ms 宽限后按 foreign 返回，不等待整个超时
+- `cn` A 探测挂起时等待上限为 `min(upstream-timeout/2, 500ms)`，超时后以 `foreign` 继续且剩余预算足以完成 `foreign` AAAA 查询（`cn` 收到 0 次 AAAA）
 - 探测在途期间 A 查询写入的结论不会被晚到的探测覆盖
 
 ## 5. 取舍记录
 
-**首次 AAAA 查询多一次 A 探测。** 结论缓存后不再探测；探测与 AAAA 并发，正常路径不增加串行延迟。两个 IPv6 应答都已到达而探测仍未完成时，最多等 50ms 宽限窗口，之后按 foreign 处理。没有 A 记录缓存的部署（`cache-size 0`）每条 AAAA 都会探测，上游查询量约增加一次 A 查询。
+**冷缓存下的首次 AAAA 查询先串联一次 `cn` A 探测。** 只有在命中路由缓存或跳过后才完全零探测；为了避免向未选中组泄漏 AAAA/HTTPS/SVCB 请求，冷缓存下必须先完成 `cn` A 探测（或达到等待上限 `min(upstream-timeout/2, 500ms)`）再发送目标组的 IPv6 查询。常见「先 A 后 AAAA」流量与缓存预热后不会触发该延迟；`cache-size 0` 或 `cache-max-ttl 0` 时每次都会重新探测。
 
-**优先组正常时另一组也会收到一次 AAAA 查询。** 这是为了让回退在超时预算内可用。A 路径已经并发查询两组，网络与隐私面没有新增维度。
+**目标组禁 IPv6 或故障时返回 NODATA / SERVFAIL。** 例如 `foreign` 全员 `-drop-ipv6` 时，`foreign` 域名直接返回合成 NODATA（让系统平滑走 IPv4），不再回退到 `cn`；同理 `cn` 挂起或 REFUSED 时直接 `SERVFAIL`，确保零泄漏与路由一致。
 
-**优先组的 HTTPS/SVCB 记录不含 `ipv6hint` 时仍优先。** 严格按「有没有 IPv6 端点」回退会让 HTTPS 的 IPv4 参数（`ipv4hint`、`alpn`、端口）与 IPv4 路由不一致。选择规则以「该组是否回答了该类型」为准，只有 NODATA 才回退。
+**目标组的 HTTPS/SVCB 记录不含 `ipv6hint` 时仍原样使用。** 不以「是否含 IPv6 提示」去问另一组，避免与 IPv4 路由分裂并防止泄漏。
 
-**AAAA 仍然不缓存。** 每个 AAAA 查询都要重新向上游取应答；路由结论只决定问哪一组优先，不改变缓存覆盖范围。
+**AAAA 仍然不缓存。** 每个 AAAA 查询都要重新向目标组上游取应答；路由结论只决定问哪一组，不改变答案缓存覆盖范围。
 
 **ANY 查询不在路由范围内。** ANY 的应答可能同时含 A 与 AAAA，按 IPv4 路由重组两组的记录会引入新的混合语义；本规格只处理 AAAA/HTTPS/SVCB 三种明确的地址类型。需要严格 IPv6 路由的客户端应查询这三种类型，而不是 ANY。

@@ -9,11 +9,13 @@ package config
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -46,12 +48,24 @@ type Upstream struct {
 	DropIPv6 bool
 }
 
+// DomainList is one configured domain routing list bound to a group ("cn" or
+// "foreign"). Either Path (a local file) or URL (an http/https resource,
+// cached on disk at CacheFile) is set.
+type DomainList struct {
+	Group     Group
+	Path      string
+	URL       string
+	CacheFile string
+	Refresh   time.Duration
+}
+
 // Config is the fully resolved configuration. Every field is populated when
 // Parse returns; defaults are applied for anything the file did not set.
 type Config struct {
 	UDPBinds        []string
 	TCPBinds        []string
 	Upstreams       []Upstream
+	DomainLists     []DomainList
 	NftSetCN        *NftSet
 	NftSetForeign   *NftSet
 	ChnrouteFile    string
@@ -100,14 +114,15 @@ const (
 // defaults can be filled in afterwards without overriding explicit values
 // (including explicit zero values such as "cache-size 0").
 type parser struct {
-	cfg                Config
-	chnrouteFileSet    bool
-	chnrouteRefreshSet bool
-	cacheSizeSet       bool
-	cacheMaxTTLSet     bool
-	upstreamTimeoutSet bool
-	maxInflightSet     bool
-	logLevelSet        bool
+	cfg                  Config
+	chnrouteFileSet      bool
+	chnrouteRefreshSet   bool
+	cacheSizeSet         bool
+	cacheMaxTTLSet       bool
+	upstreamTimeoutSet   bool
+	maxInflightSet       bool
+	logLevelSet          bool
+	domainListRefreshSet []bool
 }
 
 // Parse reads a configuration file and returns it with defaults applied.
@@ -196,6 +211,17 @@ func (p *parser) applyDefaults() {
 	if !p.logLevelSet {
 		c.LogLevel = defaultLogLevel
 	}
+	for i := range c.DomainLists {
+		if c.DomainLists[i].URL != "" {
+			if !p.domainListRefreshSet[i] {
+				c.DomainLists[i].Refresh = defaultChnrouteRefresh
+			}
+			if c.DomainLists[i].CacheFile == "" {
+				sum := sha256.Sum256([]byte(string(c.DomainLists[i].Group) + "\x00" + c.DomainLists[i].URL))
+				c.DomainLists[i].CacheFile = filepath.Join(filepath.Dir(c.ChnrouteFile), fmt.Sprintf("domain-list-%s-%x.txt", c.DomainLists[i].Group, sum[:6]))
+			}
+		}
+	}
 }
 
 func (p *parser) parseLine(line string) error {
@@ -211,6 +237,8 @@ func (p *parser) parseLine(line string) error {
 		return p.parseBind(fields, &p.cfg.TCPBinds)
 	case "server":
 		return p.parseServer(fields)
+	case "domain-list":
+		return p.parseDomainList(fields)
 	case "nftset":
 		return p.parseNftSet(fields)
 	case "chnroute-file":
@@ -392,6 +420,80 @@ func (p *parser) parseServer(fields []string) error {
 	return nil
 }
 
+func (p *parser) parseDomainList(fields []string) error {
+	if len(fields) < 3 {
+		return errors.New(`domain-list: want "domain-list <cn|foreign> <path-or-url> [-file <cache-path>] [-refresh <duration>]"`)
+	}
+	group, err := parseGroup(fields[1])
+	if err != nil {
+		return fmt.Errorf("domain-list: %w", err)
+	}
+	dl := DomainList{Group: group}
+	target := fields[2]
+	if strings.Contains(target, "://") {
+		if err := validateHTTPURL(target); err != nil {
+			return fmt.Errorf("domain-list: %w", err)
+		}
+		dl.URL = target
+	} else {
+		dl.Path = target
+	}
+
+	var fileSet, refreshSet bool
+	rest := fields[3:]
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case "-file":
+			if i+1 >= len(rest) {
+				return errors.New("domain-list: -file requires a path")
+			}
+			if strings.HasPrefix(rest[i+1], "-") {
+				return fmt.Errorf("domain-list: -file requires a path, got %q", rest[i+1])
+			}
+			if dl.URL == "" {
+				return errors.New("domain-list: -file is only valid with an http/https URL")
+			}
+			if fileSet {
+				return errors.New("domain-list: duplicate -file argument")
+			}
+			dl.CacheFile = rest[i+1]
+			fileSet = true
+			i++
+		case "-refresh":
+			if i+1 >= len(rest) {
+				return errors.New("domain-list: -refresh requires a duration")
+			}
+			if refreshSet {
+				return errors.New("domain-list: duplicate -refresh argument")
+			}
+			d, err := time.ParseDuration(rest[i+1])
+			if err != nil {
+				return fmt.Errorf("domain-list: invalid refresh duration %q: %w", rest[i+1], err)
+			}
+			if d < minChnrouteRefresh {
+				return fmt.Errorf("domain-list: refresh must be at least %s, got %s", minChnrouteRefresh, d)
+			}
+			dl.Refresh = d
+			refreshSet = true
+			i++
+		default:
+			return fmt.Errorf("domain-list: unexpected argument %q", rest[i])
+		}
+	}
+
+	p.cfg.DomainLists = append(p.cfg.DomainLists, dl)
+	p.domainListRefreshSet = append(p.domainListRefreshSet, refreshSet)
+	return nil
+}
+
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("invalid URL %q", raw)
+	}
+	return nil
+}
+
 func (p *parser) parseNftSet(fields []string) error {
 	if err := wantArgs(fields, 2); err != nil {
 		return err
@@ -515,6 +617,60 @@ func (c *Config) Validate() error {
 	}
 	if c.ChnrouteRefresh < minChnrouteRefresh {
 		return fmt.Errorf("config: chnroute-refresh must be at least %s, got %s", minChnrouteRefresh, c.ChnrouteRefresh)
+	}
+	chnrouteClean := ""
+	if c.ChnrouteFile != "" {
+		chnrouteClean = filepath.Clean(c.ChnrouteFile)
+	}
+	queryLogClean := ""
+	if c.QueryLogFile != "" {
+		queryLogClean = filepath.Clean(c.QueryLogFile)
+	}
+	seenCache := make(map[string]struct{}, len(c.DomainLists))
+	localPaths := make(map[string]struct{}, len(c.DomainLists))
+	for i, dl := range c.DomainLists {
+		if _, err := parseGroup(string(dl.Group)); err != nil {
+			return fmt.Errorf("config: domain-list %d: %w", i, err)
+		}
+		hasPath := dl.Path != ""
+		hasURL := dl.URL != ""
+		if hasPath == hasURL {
+			return fmt.Errorf("config: domain-list %d: must specify exactly one of Path or URL", i)
+		}
+		if hasURL {
+			if err := validateHTTPURL(dl.URL); err != nil {
+				return fmt.Errorf("config: domain-list %d: %w", i, err)
+			}
+		} else if dl.CacheFile != "" {
+			return fmt.Errorf("config: domain-list %d: CacheFile is only valid with URL", i)
+		}
+		if dl.Refresh != 0 && dl.Refresh < minChnrouteRefresh {
+			return fmt.Errorf("config: domain-list %d: refresh must be at least %s, got %s", i, minChnrouteRefresh, dl.Refresh)
+		}
+		if hasPath {
+			localPaths[filepath.Clean(dl.Path)] = struct{}{}
+		}
+		if dl.CacheFile != "" {
+			clean := filepath.Clean(dl.CacheFile)
+			if chnrouteClean != "" && clean == chnrouteClean {
+				return fmt.Errorf("config: domain-list %d: cache file %q collides with chnroute-file", i, dl.CacheFile)
+			}
+			if queryLogClean != "" && clean == queryLogClean {
+				return fmt.Errorf("config: domain-list %d: cache file %q collides with query-log-file", i, dl.CacheFile)
+			}
+			if _, exists := seenCache[clean]; exists {
+				return fmt.Errorf("config: domain-list %d: duplicate cache file %q", i, dl.CacheFile)
+			}
+			seenCache[clean] = struct{}{}
+		}
+	}
+	for i, dl := range c.DomainLists {
+		if dl.CacheFile == "" {
+			continue
+		}
+		if _, collides := localPaths[filepath.Clean(dl.CacheFile)]; collides {
+			return fmt.Errorf("config: domain-list %d: cache file %q collides with a local domain-list path", i, dl.CacheFile)
+		}
 	}
 	return nil
 }

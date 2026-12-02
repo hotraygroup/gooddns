@@ -148,6 +148,15 @@ func TestAAAARoutesToTheGroupThatWinsTheIPv4Selection(t *testing.T) {
 			if cn.count(dns.TypeA) == 0 {
 				t.Fatal("the route probe never asked the cn group for an A record")
 			}
+			if tt.name == "cn route" {
+				if got := foreign.count(dns.TypeAAAA); got != 0 {
+					t.Fatalf("foreign upstream received %d AAAA queries on cn route, want 0", got)
+				}
+			} else {
+				if got := cn.count(dns.TypeAAAA); got != 0 {
+					t.Fatalf("cn upstream received %d AAAA queries on foreign route, want 0", got)
+				}
+			}
 		})
 	}
 }
@@ -180,6 +189,9 @@ func TestAAAASkipsTheRouteProbeAfterAnAQuery(t *testing.T) {
 	if got := cn.count(dns.TypeA); got != probes {
 		t.Fatalf("AAAA re-probed the A record (%d -> %d)", probes, got)
 	}
+	if got := foreign.count(dns.TypeAAAA); got != 0 {
+		t.Fatalf("foreign upstream received %d AAAA queries on cn route, want 0", got)
+	}
 }
 
 func TestAAAAFollowsAForeignARoute(t *testing.T) {
@@ -202,6 +214,9 @@ func TestAAAAFollowsAForeignARoute(t *testing.T) {
 	}
 	if got := cn.count(dns.TypeA); got != probes {
 		t.Fatalf("AAAA re-probed the A record (%d -> %d)", probes, got)
+	}
+	if got := cn.count(dns.TypeAAAA); got != 0 {
+		t.Fatalf("cn upstream received %d AAAA queries on foreign route, want 0", got)
 	}
 }
 
@@ -232,57 +247,138 @@ func TestConcurrentAAAAQueriesShareOneRouteProbe(t *testing.T) {
 	if got := cn.count(dns.TypeA); got != 1 {
 		t.Fatalf("route probes = %d, want one shared flight", got)
 	}
-}
-
-// The route group has no AAAA of its own: the user asked for the foreign IPv6
-// answer in that case rather than a synthesized NODATA.
-func TestAAAAFallsBackToForeignWhenTheRouteGroupHasNoAAAA(t *testing.T) {
-	cn := newScriptedUpstream(t, map[uint16][]string{
-		dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
-		// AAAA: empty NOERROR (NODATA).
-	})
-	foreign := newScriptedUpstream(t, map[uint16][]string{
-		dns.TypeA:    {"test.com. 60 IN A 8.8.8.8"},
-		dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
-	})
-	resp := testServer(t, cn.group(t), foreign.group(t)).Handle(request(dns.TypeAAAA))
-	if got := aaaaAnswer(t, resp); got != "2606:4700::1" {
-		t.Fatalf("AAAA = %s, want the foreign fallback", got)
+	if got := foreign.count(dns.TypeAAAA); got != 0 {
+		t.Fatalf("foreign upstream received %d AAAA queries on cn route, want 0", got)
 	}
 }
 
-// A marked cn group is the configuration saying "no IPv6 here". The A record
-// still routes the name to cn, so the AAAA query must use the foreign group.
-func TestAAAAFallsBackWhenTheRouteGroupRefusesIPv6(t *testing.T) {
-	cnScript := newScriptedUpstream(t, map[uint16][]string{
-		dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
+// When the IPv4-chosen group returns NODATA for AAAA, AAAA must keep that
+// NODATA instead of falling back to or querying the other group.
+func TestAAAADoesNotFallBackWhenTheRouteGroupHasNoAAAA(t *testing.T) {
+	t.Run("cn route", func(t *testing.T) {
+		cn := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
+			// AAAA: empty NOERROR (NODATA).
+		})
+		foreign := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeA:    {"test.com. 60 IN A 8.8.8.8"},
+			dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
+		})
+		resp := testServer(t, cn.group(t), foreign.group(t)).Handle(request(dns.TypeAAAA))
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
+			t.Fatalf("response = %v, want cn NODATA without falling back", resp)
+		}
+		if got := foreign.count(dns.TypeAAAA); got != 0 {
+			t.Fatalf("foreign upstream received %d AAAA queries on cn route, want 0", got)
+		}
 	})
-	cnBase, _ := fakeGroupHandler(t, cnScript.handle)
-	foreign := newScriptedUpstream(t, map[uint16][]string{
-		dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
+
+	t.Run("foreign route", func(t *testing.T) {
+		cn := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeA:    {"test.com. 60 IN A 8.8.8.8"},
+			dns.TypeAAAA: {"test.com. 60 IN AAAA 2400:cb00::1"},
+		})
+		foreign := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeA: {"test.com. 60 IN A 9.9.9.9"},
+			// AAAA: empty NOERROR (NODATA).
+		})
+		resp := testServer(t, cn.group(t), foreign.group(t)).Handle(request(dns.TypeAAAA))
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
+			t.Fatalf("response = %v, want foreign NODATA without falling back", resp)
+		}
+		if got := cn.count(dns.TypeAAAA); got != 0 {
+			t.Fatalf("cn upstream received %d AAAA queries on foreign route, want 0", got)
+		}
 	})
-	s := testServer(t, withDrop(t, cnBase), foreign.group(t))
-	if got := aaaaAnswer(t, s.Handle(request(dns.TypeAAAA))); got != "2606:4700::1" {
-		t.Fatalf("AAAA = %s, want the foreign fallback", got)
-	}
-	if got := cnScript.count(dns.TypeAAAA); got != 0 {
-		t.Fatalf("the marked cn upstream was asked AAAA %d times", got)
-	}
 }
 
-// A transient failure in the route group is not a statement that the name has
-// no IPv6: the other group's answer is used.
-func TestAAAAFallsBackWhenTheRouteGroupRefuses(t *testing.T) {
-	cn := newScriptedUpstream(t, map[uint16][]string{
-		dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
+// When every upstream in the IPv4-chosen group is marked -drop-ipv6, AAAA must
+// synthesize NODATA immediately without querying or falling back to the peer.
+func TestAAAADoesNotFallBackWhenTheRouteGroupDropsIPv6(t *testing.T) {
+	t.Run("cn marked", func(t *testing.T) {
+		cnScript := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
+		})
+		cnBase, _ := fakeGroupHandler(t, cnScript.handle)
+		foreign := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
+		})
+		resp := testServer(t, withDrop(t, cnBase), foreign.group(t)).Handle(request(dns.TypeAAAA))
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
+			t.Fatalf("response = %v, want synthesized NODATA", resp)
+		}
+		if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA || resp.Ns[0].Header().Name != "test.com." {
+			t.Fatalf("authority = %v, want synthesized SOA for test.com.", resp.Ns)
+		}
+		if got := cnScript.count(dns.TypeAAAA); got != 0 {
+			t.Fatalf("the marked cn upstream received %d AAAA queries, want 0", got)
+		}
+		if got := foreign.count(dns.TypeAAAA); got != 0 {
+			t.Fatalf("foreign upstream received %d AAAA queries on cn route, want 0", got)
+		}
 	})
-	cn.rcodes = map[uint16]int{dns.TypeAAAA: dns.RcodeRefused}
-	foreign := newScriptedUpstream(t, map[uint16][]string{
-		dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
+
+	t.Run("foreign marked", func(t *testing.T) {
+		cn := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeA:    {"test.com. 60 IN A 8.8.8.8"},
+			dns.TypeAAAA: {"test.com. 60 IN AAAA 2400:cb00::1"},
+		})
+		foreignScript := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeA:    {"test.com. 60 IN A 9.9.9.9"},
+			dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
+		})
+		foreignBase, _ := fakeGroupHandler(t, foreignScript.handle)
+		resp := testServer(t, cn.group(t), withDrop(t, foreignBase)).Handle(request(dns.TypeAAAA))
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
+			t.Fatalf("response = %v, want synthesized NODATA", resp)
+		}
+		if len(resp.Ns) != 1 || resp.Ns[0].Header().Rrtype != dns.TypeSOA || resp.Ns[0].Header().Name != "test.com." {
+			t.Fatalf("authority = %v, want synthesized SOA for test.com.", resp.Ns)
+		}
+		if got := cn.count(dns.TypeAAAA); got != 0 {
+			t.Fatalf("cn upstream received %d AAAA queries on foreign route, want 0", got)
+		}
+		if got := foreignScript.count(dns.TypeAAAA); got != 0 {
+			t.Fatalf("the marked foreign upstream received %d AAAA queries, want 0", got)
+		}
 	})
-	if got := aaaaAnswer(t, testServer(t, cn.group(t), foreign.group(t)).Handle(request(dns.TypeAAAA))); got != "2606:4700::1" {
-		t.Fatalf("AAAA = %s, want the foreign fallback", got)
-	}
+}
+
+// Refusal from the IPv4-chosen group must return SERVFAIL without falling back
+// to or querying the other group.
+func TestAAAADoesNotFallBackWhenTheRouteGroupRefuses(t *testing.T) {
+	t.Run("cn refuses", func(t *testing.T) {
+		cn := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
+		})
+		cn.rcodes = map[uint16]int{dns.TypeAAAA: dns.RcodeRefused}
+		foreign := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
+		})
+		resp := testServer(t, cn.group(t), foreign.group(t)).Handle(request(dns.TypeAAAA))
+		if resp.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("rcode = %s, want SERVFAIL", dns.RcodeToString[resp.Rcode])
+		}
+		if got := foreign.count(dns.TypeAAAA); got != 0 {
+			t.Fatalf("foreign upstream received %d AAAA queries on cn route, want 0", got)
+		}
+	})
+
+	t.Run("foreign refuses", func(t *testing.T) {
+		cn := newScriptedUpstream(t, map[uint16][]string{
+			dns.TypeA:    {"test.com. 60 IN A 8.8.8.8"},
+			dns.TypeAAAA: {"test.com. 60 IN AAAA 2400:cb00::1"},
+		})
+		foreign := newScriptedUpstream(t, nil)
+		foreign.rcodes = map[uint16]int{dns.TypeAAAA: dns.RcodeRefused}
+		resp := testServer(t, cn.group(t), foreign.group(t)).Handle(request(dns.TypeAAAA))
+		if resp.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("rcode = %s, want SERVFAIL", dns.RcodeToString[resp.Rcode])
+		}
+		if got := cn.count(dns.TypeAAAA); got != 0 {
+			t.Fatalf("cn upstream received %d AAAA queries on foreign route, want 0", got)
+		}
+	})
 }
 
 // NXDOMAIN is a statement about the name, not a missing address family. A
@@ -303,17 +399,17 @@ func TestAAAANXDOMAINFromTheRouteGroupIsAuthoritative(t *testing.T) {
 	if len(resp.Answer) != 0 {
 		t.Fatalf("answer = %v, want none", resp.Answer)
 	}
+	if got := foreign.count(dns.TypeAAAA); got != 0 {
+		t.Fatalf("foreign upstream received %d AAAA queries on cn route, want 0", got)
+	}
 }
 
-// The route group is authoritative when it does answer, even if the fallback
-// replied first.
+// The route group is authoritative and is the only group queried.
 func TestAAAAPrefersTheRouteGroupOverAFasterFallback(t *testing.T) {
 	cn := newScriptedUpstream(t, map[uint16][]string{
 		dns.TypeA:    {"test.com. 60 IN A 1.1.1.1"},
 		dns.TypeAAAA: {"test.com. 60 IN AAAA 2400:cb00::1"},
 	})
-	// The A probe (and therefore the route) is fast; only the cn AAAA answer
-	// is slow. The route group must still win when both replies are in.
 	cn.delays = map[uint16]time.Duration{dns.TypeAAAA: 80 * time.Millisecond}
 	foreign := newScriptedUpstream(t, map[uint16][]string{
 		dns.TypeAAAA: {"test.com. 60 IN AAAA 2606:4700::1"},
@@ -321,6 +417,9 @@ func TestAAAAPrefersTheRouteGroupOverAFasterFallback(t *testing.T) {
 	resp := testServer(t, cn.group(t), foreign.group(t)).Handle(request(dns.TypeAAAA))
 	if got := aaaaAnswer(t, resp); got != "2400:cb00::1" {
 		t.Fatalf("AAAA = %s, want the cn answer despite the slower reply", got)
+	}
+	if got := foreign.count(dns.TypeAAAA); got != 0 {
+		t.Fatalf("foreign upstream received %d AAAA queries on cn route, want 0", got)
 	}
 }
 
@@ -350,10 +449,9 @@ func silentGroup(t *testing.T, ignore func(*dns.Msg) bool, respond func(*dns.Msg
 	return upstream.NewGroup([]string{listener.Addr().String()}, time.Second)
 }
 
-// A hung route group must not starve the fallback of the one timeout budget:
-// both queries start together, so the fallback answer is already waiting when
-// the primary is cancelled.
-func TestAAAAFallbackSurvivesAHungRouteGroup(t *testing.T) {
+// A hung route group must return SERVFAIL without falling back or leaking an
+// AAAA query to the unchosen group.
+func TestAAAAHungRouteGroupYieldsSERVFAILWithoutLeaking(t *testing.T) {
 	cnScript := newScriptedUpstream(t, map[uint16][]string{
 		dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
 	})
@@ -368,13 +466,12 @@ func TestAAAAFallbackSurvivesAHungRouteGroup(t *testing.T) {
 		cn, foreign.group(t), func() *chnroute.Set { return chinaSet(t) },
 		cache.New(8, time.Minute), nftset.NewWriter(nil, nil))
 
-	started := time.Now()
 	resp := s.Handle(request(dns.TypeAAAA))
-	if got := aaaaAnswer(t, resp); got != "2606:4700::1" {
-		t.Fatalf("AAAA = %s, want the foreign fallback", got)
+	if resp.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("rcode = %s, want SERVFAIL without falling back", dns.RcodeToString[resp.Rcode])
 	}
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("fallback took %v; the cancelled primary starved it", elapsed)
+	if got := foreign.count(dns.TypeAAAA); got != 0 {
+		t.Fatalf("foreign upstream received %d AAAA queries on cn route, want 0", got)
 	}
 }
 
@@ -395,9 +492,8 @@ func waitForRouteFlights(t *testing.T, s *Server, want int) {
 	}
 }
 
-// Both IPv6 answers are in hand; a hung A probe must not add the whole
-// upstream timeout to the query. The undecided default (foreign) settles it,
-// and the probe keeps running to warm the route cache.
+// A hung A probe is bounded by half of UpstreamTimeout so it cannot starve the
+// undecided default (foreign) IPv6 query, and cn receives zero AAAA queries.
 func TestFastIPv6AnswersDoNotWaitForAHungRouteProbe(t *testing.T) {
 	cnScript := newScriptedUpstream(t, map[uint16][]string{
 		dns.TypeAAAA: {"test.com. 60 IN AAAA 2400:cb00::1"},
@@ -417,8 +513,11 @@ func TestFastIPv6AnswersDoNotWaitForAHungRouteProbe(t *testing.T) {
 	if got := aaaaAnswer(t, resp); got != "2606:4700::1" {
 		t.Fatalf("AAAA = %s, want the undecided default (foreign)", got)
 	}
-	if elapsed := time.Since(started); elapsed > 150*time.Millisecond {
-		t.Fatalf("query waited %v for a hung A probe; both AAAA answers were already in hand", elapsed)
+	if elapsed := time.Since(started); elapsed >= 350*time.Millisecond {
+		t.Fatalf("query took %v; the hung A probe starved the foreign AAAA budget", elapsed)
+	}
+	if got := cnScript.count(dns.TypeAAAA); got != 0 {
+		t.Fatalf("cn upstream received %d AAAA queries on foreign route, want 0", got)
 	}
 }
 
@@ -492,39 +591,37 @@ func TestHTTPSRoutesLikeTheIPv4Answer(t *testing.T) {
 			if got != "2400:cb00::1" {
 				t.Fatalf("ipv6hint = %q, want the cn address", got)
 			}
+			if got := foreign.count(qtype); got != 0 {
+				t.Fatalf("foreign upstream received %d %s queries on cn route, want 0", got, kind)
+			}
 		})
 	}
 }
 
-// HTTPS NODATA behaves like AAAA NODATA: the route group has no record of the
-// requested type, so the fallback is used.
-func TestHTTPSFallsBackWhenTheRouteGroupHasNoHTTPS(t *testing.T) {
-	cn := newScriptedUpstream(t, map[uint16][]string{
-		dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
-		// HTTPS: empty NOERROR.
-	})
-	foreign := newScriptedUpstream(t, map[uint16][]string{
-		dns.TypeA: {"test.com. 60 IN A 8.8.8.8"},
-		dns.TypeHTTPS: {
-			"test.com. 60 IN HTTPS 1 . ipv4hint=8.8.8.8 ipv6hint=2606:4700::1",
-		},
-	})
-	resp := testServer(t, cn.group(t), foreign.group(t)).Handle(request(dns.TypeHTTPS))
-	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
-		t.Fatalf("response = %v, want the foreign HTTPS record", resp)
-	}
-	https, ok := resp.Answer[0].(*dns.HTTPS)
-	if !ok {
-		t.Fatalf("answer = %T, want *dns.HTTPS", resp.Answer[0])
-	}
-	got := ""
-	for _, value := range https.Value {
-		if hint, ok := value.(*dns.SVCBIPv6Hint); ok && len(hint.Hint) > 0 {
-			got = hint.Hint[0].String()
-		}
-	}
-	if got != "2606:4700::1" {
-		t.Fatalf("ipv6hint = %q, want the foreign fallback", got)
+// HTTPS and SVCB NODATA behave like AAAA NODATA: keep the route group's NODATA
+// without falling back or leaking the query to the unchosen group.
+func TestHTTPSDoesNotFallBackWhenTheRouteGroupHasNoHTTPS(t *testing.T) {
+	for _, qtype := range []uint16{dns.TypeHTTPS, dns.TypeSVCB} {
+		t.Run(dns.TypeToString[qtype], func(t *testing.T) {
+			kind := dns.TypeToString[qtype]
+			cn := newScriptedUpstream(t, map[uint16][]string{
+				dns.TypeA: {"test.com. 60 IN A 1.1.1.1"},
+				// HTTPS/SVCB: empty NOERROR.
+			})
+			foreign := newScriptedUpstream(t, map[uint16][]string{
+				dns.TypeA: {"test.com. 60 IN A 8.8.8.8"},
+				qtype: {
+					"test.com. 60 IN " + kind + " 1 . ipv4hint=8.8.8.8 ipv6hint=2606:4700::1",
+				},
+			})
+			resp := testServer(t, cn.group(t), foreign.group(t)).Handle(request(qtype))
+			if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 0 {
+				t.Fatalf("response = %v, want cn NODATA without falling back", resp)
+			}
+			if got := foreign.count(qtype); got != 0 {
+				t.Fatalf("foreign upstream received %d %s queries on cn route, want 0", got, kind)
+			}
+		})
 	}
 }
 
