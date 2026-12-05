@@ -6452,6 +6452,119 @@ func TestNftWriteReleaseIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestNftWriteClaimExpiresWithoutWaitingForSweep(t *testing.T) {
+	s := &Server{}
+	one := []net.IP{net.ParseIP("1.1.1.1")}
+	key, _, ok := s.nftWriteClaim(one, nil)
+	if !ok {
+		t.Fatal("initial claim must succeed")
+	}
+	// Backdate the entry past nftDedupInterval while keeping nftSwept recent so
+	// the periodic map sweep will not run. Lookup must still expire it.
+	s.nftMu.Lock()
+	s.nftSwept = time.Now()
+	s.nftSeen[key] = nftSeenEntry{
+		claimedAt: time.Now().Add(-nftDedupInterval - time.Second),
+		expiresAt: time.Now().Add(-time.Second),
+	}
+	s.nftMu.Unlock()
+
+	if _, _, ok := s.nftWriteClaim(one, nil); !ok {
+		t.Fatal("expired claim was suppressed until the next map sweep")
+	}
+	if _, _, ok := s.nftWriteClaim(one, nil); ok {
+		t.Fatal("fresh claim immediately re-triggered a write")
+	}
+}
+
+func TestClampDedupWindow(t *testing.T) {
+	if got := clampDedupWindow(0); got != nftDedupInterval {
+		t.Fatalf("clampDedupWindow(0) = %v, want %v", got, nftDedupInterval)
+	}
+	if got := clampDedupWindow(4 * time.Hour); got != nftDedupInterval {
+		t.Fatalf("clampDedupWindow(4h) = %v, want %v", got, nftDedupInterval)
+	}
+	if got := clampDedupWindow(20 * time.Second); got != 10*time.Second {
+		t.Fatalf("clampDedupWindow(20s) = %v, want 10s", got)
+	}
+	if got := clampDedupWindow(2 * time.Second); got != minNftDedupInterval {
+		t.Fatalf("clampDedupWindow(2s) = %v, want %v", got, minNftDedupInterval)
+	}
+	if got := clampDedupWindow(100 * time.Millisecond); got != minNftDedupInterval {
+		t.Fatalf("clampDedupWindow(100ms) = %v, want %v", got, minNftDedupInterval)
+	}
+	if got := clampDedupWindow(time.Nanosecond); got != minNftDedupInterval {
+		t.Fatalf("clampDedupWindow(1ns) = %v, want %v", got, minNftDedupInterval)
+	}
+}
+
+func TestNftWriteClaimSweepAndCapacity(t *testing.T) {
+	t.Run("sweep respects per-entry expiresAt", func(t *testing.T) {
+		s := &Server{}
+		now := time.Now()
+		expiredKey := [32]byte{1}
+		activeForeignKey := [32]byte{2}
+		s.nftSeen = map[[32]byte]nftSeenEntry{
+			expiredKey:       {claimedAt: now.Add(-5 * time.Second), expiresAt: now.Add(-time.Second)},
+			activeForeignKey: {claimedAt: now.Add(-10 * time.Second), expiresAt: now.Add(50 * time.Second)},
+		}
+		// Force sweep on next claim.
+		s.nftSwept = now.Add(-nftDedupInterval - time.Second)
+		if _, _, ok := s.nftWriteClaim([]net.IP{net.ParseIP("9.9.9.9")}, nil); !ok {
+			t.Fatal("claim after sweep failed")
+		}
+		s.nftMu.Lock()
+		_, hasExpired := s.nftSeen[expiredKey]
+		_, hasForeign := s.nftSeen[activeForeignKey]
+		s.nftMu.Unlock()
+		if hasExpired {
+			t.Fatal("expired entry survived sweep")
+		}
+		if !hasForeign {
+			t.Fatal("active entry with future expiresAt was wrongly evicted")
+		}
+	})
+
+	t.Run("updating expired existing key at max capacity does not clear active claims", func(t *testing.T) {
+		s := &Server{}
+		one := []net.IP{net.ParseIP("1.1.1.1")}
+		key, _, ok := s.nftWriteClaim(one, nil)
+		if !ok {
+			t.Fatal("initial claim failed")
+		}
+		now := time.Now()
+		activeSibling := [32]byte{0xff, 0xee}
+		s.nftMu.Lock()
+		s.nftSwept = now
+		s.nftSeen[key] = nftSeenEntry{
+			claimedAt: now.Add(-nftDedupInterval - time.Second),
+			expiresAt: now.Add(-time.Second),
+		}
+		s.nftSeen[activeSibling] = nftSeenEntry{
+			claimedAt: now,
+			expiresAt: now.Add(time.Minute),
+		}
+		for i := 0; len(s.nftSeen) < nftDedupMaxEntries; i++ {
+			var k [32]byte
+			k[0] = byte(i)
+			k[1] = byte(i >> 8)
+			k[2] = 0x5a
+			s.nftSeen[k] = nftSeenEntry{claimedAt: now, expiresAt: now.Add(time.Minute)}
+		}
+		s.nftMu.Unlock()
+
+		if _, _, ok := s.nftWriteClaim(one, nil); !ok {
+			t.Fatal("expired existing key was not reclaimable")
+		}
+		s.nftMu.Lock()
+		_, siblingKept := s.nftSeen[activeSibling]
+		s.nftMu.Unlock()
+		if !siblingKept {
+			t.Fatal("reclaiming an already-present expired key cleared active entries")
+		}
+	})
+}
+
 // Under sustained load with one dead peer, the resolver must not retain
 // resources per query.
 //

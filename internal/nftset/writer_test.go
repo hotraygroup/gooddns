@@ -2,9 +2,11 @@ package nftset
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"gooddns/internal/config"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -15,6 +17,8 @@ import (
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/mdlayher/netlink"
+	"golang.org/x/sys/unix"
 )
 
 func cfg(side string) *config.NftSet {
@@ -545,8 +549,44 @@ func TestWriteSetIntervalBinarySplitAndBudget(t *testing.T) {
 	})
 }
 
-func TestWriteSetIntervalTimeoutUsesAtomicReplace(t *testing.T) {
-	t.Run("timed element succeeds via atomic replace", func(t *testing.T) {
+func TestWriterMinTimeout(t *testing.T) {
+	if got := (*Writer)(nil).MinTimeout(true, true); got != 0 {
+		t.Fatalf("nil MinTimeout = %v, want 0", got)
+	}
+	w := &Writer{
+		cn: &target{
+			resolved: &nftables.Set{Name: "cn", Timeout: 20 * time.Second},
+		},
+		foreign: &target{
+			resolved: &nftables.Set{Name: "foreign", Timeout: 4 * time.Hour},
+		},
+	}
+	if got := w.MinTimeout(true, false); got != 20*time.Second {
+		t.Fatalf("MinTimeout(cn) = %v, want 20s", got)
+	}
+	if got := w.MinTimeout(false, true); got != 4*time.Hour {
+		t.Fatalf("MinTimeout(foreign) = %v, want 4h", got)
+	}
+	if got := w.MinTimeout(true, true); got != 20*time.Second {
+		t.Fatalf("MinTimeout(both) = %v, want 20s", got)
+	}
+	if got := w.MinTimeout(false, false); got != 0 {
+		t.Fatalf("MinTimeout(neither) = %v, want 0", got)
+	}
+	untimed := &Writer{cn: &target{resolved: &nftables.Set{Name: "plain"}}}
+	if got := untimed.MinTimeout(true, true); got != 0 {
+		t.Fatalf("untimed MinTimeout = %v, want 0", got)
+	}
+}
+
+func TestWriteSetPlainTimeoutRefreshAndPreserve(t *testing.T) {
+	addrKey := func(s string) [4]byte {
+		var k [4]byte
+		copy(k[:], net.ParseIP(s).To4())
+		return k
+	}
+
+	t.Run("normal existing timed element refreshes via atomic replace", func(t *testing.T) {
 		var ops []string
 		lookups := 0
 		tg := &target{
@@ -554,73 +594,741 @@ func TestWriteSetIntervalTimeoutUsesAtomicReplace(t *testing.T) {
 			set:   "netbird",
 			lookup: func(*target) (*nftables.Set, error) {
 				lookups++
-				return &nftables.Set{Name: "netbird", Interval: true, HasTimeout: true}, nil
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, addrs [][4]byte) (map[[4]byte]elemInfo, error) {
+				return map[[4]byte]elemInfo{
+					addrKey("1.2.3.4"): {key: addrs[0][:], expires: 3 * time.Hour, hasExpiration: true},
+				}, nil
+			},
+			replace: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				ops = append(ops, fmt.Sprintf("replace:%s", net.IP(elems[0].Key)))
+				return nil
 			},
 			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
 				ops = append(ops, fmt.Sprintf("add:%d", len(elems)))
-				return fmt.Errorf("flush: %w", syscall.EEXIST)
+				return nil
+			},
+		}
+		if err := writeSet(tg, ips("1.2.3.4")); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if lookups != 1 || strings.Join(ops, ",") != "replace:1.2.3.4" {
+			t.Fatalf("lookups=%d ops=%v, want 1 and [replace:1.2.3.4]", lookups, ops)
+		}
+	})
+
+	t.Run("custom 3650d, shorter 10m, permanent, and full elements are preserved", func(t *testing.T) {
+		var ops []string
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return map[[4]byte]elemInfo{
+					addrKey("8.8.8.8"): {
+						key:           net.IPv4(8, 8, 8, 8).To4(),
+						timeout:       3650 * 24 * time.Hour,
+						expires:       3649 * 24 * time.Hour,
+						hasTimeout:    true,
+						hasExpiration: true,
+					},
+					addrKey("1.1.1.1"): {
+						key:           net.IPv4(1, 1, 1, 1).To4(),
+						timeout:       3650 * 24 * time.Hour,
+						expires:       2 * time.Hour, // even below set timeout, custom Timeout wins
+						hasTimeout:    true,
+						hasExpiration: true,
+					},
+					addrKey("1.2.3.5"): {
+						key:           net.IPv4(1, 2, 3, 5).To4(),
+						timeout:       10 * time.Minute,
+						expires:       5 * time.Minute, // shorter custom per-element timeout
+						hasTimeout:    true,
+						hasExpiration: true,
+					},
+					addrKey("9.9.9.9"): {
+						key: net.IPv4(9, 9, 9, 9).To4(), // !hasExpiration && !hasTimeout -> permanent
+					},
+					addrKey("4.4.4.4"): {
+						key:           net.IPv4(4, 4, 4, 4).To4(),
+						expires:       4 * time.Hour, // >= full set timeout already
+						hasExpiration: true,
+					},
+				}, nil
 			},
 			replace: func(_ *nftables.Set, elems []nftables.SetElement) error {
 				ops = append(ops, fmt.Sprintf("replace:%d", len(elems)))
+				return nil
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				ops = append(ops, fmt.Sprintf("add:%d", len(elems)))
+				return nil
+			},
+		}
+		if err := writeSet(tg, ips("8.8.8.8", "1.1.1.1", "1.2.3.5", "9.9.9.9", "4.4.4.4")); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if len(ops) != 0 {
+			t.Fatalf("ops = %v, want zero writes for preserved elements", ops)
+		}
+	})
+
+	t.Run("default-timeout element at 0ms remaining is refreshed rather than treated as permanent", func(t *testing.T) {
+		var ops []string
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return map[[4]byte]elemInfo{
+					addrKey("1.2.3.4"): {
+						key:           net.IPv4(1, 2, 3, 4).To4(),
+						expires:       0,
+						hasExpiration: true,
+					},
+				}, nil
+			},
+			replace: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				ops = append(ops, fmt.Sprintf("replace:%s", net.IP(elems[0].Key)))
+				return nil
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				ops = append(ops, fmt.Sprintf("add:%d", len(elems)))
+				return nil
+			},
+		}
+		if err := writeSet(tg, ips("1.2.3.4")); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if strings.Join(ops, ",") != "replace:1.2.3.4" {
+			t.Fatalf("ops = %v, want [replace:1.2.3.4]", ops)
+		}
+	})
+
+	t.Run("decodeElemAttrs saturates huge custom timeouts past 292y", func(t *testing.T) {
+		overMaxMS := maxDurationMillis + 1
+		var msBuf [8]byte
+		binary.BigEndian.PutUint64(msBuf[:], overMaxMS)
+		keyVal, err := netlink.MarshalAttributes([]netlink.Attribute{
+			{Type: unix.NFTA_DATA_VALUE, Data: net.IPv4(4, 4, 4, 4).To4()},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := netlink.MarshalAttributes([]netlink.Attribute{
+			{Type: unix.NFTA_SET_ELEM_KEY | unix.NLA_F_NESTED, Data: keyVal},
+			{Type: unix.NFTA_SET_ELEM_TIMEOUT, Data: msBuf[:]},
+			{Type: unix.NFTA_SET_ELEM_EXPIRATION, Data: msBuf[:]},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		elem, err := decodeElemAttrs(raw)
+		if err != nil {
+			t.Fatalf("decodeElemAttrs: %v", err)
+		}
+		if !elem.hasTimeout || elem.timeout != time.Duration(math.MaxInt64) {
+			t.Fatalf("timeout = (%v, has=%v), want (MaxInt64, true)", elem.timeout, elem.hasTimeout)
+		}
+		if !elem.hasExpiration || elem.expires != time.Duration(math.MaxInt64) {
+			t.Fatalf("expires = (%v, has=%v), want (MaxInt64, true)", elem.expires, elem.hasExpiration)
+		}
+		set := &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}
+		if !shouldPreserveTimedElem(set, elem, addrKey("4.4.4.4")) {
+			t.Fatal("saturated custom timeout was not preserved")
+		}
+	})
+
+	t.Run("mixed custom-timeout, normal timed, and brand-new IPs", func(t *testing.T) {
+		var replaced, added []string
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return map[[4]byte]elemInfo{
+					addrKey("8.8.8.8"): {
+						key:           net.IPv4(8, 8, 8, 8).To4(),
+						timeout:       3650 * 24 * time.Hour,
+						expires:       3649 * 24 * time.Hour,
+						hasTimeout:    true,
+						hasExpiration: true,
+					},
+					addrKey("1.2.3.4"): {
+						key:           net.IPv4(1, 2, 3, 4).To4(),
+						expires:       3 * time.Hour,
+						hasExpiration: true,
+					},
+				}, nil
+			},
+			replace: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				for _, e := range elems {
+					replaced = append(replaced, net.IP(e.Key).String())
+				}
+				return nil
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				for _, e := range elems {
+					added = append(added, net.IP(e.Key).String())
+				}
+				return nil
+			},
+		}
+		if err := writeSet(tg, ips("8.8.8.8", "1.2.3.4", "9.9.9.9")); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if strings.Join(replaced, ",") != "1.2.3.4" {
+			t.Fatalf("replaced = %v, want [1.2.3.4]", replaced)
+		}
+		if strings.Join(added, ",") != "9.9.9.9" {
+			t.Fatalf("added = %v, want [9.9.9.9]", added)
+		}
+	})
+
+	t.Run("expired between get and replace falls back to add without duplicate replace", func(t *testing.T) {
+		var ops []string
+		lookups := 0
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				lookups++
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return map[[4]byte]elemInfo{
+					addrKey("1.2.3.4"): {key: net.IPv4(1, 2, 3, 4).To4(), expires: time.Millisecond, hasExpiration: true},
+				}, nil
+			},
+			replace: func(_ *nftables.Set, _ []nftables.SetElement) error {
+				ops = append(ops, "replace:ENOENT")
+				return fmt.Errorf("delete: %w", syscall.ENOENT)
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				ops = append(ops, fmt.Sprintf("add:%s", net.IP(elems[0].Key)))
+				return nil
+			},
+		}
+		if err := writeSet(tg, ips("1.2.3.4")); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if lookups != 1 || strings.Join(ops, ",") != "replace:ENOENT,add:1.2.3.4" {
+			t.Fatalf("lookups=%d ops=%v, want 1 and [replace:ENOENT add:1.2.3.4]", lookups, ops)
+		}
+	})
+
+	t.Run("multi-element refresh failure binary splits and honors fallback budget", func(t *testing.T) {
+		var input []net.IP
+		existing := make(map[[4]byte]elemInfo, 16)
+		for i := 0; i < 16; i++ {
+			ip := net.IPv4(10, 0, 0, byte(i+1))
+			input = append(input, ip)
+			existing[addrKey(ip.String())] = elemInfo{
+				key:           ip.To4(),
+				expires:       time.Hour,
+				hasExpiration: true,
+			}
+		}
+		expiredIP := net.IPv4(10, 0, 0, 9).To4()
+		refreshed := make(map[string]bool)
+		var added []string
+		opsCount := 0
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return existing, nil
+			},
+			replace: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				opsCount++
+				for _, e := range elems {
+					if bytes.Equal(e.Key, expiredIP) {
+						return fmt.Errorf("delete: %w", syscall.ENOENT)
+					}
+				}
+				for _, e := range elems {
+					refreshed[net.IP(e.Key).String()] = true
+				}
+				return nil
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				opsCount++
+				for _, e := range elems {
+					added = append(added, net.IP(e.Key).String())
+				}
+				return nil
+			},
+		}
+		if err := writeSet(tg, input); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if len(refreshed) != 15 {
+			t.Fatalf("refreshed %d IPs, want 15", len(refreshed))
+		}
+		if strings.Join(added, ",") != "10.0.0.9" {
+			t.Fatalf("added = %v, want [10.0.0.9]", added)
+		}
+		if opsCount >= 16 {
+			t.Fatalf("opsCount = %d, want < 16 with binary splitting", opsCount)
+		}
+
+		// 64 all-expired IPs must stay bounded by maxIntervalFallbackOps.
+		all64 := make([]net.IP, 64)
+		allExisting := make(map[[4]byte]elemInfo, 64)
+		for i := range all64 {
+			ip := net.IPv4(10, 1, 0, byte(i+1))
+			all64[i] = ip
+			allExisting[addrKey(ip.String())] = elemInfo{key: ip.To4(), expires: time.Minute, hasExpiration: true}
+		}
+		totalOps := 0
+		tgBudget := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return allExisting, nil
+			},
+			replace: func(_ *nftables.Set, _ []nftables.SetElement) error {
+				totalOps++
+				return fmt.Errorf("delete: %w", syscall.ENOENT)
+			},
+			add: func(_ *nftables.Set, _ []nftables.SetElement) error {
+				totalOps++
+				return nil
+			},
+		}
+		if err := writeSet(tgBudget, all64); err != nil {
+			t.Fatalf("writeSet 64 all-expired: %v", err)
+		}
+		if totalOps > 1+maxIntervalFallbackOps {
+			t.Fatalf("totalOps = %d exceeds cap %d", totalOps, 1+maxIntervalFallbackOps)
+		}
+	})
+
+	t.Run("set metadata refreshes after setMetadataRefreshTTL", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		lookups := 0
+		timeouts := []time.Duration{0, 4 * time.Hour, 10 * time.Second}
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			now:   func() time.Time { return now },
+			lookup: func(*target) (*nftables.Set, error) {
+				idx := min(lookups, len(timeouts)-1)
+				lookups++
+				return &nftables.Set{
+					Name:       "netbird",
+					HasTimeout: timeouts[idx] > 0,
+					Timeout:    timeouts[idx],
+				}, nil
+			},
+		}
+		set1, err := tg.setID()
+		if err != nil || set1.Timeout != 0 {
+			t.Fatalf("initial setID = (%+v, %v), want Timeout=0", set1, err)
+		}
+		now = now.Add(4 * time.Minute)
+		setCached, err := tg.setID()
+		if err != nil || lookups != 1 || setCached.Timeout != 0 {
+			t.Fatalf("before TTL: lookups=%d timeout=%v err=%v", lookups, setCached.Timeout, err)
+		}
+		now = now.Add(setMetadataRefreshTTL)
+		set2, err := tg.setID()
+		if err != nil || lookups != 2 || set2.Timeout != 4*time.Hour {
+			t.Fatalf("after 1st TTL: lookups=%d timeout=%v err=%v", lookups, set2.Timeout, err)
+		}
+		now = now.Add(setMetadataRefreshTTL)
+		set3, err := tg.setID()
+		if err != nil || lookups != 3 || set3.Timeout != 10*time.Second {
+			t.Fatalf("after 2nd TTL: lookups=%d timeout=%v err=%v", lookups, set3.Timeout, err)
+		}
+	})
+
+	t.Run("> 64 IPs on plain timed set with EEXIST tail preserves custom entry and adds new IPs", func(t *testing.T) {
+		var replaceCalls int
+		added := make(map[string]bool)
+		input := make([]net.IP, 0, 66)
+		for i := 1; i <= 65; i++ {
+			input = append(input, net.IPv4(198, 51, 101, byte(i)))
+		}
+		input = append(input, net.IPv4(8, 8, 8, 8))
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return nil, nil
+			},
+			replace: func(_ *nftables.Set, _ []nftables.SetElement) error {
+				replaceCalls++
+				return nil
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				for _, e := range elems {
+					if bytes.Equal(e.Key, net.IPv4(8, 8, 8, 8).To4()) {
+						return fmt.Errorf("add elements excl receive: %w", syscall.EEXIST)
+					}
+				}
+				for _, e := range elems {
+					added[net.IP(e.Key).String()] = true
+				}
+				return nil
+			},
+		}
+		if err := writeSet(tg, input); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if replaceCalls != 0 {
+			t.Fatalf("replaceCalls = %d, want 0 for uninspected tail > 64", replaceCalls)
+		}
+		if len(added) != 65 {
+			t.Fatalf("added %d fresh IPs, want 65", len(added))
+		}
+	})
+
+	t.Run("vanished set fails add with ENOENT and forgets cached set", func(t *testing.T) {
+		lookups := 0
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				lookups++
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return nil, nil
+			},
+			add: func(_ *nftables.Set, _ []nftables.SetElement) error {
+				return fmt.Errorf("flush: %w", syscall.ENOENT)
+			},
+		}
+		if err := writeSet(tg, ips("1.2.3.4")); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("first err = %v, want ENOENT", err)
+		}
+		if err := writeSet(tg, ips("1.2.3.4")); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("second err = %v, want ENOENT", err)
+		}
+		if lookups != 2 {
+			t.Fatalf("lookups = %d, want 2", lookups)
+		}
+	})
+
+	t.Run("EOPNOTSUPP from get degrades to untimed add", func(t *testing.T) {
+		var ops []string
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "netbird", HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return nil, syscall.EOPNOTSUPP
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				ops = append(ops, fmt.Sprintf("add:%s", net.IP(elems[0].Key)))
+				return nil
+			},
+		}
+		if err := writeSet(tg, ips("1.2.3.4")); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if strings.Join(ops, ",") != "add:1.2.3.4" {
+			t.Fatalf("ops = %v, want [add:1.2.3.4]", ops)
+		}
+	})
+}
+
+func TestWriteSetIntervalTimeoutUsesAtomicReplace(t *testing.T) {
+	addrKey := func(s string) [4]byte {
+		var k [4]byte
+		copy(k[:], net.ParseIP(s).To4())
+		return k
+	}
+
+	t.Run("exact /32 timed element refreshes via atomic replace without KeyEnd", func(t *testing.T) {
+		var ops []string
+		lookups := 0
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				lookups++
+				return &nftables.Set{Name: "netbird", Interval: true, HasTimeout: true, Timeout: time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return map[[4]byte]elemInfo{
+					addrKey("23.200.229.191"): {
+						key:           net.IPv4(23, 200, 229, 191).To4(),
+						expires:       30 * time.Minute,
+						hasExpiration: true,
+					},
+				}, nil
+			},
+			replace: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				ops = append(ops, fmt.Sprintf("replace:%d", len(elems)))
+				return nil
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				ops = append(ops, fmt.Sprintf("add:%d", len(elems)))
 				return nil
 			},
 		}
 		if err := writeSet(tg, ips("23.200.229.191")); err != nil {
 			t.Fatalf("writeSet: %v", err)
 		}
-		if lookups != 1 {
-			t.Fatalf("lookups = %d, want 1", lookups)
-		}
-		wantOps := []string{"add:2", "replace:2"}
-		if strings.Join(ops, ",") != strings.Join(wantOps, ",") {
-			t.Fatalf("ops = %v, want %v", ops, wantOps)
+		if lookups != 1 || strings.Join(ops, ",") != "replace:2" {
+			t.Fatalf("lookups=%d ops=%v, want 1 and [replace:2]", lookups, ops)
 		}
 	})
 
-	t.Run("wider CIDR returns joined ENOENT and EEXIST cleanly", func(t *testing.T) {
+	t.Run("custom timeout, wider CIDR start+interior IPs, and auto-merge range are preserved", func(t *testing.T) {
 		var ops []string
-		lookups := 0
 		tg := &target{
 			table: "bypass",
 			set:   "netbird",
 			lookup: func(*target) (*nftables.Set, error) {
-				lookups++
-				return &nftables.Set{Name: "netbird", Interval: true, HasTimeout: true}, nil
+				return &nftables.Set{Name: "netbird", Interval: true, HasTimeout: true, Timeout: time.Hour}, nil
 			},
-			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
-				ops = append(ops, fmt.Sprintf("add:%d", len(elems)))
-				return fmt.Errorf("flush: %w", syscall.EEXIST)
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return map[[4]byte]elemInfo{
+					addrKey("8.8.8.8"): {
+						key:           net.IPv4(8, 8, 8, 8).To4(),
+						timeout:       3650 * 24 * time.Hour,
+						expires:       3649 * 24 * time.Hour,
+						hasTimeout:    true,
+						hasExpiration: true,
+					},
+					addrKey("100.64.0.0"): {
+						key:           net.IPv4(100, 64, 0, 0).To4(),
+						expires:       30 * time.Minute,
+						hasExpiration: true,
+						widerInterval: true, // start IP of 100.64.0.0/10 detected via addr+1
+					},
+					addrKey("100.64.1.5"): {
+						key:           net.IPv4(100, 64, 0, 0).To4(),
+						expires:       30 * time.Minute,
+						hasExpiration: true,
+					},
+					addrKey("23.61.214.42"): {
+						key:           net.IPv4(23, 61, 214, 42).To4(),
+						expires:       30 * time.Minute,
+						hasExpiration: true,
+						widerInterval: true, // start IP of merged /31
+					},
+				}, nil
 			},
 			replace: func(_ *nftables.Set, elems []nftables.SetElement) error {
 				ops = append(ops, fmt.Sprintf("replace:%d", len(elems)))
-				return fmt.Errorf("flush: %w", errors.Join(syscall.ENOENT, syscall.EEXIST))
+				return nil
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				ops = append(ops, fmt.Sprintf("add:%d", len(elems)))
+				return nil
 			},
 		}
-		if err := writeSet(tg, ips("100.64.1.5")); err != nil {
+		if err := writeSet(tg, ips("8.8.8.8", "100.64.0.0", "100.64.1.5", "23.61.214.42")); err != nil {
 			t.Fatalf("writeSet: %v", err)
 		}
-		if lookups != 1 {
-			t.Fatalf("lookups = %d, want 1", lookups)
-		}
-		wantOps := []string{"add:2", "replace:2"}
-		if strings.Join(ops, ",") != strings.Join(wantOps, ",") {
-			t.Fatalf("ops = %v, want %v", ops, wantOps)
+		if len(ops) != 0 {
+			t.Fatalf("ops = %v, want zero writes for preserved interval elements", ops)
 		}
 	})
 
-	t.Run("vanished set returns ENOENT only and forgets cached set", func(t *testing.T) {
-		lookups := 0
+	t.Run("shouldPreserveTimedElem treats KeyEnd as inclusive upper bound", func(t *testing.T) {
+		set := &nftables.Set{Name: "iv", Interval: true, HasTimeout: true, Timeout: time.Hour}
+		exact := elemInfo{
+			key:           net.IPv4(23, 61, 214, 42).To4(),
+			keyEnd:        net.IPv4(23, 61, 214, 42).To4(),
+			expires:       30 * time.Minute,
+			hasExpiration: true,
+		}
+		if shouldPreserveTimedElem(set, exact, addrKey("23.61.214.42")) {
+			t.Fatal("exact /32 with inclusive keyEnd == addr should refresh")
+		}
+		slash31 := elemInfo{
+			key:           net.IPv4(23, 61, 214, 42).To4(),
+			keyEnd:        net.IPv4(23, 61, 214, 43).To4(),
+			expires:       30 * time.Minute,
+			hasExpiration: true,
+		}
+		if !shouldPreserveTimedElem(set, slash31, addrKey("23.61.214.42")) {
+			t.Fatal("/31 with inclusive keyEnd == nextIPv4(addr) must be preserved")
+		}
+		bcast := elemInfo{
+			key:           net.IPv4(255, 255, 255, 255).To4(),
+			expires:       30 * time.Minute,
+			hasExpiration: true,
+		}
+		if !shouldPreserveTimedElem(set, bcast, addrKey("255.255.255.255")) {
+			t.Fatal("255.255.255.255 cannot be closed as intervalPair and must be preserved")
+		}
+	})
+
+	t.Run("mixed wider CIDR, timed /32, and new IP", func(t *testing.T) {
+		var replaced, added []string
 		tg := &target{
 			table: "bypass",
 			set:   "netbird",
 			lookup: func(*target) (*nftables.Set, error) {
-				lookups++
-				return &nftables.Set{Name: "netbird", Interval: true, HasTimeout: true}, nil
+				return &nftables.Set{Name: "netbird", Interval: true, HasTimeout: true, Timeout: time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return map[[4]byte]elemInfo{
+					addrKey("100.64.1.5"): {
+						key:           net.IPv4(100, 64, 0, 0).To4(),
+						expires:       30 * time.Minute,
+						hasExpiration: true,
+					},
+					addrKey("23.200.229.191"): {
+						key:           net.IPv4(23, 200, 229, 191).To4(),
+						expires:       30 * time.Minute,
+						hasExpiration: true,
+					},
+				}, nil
+			},
+			replace: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				for _, e := range elems {
+					if !e.IntervalEnd {
+						replaced = append(replaced, net.IP(e.Key).String())
+					}
+				}
+				return nil
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				for _, e := range elems {
+					if !e.IntervalEnd {
+						added = append(added, net.IP(e.Key).String())
+					}
+				}
+				return nil
+			},
+		}
+		if err := writeSet(tg, ips("100.64.1.5", "23.200.229.191", "9.9.9.9")); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if strings.Join(replaced, ",") != "23.200.229.191" {
+			t.Fatalf("replaced = %v, want [23.200.229.191]", replaced)
+		}
+		if strings.Join(added, ",") != "9.9.9.9" {
+			t.Fatalf("added = %v, want [9.9.9.9]", added)
+		}
+	})
+
+	t.Run("more than 64 IPs with 3650d entry past index 64 never calls replace", func(t *testing.T) {
+		var replaceCalls int
+		input := make([]net.IP, 0, 70)
+		for i := 1; i <= 65; i++ {
+			input = append(input, net.IPv4(198, 51, 100, byte(i)))
+		}
+		input = append(input, net.IPv4(8, 8, 8, 8))
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "netbird", Interval: true, HasTimeout: true, Timeout: 4 * time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return nil, nil
+			},
+			replace: func(_ *nftables.Set, _ []nftables.SetElement) error {
+				replaceCalls++
+				return nil
+			},
+			add: func(_ *nftables.Set, elems []nftables.SetElement) error {
+				for i := 0; i < len(elems); i += 2 {
+					if bytes.Equal(elems[i].Key, net.IPv4(8, 8, 8, 8).To4()) {
+						return fmt.Errorf("flush: %w", syscall.EEXIST)
+					}
+				}
+				return nil
+			},
+		}
+		if err := writeSet(tg, input); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if replaceCalls != 0 {
+			t.Fatalf("replaceCalls = %d, want 0 for uninspected tail > 64", replaceCalls)
+		}
+	})
+
+	t.Run("interval timeout set without default timeout never calls replace on EEXIST", func(t *testing.T) {
+		var replaceCalls int
+		tg := &target{
+			table: "bypass",
+			set:   "iv_nodef",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "iv_nodef", Interval: true, HasTimeout: true, Timeout: 0}, nil
+			},
+			replace: func(_ *nftables.Set, _ []nftables.SetElement) error {
+				replaceCalls++
+				return nil
 			},
 			add: func(_ *nftables.Set, _ []nftables.SetElement) error {
 				return fmt.Errorf("flush: %w", syscall.EEXIST)
 			},
+		}
+		if err := writeSet(tg, ips("6.6.6.7", "6.6.6.9")); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if replaceCalls != 0 {
+			t.Fatalf("replaceCalls = %d, want 0 when Timeout == 0", replaceCalls)
+		}
+	})
+
+	t.Run("EOPNOTSUPP on timed interval set degrades to add-only without replace", func(t *testing.T) {
+		var replaceCalls int
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				return &nftables.Set{Name: "netbird", Interval: true, HasTimeout: true, Timeout: time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return nil, syscall.EOPNOTSUPP
+			},
 			replace: func(_ *nftables.Set, _ []nftables.SetElement) error {
+				replaceCalls++
+				return nil
+			},
+			add: func(_ *nftables.Set, _ []nftables.SetElement) error {
+				return fmt.Errorf("flush: %w", syscall.EEXIST)
+			},
+		}
+		if err := writeSet(tg, ips("8.8.8.8", "9.9.9.9")); err != nil {
+			t.Fatalf("writeSet: %v", err)
+		}
+		if replaceCalls != 0 {
+			t.Fatalf("replaceCalls = %d, want 0 on EOPNOTSUPP fallback", replaceCalls)
+		}
+	})
+
+	t.Run("vanished set returns ENOENT and forgets cached set", func(t *testing.T) {
+		lookups := 0
+		tg := &target{
+			table: "bypass",
+			set:   "netbird",
+			lookup: func(*target) (*nftables.Set, error) {
+				lookups++
+				return &nftables.Set{Name: "netbird", Interval: true, HasTimeout: true, Timeout: time.Hour}, nil
+			},
+			get: func(_ *nftables.Set, _ [][4]byte) (map[[4]byte]elemInfo, error) {
+				return nil, nil
+			},
+			add: func(_ *nftables.Set, _ []nftables.SetElement) error {
 				return fmt.Errorf("flush: %w", syscall.ENOENT)
 			},
 		}
@@ -631,7 +1339,7 @@ func TestWriteSetIntervalTimeoutUsesAtomicReplace(t *testing.T) {
 			t.Fatalf("second writeSet err = %v, want ENOENT", err)
 		}
 		if lookups != 2 {
-			t.Fatalf("lookups = %d, want 2 after ENOENT-only replace failure", lookups)
+			t.Fatalf("lookups = %d, want 2", lookups)
 		}
 	})
 }
@@ -799,6 +1507,31 @@ func assertNftMatches(t *testing.T, table, setName string, present, absent []str
 	}
 }
 
+func findElem(t *testing.T, table, setName, addr string) nftables.SetElement {
+	t.Helper()
+	readConn := &nftables.Conn{}
+	resolvedTbl, err := readConn.ListTableOfFamily(table, nftables.TableFamilyIPv4)
+	if err != nil {
+		t.Fatalf("ListTableOfFamily(%s): %v", table, err)
+	}
+	resolvedSet, err := readConn.GetSetByName(resolvedTbl, setName)
+	if err != nil {
+		t.Fatalf("GetSetByName(%s/%s): %v", table, setName, err)
+	}
+	elems, err := readConn.GetSetElements(resolvedSet)
+	if err != nil {
+		t.Fatalf("GetSetElements(%s/%s): %v", table, setName, err)
+	}
+	targetIP := net.ParseIP(addr).To4()
+	for _, el := range elems {
+		if !el.IntervalEnd && bytes.Equal(el.Key, targetIP) {
+			return el
+		}
+	}
+	t.Fatalf("%s/%s: element %s not found in %+v", table, setName, addr, elems)
+	return nftables.SetElement{}
+}
+
 func runKernelIntervalSetCheck(t *testing.T) {
 	t.Helper()
 	conn := &nftables.Conn{}
@@ -836,24 +1569,101 @@ func runKernelIntervalSetCheck(t *testing.T) {
 		t.Fatalf("AddSet(bypass/merged): %v", err)
 	}
 
-	// 4. interval + timeout set + incompatible mark/constant sets.
+	// 4. plain + timeout set (192.168.15.1 bypass/netbird shape: 4h + 3650d + 10m seeds),
+	//    interval + timeout sets (default timeout, auto-merge, no-default-timeout),
+	//    and incompatible mark/constant sets.
+	plainTimed := &nftables.Set{
+		Table:      tbl,
+		Name:       "plain_timed",
+		KeyType:    nftables.TypeIPAddr,
+		HasTimeout: true,
+		Timeout:    4 * time.Hour,
+	}
+	plainTimedSeeds := []nftables.SetElement{
+		{Key: net.IPv4(8, 8, 8, 8).To4(), Timeout: 3650 * 24 * time.Hour},
+		{Key: net.IPv4(1, 1, 1, 1).To4(), Timeout: 10 * time.Minute},
+		{Key: net.IPv4(23, 200, 229, 191).To4()},
+	}
+	if err := conn.AddSet(plainTimed, plainTimedSeeds); err != nil {
+		skipIfUnsupportedNetlink(t, err)
+		t.Fatalf("AddSet(bypass/plain_timed): %v", err)
+	}
+
 	timed := &nftables.Set{
 		Table:      tbl,
 		Name:       "timed",
 		KeyType:    nftables.TypeIPAddr,
 		Interval:   true,
 		HasTimeout: true,
-		Timeout:    time.Hour,
+		Timeout:    4 * time.Hour,
 	}
 	timedSeeds := []nftables.SetElement{
 		{Key: net.IPv4(100, 64, 0, 0).To4()},
 		{Key: net.IPv4(100, 128, 0, 0).To4(), IntervalEnd: true},
+		{Key: net.IPv4(8, 8, 8, 8).To4()},
+		{Key: net.IPv4(8, 8, 8, 9).To4(), IntervalEnd: true},
 		{Key: net.IPv4(23, 200, 229, 191).To4()},
 		{Key: net.IPv4(23, 200, 229, 192).To4(), IntervalEnd: true},
 	}
+	// Preserve custom 3650d Timeout on 8.8.8.8 in timed interval set.
+	timedSeeds[2].Timeout = 3650 * 24 * time.Hour
 	if err := conn.AddSet(timed, timedSeeds); err != nil {
 		skipIfUnsupportedNetlink(t, err)
 		t.Fatalf("AddSet(bypass/timed): %v", err)
+	}
+
+	timedMerged := &nftables.Set{
+		Table:      tbl,
+		Name:       "timed_merged",
+		KeyType:    nftables.TypeIPAddr,
+		Interval:   true,
+		AutoMerge:  true,
+		HasTimeout: true,
+		Timeout:    4 * time.Hour,
+	}
+	timedMergedSeeds := []nftables.SetElement{
+		{Key: net.IPv4(23, 61, 214, 42).To4()},
+		{Key: net.IPv4(23, 61, 214, 43).To4(), IntervalEnd: true},
+		{Key: net.IPv4(23, 61, 214, 43).To4()},
+		{Key: net.IPv4(23, 61, 214, 44).To4(), IntervalEnd: true},
+		{Key: net.IPv4(23, 61, 214, 50).To4()},
+		{Key: net.IPv4(23, 61, 214, 51).To4(), IntervalEnd: true},
+	}
+	if err := conn.AddSet(timedMerged, timedMergedSeeds); err != nil {
+		skipIfUnsupportedNetlink(t, err)
+		t.Fatalf("AddSet(bypass/timed_merged): %v", err)
+	}
+
+	ivNoDef := &nftables.Set{
+		Table:      tbl,
+		Name:       "iv_nodef",
+		KeyType:    nftables.TypeIPAddr,
+		Interval:   true,
+		HasTimeout: true,
+		Timeout:    0,
+	}
+	ivNoDefSeeds := []nftables.SetElement{
+		{Key: net.IPv4(6, 6, 6, 7).To4(), Timeout: 10 * time.Minute},
+		{Key: net.IPv4(6, 6, 6, 8).To4(), IntervalEnd: true},
+	}
+	if err := conn.AddSet(ivNoDef, ivNoDefSeeds); err != nil {
+		skipIfUnsupportedNetlink(t, err)
+		t.Fatalf("AddSet(bypass/iv_nodef): %v", err)
+	}
+
+	plainNoDef := &nftables.Set{
+		Table:      tbl,
+		Name:       "plain_nodef",
+		KeyType:    nftables.TypeIPAddr,
+		HasTimeout: true,
+		Timeout:    0,
+	}
+	plainNoDefSeeds := []nftables.SetElement{
+		{Key: net.IPv4(7, 7, 7, 7).To4(), Timeout: 10 * time.Minute},
+	}
+	if err := conn.AddSet(plainNoDef, plainNoDefSeeds); err != nil {
+		skipIfUnsupportedNetlink(t, err)
+		t.Fatalf("AddSet(bypass/plain_nodef): %v", err)
 	}
 
 	markSet := &nftables.Set{Table: tbl, Name: "markset", KeyType: nftables.TypeMark}
@@ -910,13 +1720,165 @@ func runKernelIntervalSetCheck(t *testing.T) {
 	assertPairedIntervalElements(t, "bypass", "merged")
 	assertNftMatches(t, "bypass", "merged", []string{"23.61.214.44"}, []string{"23.61.214.45"})
 
-	// Verify case 4: interval + timeout atomic replace, and mark/constant rejection.
+	// Seed > 292y custom timeout and explicit permanent element using nft CLI when
+	// available (google/nftables SetElement.Timeout is int64 time.Duration).
+	_, hasNftCLI := exec.LookPath("nft")
+	if hasNftCLI == nil {
+		if out, err := exec.Command("nft", "add", "element", "ip", "bypass", "plain_timed",
+			"{ 4.4.4.4 timeout 120000d }").CombinedOutput(); err != nil {
+			t.Fatalf("seed 120000d element: %v: %s", err, out)
+		}
+		if out, err := exec.Command("nft", "add", "element", "ip", "bypass", "plain_timed",
+			"{ 5.5.5.5 timeout 0s }").CombinedOutput(); err != nil {
+			// Ignore if older nftables refuses explicit 0s in timed set.
+			_ = out
+		}
+	}
+
+	// Wait past 1s so aged elements have strictly smaller Expires than a freshly reset 4h timeout.
+	time.Sleep(1500 * time.Millisecond)
+
+	// Verify case 4a: plain + timeout real-kernel refresh, 3650d, 10m, and 120000d preservation.
+	beforePlain := findElem(t, "bypass", "plain_timed", "23.200.229.191")
+	wPlainTimed := NewWriter(nil, &config.NftSet{Family: "ip", Table: "bypass", Set: "plain_timed"})
+	plainInputs := ips("8.8.8.8", "1.1.1.1", "23.200.229.191", "9.9.9.9")
+	if hasNftCLI == nil {
+		plainInputs = append(plainInputs, net.ParseIP("4.4.4.4"))
+	}
+	if err := wPlainTimed.AddIPs(nil, plainInputs); err != nil {
+		t.Fatalf("plain_timed AddIPs failed: %v", err)
+	}
+	if got := wPlainTimed.MinTimeout(false, true); got != 4*time.Hour {
+		t.Fatalf("plain_timed MinTimeout = %v, want 4h", got)
+	}
+	afterPlain := findElem(t, "bypass", "plain_timed", "23.200.229.191")
+	if afterPlain.Expires <= beforePlain.Expires {
+		t.Fatalf("plain_timed 23.200.229.191 Expires did not refresh: before=%v after=%v", beforePlain.Expires, afterPlain.Expires)
+	}
+	customPlain := findElem(t, "bypass", "plain_timed", "8.8.8.8")
+	if customPlain.Timeout != 3650*24*time.Hour || customPlain.Expires < 3649*24*time.Hour {
+		t.Fatalf("plain_timed 8.8.8.8 custom timeout overwritten: Timeout=%v Expires=%v", customPlain.Timeout, customPlain.Expires)
+	}
+	shortPlain := findElem(t, "bypass", "plain_timed", "1.1.1.1")
+	if shortPlain.Timeout != 10*time.Minute {
+		t.Fatalf("plain_timed 1.1.1.1 shorter custom timeout overwritten: Timeout=%v", shortPlain.Timeout)
+	}
+	if hasNftCLI == nil {
+		out, err := exec.Command("nft", "list", "set", "ip", "bypass", "plain_timed").CombinedOutput()
+		if err != nil {
+			t.Fatalf("nft list plain_timed: %v: %s", err, out)
+		}
+		if !strings.Contains(string(out), "4.4.4.4 timeout 120000d") {
+			t.Fatalf("plain_timed lost 120000d custom timeout:\n%s", out)
+		}
+	}
+	// Pass > 64 IPs on plain_timed with 8.8.8.8 (3650d) and 1.1.1.1 (10m) at the uninspected tail.
+	plainOver64 := make([]net.IP, 0, 67)
+	for i := 1; i <= 65; i++ {
+		plainOver64 = append(plainOver64, net.IPv4(198, 51, 101, byte(i)))
+	}
+	plainOver64 = append(plainOver64, net.IPv4(8, 8, 8, 8), net.IPv4(1, 1, 1, 1))
+	if err := wPlainTimed.AddIPs(nil, plainOver64); err != nil {
+		t.Fatalf("plain_timed >64 AddIPs failed: %v", err)
+	}
+	if got := findElem(t, "bypass", "plain_timed", "8.8.8.8"); got.Timeout != 3650*24*time.Hour {
+		t.Fatalf("plain_timed >64 tail overwrote 8.8.8.8 timeout: %v", got.Timeout)
+	}
+	if got := findElem(t, "bypass", "plain_timed", "1.1.1.1"); got.Timeout != 10*time.Minute {
+		t.Fatalf("plain_timed >64 tail overwrote 1.1.1.1 timeout: %v", got.Timeout)
+	}
+	assertNftMatches(t, "bypass", "plain_timed", []string{"8.8.8.8", "1.1.1.1", "23.200.229.191", "9.9.9.9", "198.51.101.1", "198.51.101.65"}, []string{"192.168.1.1"})
+
+	// Verify case 4b: direct netlinkGetElems detection on rbtree timed interval set,
+	// atomic replace refresh, CIDR start+interior preservation, > 64 tail safety,
+	// auto-merge range start preservation, and no-default-timeout interval set safety.
+	readTbl, err := conn.ListTableOfFamily("bypass", nftables.TableFamilyIPv4)
+	if err != nil {
+		t.Fatalf("ListTableOfFamily(bypass): %v", err)
+	}
+	resolvedTimedSet, err := conn.GetSetByName(readTbl, "timed")
+	if err != nil {
+		t.Fatalf("GetSetByName(bypass/timed): %v", err)
+	}
+	gotElems, err := netlinkGetElems(resolvedTimedSet, dedupIPv4(ips("100.64.0.0", "100.64.1.5", "23.200.229.191", "8.8.8.8")))
+	if err != nil {
+		t.Fatalf("netlinkGetElems(timed): %v", err)
+	}
+	if e := gotElems[[4]byte{100, 64, 0, 0}]; !e.widerInterval || !bytes.Equal(e.key, []byte{100, 64, 0, 0}) {
+		t.Fatalf("netlinkGetElems(100.64.0.0) = %+v, want widerInterval=true key=100.64.0.0", e)
+	}
+	if e := gotElems[[4]byte{100, 64, 1, 5}]; !bytes.Equal(e.key, []byte{100, 64, 0, 0}) {
+		t.Fatalf("netlinkGetElems(100.64.1.5) = %+v, want key=100.64.0.0", e)
+	}
+	if e := gotElems[[4]byte{23, 200, 229, 191}]; e.widerInterval || !e.hasExpiration || e.hasTimeout {
+		t.Fatalf("netlinkGetElems(23.200.229.191) = %+v, want widerInterval=false hasExpiration=true hasTimeout=false", e)
+	}
+	if e := gotElems[[4]byte{8, 8, 8, 8}]; !e.hasTimeout || e.timeout != 3650*24*time.Hour {
+		t.Fatalf("netlinkGetElems(8.8.8.8) = %+v, want hasTimeout=true timeout=3650d", e)
+	}
+
+	beforeTimed := findElem(t, "bypass", "timed", "23.200.229.191")
 	wTimed := NewWriter(nil, &config.NftSet{Family: "ip", Table: "bypass", Set: "timed"})
-	if err := wTimed.AddIPs(nil, ips("100.64.1.5", "23.200.229.191")); err != nil {
+	// Pass both the CIDR start IP (100.64.0.0) and interior IP (100.64.1.5).
+	if err := wTimed.AddIPs(nil, ips("100.64.0.0", "100.64.1.5", "8.8.8.8", "23.200.229.191", "9.9.9.9")); err != nil {
 		t.Fatalf("timed AddIPs failed: %v", err)
 	}
+	afterTimed := findElem(t, "bypass", "timed", "23.200.229.191")
+	if afterTimed.Expires <= beforeTimed.Expires {
+		t.Fatalf("timed 23.200.229.191 Expires did not refresh: before=%v after=%v", beforeTimed.Expires, afterTimed.Expires)
+	}
+	// Pass > 64 IPs with 8.8.8.8 (3650d) and 100.64.0.0 at the uninspected tail.
+	over64 := make([]net.IP, 0, 67)
+	for i := 1; i <= 65; i++ {
+		over64 = append(over64, net.IPv4(198, 51, 100, byte(i)))
+	}
+	over64 = append(over64, net.IPv4(8, 8, 8, 8), net.IPv4(100, 64, 0, 0))
+	if err := wTimed.AddIPs(nil, over64); err != nil {
+		t.Fatalf("timed >64 AddIPs failed: %v", err)
+	}
+	customTimed := findElem(t, "bypass", "timed", "8.8.8.8")
+	if customTimed.Timeout != 3650*24*time.Hour || customTimed.Expires < 3649*24*time.Hour {
+		t.Fatalf("timed 8.8.8.8 custom timeout overwritten: Timeout=%v Expires=%v", customTimed.Timeout, customTimed.Expires)
+	}
+	_ = findElem(t, "bypass", "timed", "100.64.0.0")
 	assertPairedIntervalElements(t, "bypass", "timed")
-	assertNftMatches(t, "bypass", "timed", []string{"100.64.1.5", "23.200.229.191"}, []string{"192.168.1.1"})
+	assertNftMatches(t, "bypass", "timed", []string{"100.64.0.0", "100.64.1.5", "8.8.8.8", "23.200.229.191", "9.9.9.9", "198.51.100.1", "198.51.100.65"}, []string{"192.168.1.1"})
+
+	// Verify case 4c: auto-merge timed set preserves merged start IP and refreshes /32.
+	beforeMergedTimed := findElem(t, "bypass", "timed_merged", "23.61.214.50")
+	wTimedMerged := NewWriter(nil, &config.NftSet{Family: "ip", Table: "bypass", Set: "timed_merged"})
+	if err := wTimedMerged.AddIPs(nil, ips("23.61.214.42", "23.61.214.50")); err != nil {
+		t.Fatalf("timed_merged AddIPs failed: %v", err)
+	}
+	afterMergedTimed := findElem(t, "bypass", "timed_merged", "23.61.214.50")
+	if afterMergedTimed.Expires <= beforeMergedTimed.Expires {
+		t.Fatalf("timed_merged 23.61.214.50 Expires did not refresh: before=%v after=%v", beforeMergedTimed.Expires, afterMergedTimed.Expires)
+	}
+	assertPairedIntervalElements(t, "bypass", "timed_merged")
+	assertNftMatches(t, "bypass", "timed_merged", []string{"23.61.214.42", "23.61.214.43", "23.61.214.50"}, []string{"23.61.214.44", "23.61.214.51"})
+
+	// Verify case 4d: interval + timeout set without default timeout preserves per-element timeouts.
+	wIvNoDef := NewWriter(nil, &config.NftSet{Family: "ip", Table: "bypass", Set: "iv_nodef"})
+	if err := wIvNoDef.AddIPs(nil, ips("6.6.6.7", "6.6.6.9")); err != nil {
+		t.Fatalf("iv_nodef AddIPs failed: %v", err)
+	}
+	noDefElem := findElem(t, "bypass", "iv_nodef", "6.6.6.7")
+	if noDefElem.Timeout != 10*time.Minute || noDefElem.Expires <= 0 {
+		t.Fatalf("iv_nodef 6.6.6.7 per-element timeout overwritten: Timeout=%v Expires=%v", noDefElem.Timeout, noDefElem.Expires)
+	}
+	assertPairedIntervalElements(t, "bypass", "iv_nodef")
+	assertNftMatches(t, "bypass", "iv_nodef", []string{"6.6.6.7", "6.6.6.9"}, []string{"6.6.6.8"})
+
+	// Verify case 4e: plain + timeout set without default timeout preserves per-element timeouts.
+	wPlainNoDef := NewWriter(nil, &config.NftSet{Family: "ip", Table: "bypass", Set: "plain_nodef"})
+	if err := wPlainNoDef.AddIPs(nil, ips("7.7.7.7", "7.7.7.9")); err != nil {
+		t.Fatalf("plain_nodef AddIPs failed: %v", err)
+	}
+	plainNoDefElem := findElem(t, "bypass", "plain_nodef", "7.7.7.7")
+	if plainNoDefElem.Timeout != 10*time.Minute || plainNoDefElem.Expires <= 0 {
+		t.Fatalf("plain_nodef 7.7.7.7 per-element timeout overwritten: Timeout=%v Expires=%v", plainNoDefElem.Timeout, plainNoDefElem.Expires)
+	}
+	assertNftMatches(t, "bypass", "plain_nodef", []string{"7.7.7.7", "7.7.7.9"}, []string{"7.7.7.8"})
 
 	wMark := NewWriter(nil, &config.NftSet{Family: "ip", Table: "bypass", Set: "markset"})
 	if err := wMark.AddIPs(nil, ips("1.2.3.4")); err == nil {

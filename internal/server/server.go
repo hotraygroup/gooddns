@@ -117,7 +117,7 @@ type Server struct {
 	nftLogAt time.Time
 
 	nftMu    sync.Mutex
-	nftSeen  map[[32]byte]time.Time
+	nftSeen  map[[32]byte]nftSeenEntry
 	nftSwept time.Time
 
 	routeMu      sync.Mutex
@@ -2044,12 +2044,21 @@ func (s *Server) writeNFT(msg *dns.Msg, china *chnroute.Set) {
 // Elements are permanent, so re-adding them on every cache hit only burns
 // netlink sockets and lets a client flood the resolver with writes.
 //
+// minNftDedupInterval prevents tiny nftables set timeouts from collapsing
+// deduplication to near-zero and flooding synchronous netlink operations.
+//
 // nftDedupMaxEntries bounds the bookkeeping map. Reaching it clears the map
 // instead of doing extra work: the only cost is one redundant write per set.
 const (
-	nftDedupInterval   = time.Minute
-	nftDedupMaxEntries = 8192
+	nftDedupInterval    = time.Minute
+	minNftDedupInterval = time.Second
+	nftDedupMaxEntries  = 8192
 )
+
+type nftSeenEntry struct {
+	claimedAt time.Time
+	expiresAt time.Time
+}
 
 // hashIPs feeds a canonical form of ips into w: record order and duplicates
 // must not change the dedup key, otherwise an upstream rotating the same
@@ -2071,6 +2080,29 @@ func hashIPs(w io.Writer, ips []net.IP, marker byte) {
 	}
 }
 
+func clampDedupWindow(minTimeout time.Duration) time.Duration {
+	if minTimeout > 0 {
+		if half := minTimeout / 2; half < nftDedupInterval {
+			if half < minNftDedupInterval {
+				return minNftDedupInterval
+			}
+			return half
+		}
+	}
+	return nftDedupInterval
+}
+
+// nftDedupWindow returns the deduplication interval for nftables writes. It
+// defaults to nftDedupInterval (1m), or half of the smallest resolved set
+// timeout if shorter (clamped to >= minNftDedupInterval) so timed elements can
+// be refreshed before expiring without disabling deduplication.
+func (s *Server) nftDedupWindow(wantCN, wantForeign bool) time.Duration {
+	if s.nft == nil {
+		return nftDedupInterval
+	}
+	return clampDedupWindow(s.nft.MinTimeout(wantCN, wantForeign))
+}
+
 // nftWriteClaim records an attempt to write the given IP set and reports
 // whether the write should proceed. Callers must nftWriteRelease on failure so
 // the next answer retries.
@@ -2084,26 +2116,28 @@ func (s *Server) nftWriteClaim(cn, foreign []net.IP) ([32]byte, time.Time, bool)
 	var key [32]byte
 	copy(key[:], h.Sum(nil))
 
+	window := s.nftDedupWindow(len(cn) > 0, len(foreign) > 0)
 	now := time.Now()
 	s.nftMu.Lock()
 	defer s.nftMu.Unlock()
 	if s.nftSeen == nil {
-		s.nftSeen = make(map[[32]byte]time.Time)
+		s.nftSeen = make(map[[32]byte]nftSeenEntry)
 	}
-	// Sweep at most once per interval, so insertion stays O(1) on the hot path
-	// instead of scanning the map for every answer.
-	if now.Sub(s.nftSwept) >= nftDedupInterval {
-		for seen, at := range s.nftSeen {
-			if now.Sub(at) >= nftDedupInterval {
+	// Sweep at most once per window, deleting only entries past their own
+	// expiresAt so a shorter-timeout side cannot evict a longer-timeout claim.
+	if now.Sub(s.nftSwept) >= window {
+		for seen, entry := range s.nftSeen {
+			if !now.Before(entry.expiresAt) {
 				delete(s.nftSeen, seen)
 			}
 		}
 		s.nftSwept = now
 	}
-	if _, ok := s.nftSeen[key]; ok {
+	entry, ok := s.nftSeen[key]
+	if ok && now.Sub(entry.claimedAt) < window && now.Before(entry.expiresAt) {
 		return key, time.Time{}, false
 	}
-	if len(s.nftSeen) >= nftDedupMaxEntries {
+	if !ok && len(s.nftSeen) >= nftDedupMaxEntries {
 		clear(s.nftSeen)
 	}
 	// The stamp identifies *this* claim. A release that carries an older stamp
@@ -2111,7 +2145,7 @@ func (s *Server) nftWriteClaim(cn, foreign []net.IP) ([32]byte, time.Time, bool)
 	// fills, so a write can still be in flight while another request claims the
 	// same key, and a key-only delete would silently drop that claim and let a
 	// third request start a duplicate write.
-	s.nftSeen[key] = now
+	s.nftSeen[key] = nftSeenEntry{claimedAt: now, expiresAt: now.Add(window)}
 	return key, now, true
 }
 
@@ -2120,7 +2154,7 @@ func (s *Server) nftWriteClaim(cn, foreign []net.IP) ([32]byte, time.Time, bool)
 // while the write was in flight, the newer claim stays.
 func (s *Server) nftWriteRelease(key [32]byte, claimedAt time.Time) {
 	s.nftMu.Lock()
-	if at, ok := s.nftSeen[key]; ok && at.Equal(claimedAt) {
+	if entry, ok := s.nftSeen[key]; ok && entry.claimedAt.Equal(claimedAt) {
 		delete(s.nftSeen, key)
 	}
 	s.nftMu.Unlock()
