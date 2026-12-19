@@ -382,3 +382,186 @@ func TestLoadAndWriteRejectDirectoriesAndSymlinkPermissions(t *testing.T) {
 		t.Fatalf("replaced symlink file mode = %o, want 0644", info.Mode().Perm())
 	}
 }
+
+func TestParseMixedRoutesEachRule(t *testing.T) {
+	input := "\ufeff# comment line\n\n" +
+		"acb.com cn # inline comment\n" +
+		"bcd.com foreign\n" +
+		"full:only.acb.com foreign\n" +
+		"domain:*.sub.example cn\n" +
+		"keyword:corp-wifi foreign\n" +
+		"regexp:^ads[0-9]+\\.example\\.net$ cn\n" +
+		"regexp:^foo bar#tag\\.example\\.com$ cn\n"
+	sets, err := ParseMixed(strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("ParseMixed: %v", err)
+	}
+	m := Compile(sets...)
+	if m.Len() != 7 {
+		t.Fatalf("Matcher.Len = %d, want 7", m.Len())
+	}
+	cases := []struct {
+		qname string
+		group config.Group
+	}{
+		{"acb.com.", config.GroupCN},
+		{"www.acb.com.", config.GroupCN},
+		{"only.acb.com.", config.GroupForeign},
+		{"sub.only.acb.com.", config.GroupCN},
+		{"api.bcd.com.", config.GroupForeign},
+		{"sub.example.", config.GroupCN},
+		{"deep.sub.example.", config.GroupCN},
+		{"my-corp-wifi.lan.", config.GroupForeign},
+		{"ads12.example.net.", config.GroupCN},
+		{"foo bar#tag.example.com.", config.GroupCN},
+	}
+	for _, tc := range cases {
+		got, ok := m.Match(tc.qname)
+		if !ok || got != tc.group {
+			t.Errorf("Match(%q) = (%q, %v), want (%q, true)", tc.qname, got, ok, tc.group)
+		}
+	}
+	if g, ok := m.Match("example.org."); ok {
+		t.Fatalf("Match(unlisted) = (%q, %v), want miss", g, ok)
+	}
+	if g, ok := m.Match("bcd.com.evil."); ok {
+		t.Fatalf("Match(suffix spoof) = (%q, %v), want miss", g, ok)
+	}
+}
+
+func TestParseMixedLaterRulesAndCompileOrderWin(t *testing.T) {
+	sets, err := ParseMixed(strings.NewReader(`
+dup.example cn
+dup.example foreign
+kw.example cn
+a.example cn
+b.example foreign
+a.example cn
+keyword:pick cn
+keyword:pick foreign
+regexp:^r[0-9]\.x$ cn
+regexp:^r[0-9]\.x$ foreign
+same.example cn
+`))
+	if err != nil {
+		t.Fatalf("ParseMixed: %v", err)
+	}
+	m := Compile(sets...)
+	for qname, want := range map[string]config.Group{
+		"dup.example.":  config.GroupForeign,
+		"a.example.":    config.GroupCN,
+		"b.example.":    config.GroupForeign,
+		"pick-me.test.": config.GroupForeign,
+		"r1.x.":         config.GroupForeign,
+		"same.example.": config.GroupCN,
+	} {
+		if got, ok := m.Match(qname); !ok || got != want {
+			t.Errorf("Match(%q) = (%q, %v), want (%q, true)", qname, got, ok, want)
+		}
+	}
+
+	legacyForeign, err := Parse(strings.NewReader("mixorder.example\nsame.example\n"), config.GroupForeign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCN, err := Parse(strings.NewReader("mixorder.example\n"), config.GroupCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overriddenSets := append([]*RuleSet{legacyForeign}, sets...)
+	overridden := Compile(overriddenSets...)
+	if got, ok := overridden.Match("same.example."); !ok || got != config.GroupCN {
+		t.Fatalf("later mixed rule = (%q, %v), want cn", got, ok)
+	}
+	if got, ok := overridden.Match("mixorder.example."); !ok || got != config.GroupForeign {
+		t.Fatalf("earlier legacy rule should still match, got (%q, %v)", got, ok)
+	}
+	all := append(append([]*RuleSet{}, sets...), legacyCN)
+	overriding := Compile(all...)
+	if got, ok := overriding.Match("mixorder.example."); !ok || got != config.GroupCN {
+		t.Fatalf("later legacy rule = (%q, %v), want cn", got, ok)
+	}
+}
+
+func TestParseMixedRejectsInvalidLines(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		line  string
+	}{
+		{"missing group", "acb.com\n", "line 1"},
+		{"unknown group", "acb.com xyz\n", "line 1"},
+		{"extra field before group", "acb.com cn extra\n", "line 1"},
+		{"empty rule", "  cn  \n", "line 1"},
+		{"invalid domain", "bad domain cn\n", "line 1"},
+		{"invalid full", "full:*.a.com cn\n", "line 1"},
+		{"keyword with spaces", "keyword:foo bar cn\n", "line 1"},
+		{"invalid regexp", "regexp:[unclosed cn\n", "line 1"},
+		{"regexp missing group", "regexp:^a$\n", "line 1"},
+		{"regexp bad group", "regexp:^a$ xyz\n", "line 1"},
+		{"error line number", "\n# comment\nacb.com cn\nbad line\n", "line 4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseMixed(strings.NewReader(tc.input))
+			if err == nil {
+				t.Fatalf("ParseMixed(%q) succeeded, want error", tc.input)
+			}
+			if !strings.Contains(err.Error(), tc.line) {
+				t.Fatalf("error %q does not mention %q", err, tc.line)
+			}
+		})
+	}
+}
+
+func TestParseMixedCapsRegexpRulesAcrossBlocks(t *testing.T) {
+	var many strings.Builder
+	for i := 0; i <= maxRegexpsPerSet; i++ {
+		group := "cn"
+		if i%2 == 1 {
+			group = "foreign"
+		}
+		fmt.Fprintf(&many, "regexp:^a%d$ %s\n", i, group)
+	}
+	if _, err := ParseMixed(strings.NewReader(many.String())); err == nil {
+		t.Fatal("expected error when mixed regexp count exceeds maxRegexpsPerSet")
+	}
+}
+
+func TestParseMixedEmptyAndLoadFileMixed(t *testing.T) {
+	empty, err := ParseMixed(strings.NewReader("# only comments\n\n"))
+	if err != nil {
+		t.Fatalf("ParseMixed empty: %v", err)
+	}
+	if len(empty) != 0 || Compile(empty...).Len() != 0 {
+		t.Fatalf("empty mixed list = %v, want no rules", empty)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mixed.txt")
+	content := []byte("acb.com cn\nbcd.com foreign\n")
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sets, sum, err := LoadFileMixed(path)
+	if err != nil {
+		t.Fatalf("LoadFileMixed: %v", err)
+	}
+	if want := sha256.Sum256(content); sum != want {
+		t.Fatalf("sum = %x, want %x", sum, want)
+	}
+	m := Compile(sets...)
+	if got, ok := m.Match("www.acb.com."); !ok || got != config.GroupCN {
+		t.Fatalf("Match(acb) = (%q, %v), want cn", got, ok)
+	}
+	if got, ok := m.Match("bcd.com."); !ok || got != config.GroupForeign {
+		t.Fatalf("Match(bcd) = (%q, %v), want foreign", got, ok)
+	}
+
+	if _, _, err := LoadFileMixed(dir); err == nil {
+		t.Fatal("LoadFileMixed accepted a directory")
+	}
+	if _, _, err := LoadFileMixed(filepath.Join(dir, "missing.txt")); err == nil {
+		t.Fatal("LoadFileMixed accepted a missing file")
+	}
+}

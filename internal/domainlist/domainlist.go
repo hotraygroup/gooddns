@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 
 	"gooddns/internal/config"
 )
@@ -214,16 +216,29 @@ func normalizeSuffixRule(raw string) string {
 	return strings.ToLower(s)
 }
 
+type ruleSeen struct {
+	exact   map[string]struct{}
+	suffix  map[string]struct{}
+	keyword map[string]struct{}
+	regexp  map[string]struct{}
+}
+
+func newRuleSeen() *ruleSeen {
+	return &ruleSeen{
+		exact:   make(map[string]struct{}),
+		suffix:  make(map[string]struct{}),
+		keyword: make(map[string]struct{}),
+		regexp:  make(map[string]struct{}),
+	}
+}
+
 // Parse parses domain routing rules from r for the given upstream group.
 func Parse(r io.Reader, group config.Group) (*RuleSet, error) {
 	if group != config.GroupCN && group != config.GroupForeign {
 		return nil, fmt.Errorf("invalid domain list group %q", group)
 	}
 	rs := &RuleSet{group: group}
-	seenExact := make(map[string]struct{})
-	seenSuffix := make(map[string]struct{})
-	seenKeyword := make(map[string]struct{})
-	seenRegexp := make(map[string]struct{})
+	seen := newRuleSeen()
 	sc := bufio.NewScanner(r)
 	lineNo := 0
 	for sc.Scan() {
@@ -236,94 +251,184 @@ func Parse(r io.Reader, group config.Group) (*RuleSet, error) {
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "regexp:") {
-			pat := strings.TrimSpace(strings.TrimPrefix(trimmed, "regexp:"))
-			if pat == "" {
-				return nil, fmt.Errorf("line %d: empty regexp pattern", lineNo)
-			}
-			if len(pat) > maxRegexpLen {
-				return nil, fmt.Errorf("line %d: regexp pattern exceeds %d bytes", lineNo, maxRegexpLen)
-			}
-			if _, dup := seenRegexp[pat]; dup {
-				continue
-			}
-			if len(rs.regexps) >= maxRegexpsPerSet {
-				return nil, fmt.Errorf("line %d: too many regexp rules (max %d)", lineNo, maxRegexpsPerSet)
-			}
-			re, err := regexp.Compile(pat)
-			if err != nil {
-				return nil, fmt.Errorf("line %d: invalid regexp %q: %w", lineNo, pat, err)
-			}
-			seenRegexp[pat] = struct{}{}
-			rs.regexps = append(rs.regexps, re)
-			rs.count++
-			continue
-		}
-
-		if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
-			trimmed = strings.TrimSpace(trimmed[:idx])
-			if trimmed == "" {
-				continue
-			}
-		}
-
-		kind, val, hasColon := strings.Cut(trimmed, ":")
-		if !hasColon {
-			d := normalizeSuffixRule(trimmed)
-			if !isValidDomain(d) {
-				return nil, fmt.Errorf("line %d: invalid domain %q", lineNo, trimmed)
-			}
-			if _, dup := seenSuffix[d]; dup {
-				continue
-			}
-			seenSuffix[d] = struct{}{}
-			rs.suffix = append(rs.suffix, d)
-			rs.count++
-			continue
-		}
-
-		switch kind {
-		case "domain":
-			d := normalizeSuffixRule(val)
-			if !isValidDomain(d) {
-				return nil, fmt.Errorf("line %d: invalid domain %q", lineNo, val)
-			}
-			if _, dup := seenSuffix[d]; dup {
-				continue
-			}
-			seenSuffix[d] = struct{}{}
-			rs.suffix = append(rs.suffix, d)
-			rs.count++
-		case "full":
-			d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(val), "."))
-			if !isValidDomain(d) {
-				return nil, fmt.Errorf("line %d: invalid full domain %q", lineNo, val)
-			}
-			if _, dup := seenExact[d]; dup {
-				continue
-			}
-			seenExact[d] = struct{}{}
-			rs.exact = append(rs.exact, d)
-			rs.count++
-		case "keyword":
-			kw := strings.ToLower(strings.TrimSpace(val))
-			if kw == "" || strings.ContainsAny(kw, " \t") {
-				return nil, fmt.Errorf("line %d: invalid keyword %q", lineNo, val)
-			}
-			if _, dup := seenKeyword[kw]; dup {
-				continue
-			}
-			seenKeyword[kw] = struct{}{}
-			rs.keywords = append(rs.keywords, kw)
-			rs.count++
-		default:
-			return nil, fmt.Errorf("line %d: unsupported rule prefix %q", lineNo, kind)
+		if err := rs.addRuleLine(trimmed, lineNo, seen); err != nil {
+			return nil, err
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("read domain list: %w", err)
 	}
 	return rs, nil
+}
+
+// ParseMixed parses a list whose every rule line carries its own upstream
+// group: "<rule> <cn|foreign>". The returned RuleSets hold contiguous lines
+// with the same group in file order, so Compile's later-wins precedence matches
+// the order of the lines in the file.
+func ParseMixed(r io.Reader) ([]*RuleSet, error) {
+	var sets []*RuleSet
+	var current *RuleSet
+	var seen *ruleSeen
+	regexpCount := 0
+	sc := bufio.NewScanner(r)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := sc.Text()
+		if lineNo == 1 {
+			line = strings.TrimPrefix(line, "\ufeff")
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		rule, group, err := splitMixedLine(trimmed, lineNo)
+		if err != nil {
+			return nil, err
+		}
+		if current == nil || current.group != group {
+			current = &RuleSet{group: group}
+			sets = append(sets, current)
+			seen = newRuleSeen()
+		}
+		if strings.HasPrefix(rule, "regexp:") {
+			pat := strings.TrimSpace(strings.TrimPrefix(rule, "regexp:"))
+			if _, dup := seen.regexp[pat]; !dup && pat != "" {
+				regexpCount++
+				if regexpCount > maxRegexpsPerSet {
+					return nil, fmt.Errorf("line %d: too many regexp rules (max %d)", lineNo, maxRegexpsPerSet)
+				}
+			}
+		}
+		if err := current.addRuleLine(rule, lineNo, seen); err != nil {
+			return nil, err
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("read domain list: %w", err)
+	}
+	return sets, nil
+}
+
+// splitMixedLine splits a "<rule> <group>" line. Non-regexp lines strip an
+// inline comment first, letting comments follow the group; regexp lines keep
+// '#' because it can be part of the pattern.
+func splitMixedLine(trimmed string, lineNo int) (string, config.Group, error) {
+	if !strings.HasPrefix(trimmed, "regexp:") {
+		if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+	}
+	idx := strings.LastIndexFunc(trimmed, unicode.IsSpace)
+	if idx < 0 {
+		return "", "", fmt.Errorf("line %d: mixed domain list line must end with cn or foreign", lineNo)
+	}
+	_, size := utf8.DecodeRuneInString(trimmed[idx:])
+	rule := strings.TrimSpace(trimmed[:idx])
+	groupText := trimmed[idx+size:]
+	var group config.Group
+	switch config.Group(groupText) {
+	case config.GroupCN:
+		group = config.GroupCN
+	case config.GroupForeign:
+		group = config.GroupForeign
+	default:
+		return "", "", fmt.Errorf("line %d: invalid mixed domain list group %q (want \"cn\" or \"foreign\")", lineNo, groupText)
+	}
+	if rule == "" {
+		return "", "", fmt.Errorf("line %d: missing rule before group %q", lineNo, groupText)
+	}
+	return rule, group, nil
+}
+
+// addRuleLine adds one already-trimmed rule line to rs. seen tracks rules
+// already present in the current logical list segment for deduplication;
+// regexp lines keep '#' so it can appear in patterns.
+func (rs *RuleSet) addRuleLine(trimmed string, lineNo int, seen *ruleSeen) error {
+	if strings.HasPrefix(trimmed, "regexp:") {
+		pat := strings.TrimSpace(strings.TrimPrefix(trimmed, "regexp:"))
+		if pat == "" {
+			return fmt.Errorf("line %d: empty regexp pattern", lineNo)
+		}
+		if len(pat) > maxRegexpLen {
+			return fmt.Errorf("line %d: regexp pattern exceeds %d bytes", lineNo, maxRegexpLen)
+		}
+		if _, dup := seen.regexp[pat]; dup {
+			return nil
+		}
+		if len(rs.regexps) >= maxRegexpsPerSet {
+			return fmt.Errorf("line %d: too many regexp rules (max %d)", lineNo, maxRegexpsPerSet)
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return fmt.Errorf("line %d: invalid regexp %q: %w", lineNo, pat, err)
+		}
+		seen.regexp[pat] = struct{}{}
+		rs.regexps = append(rs.regexps, re)
+		rs.count++
+		return nil
+	}
+
+	if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:idx])
+		if trimmed == "" {
+			return nil
+		}
+	}
+
+	kind, val, hasColon := strings.Cut(trimmed, ":")
+	if !hasColon {
+		d := normalizeSuffixRule(trimmed)
+		if !isValidDomain(d) {
+			return fmt.Errorf("line %d: invalid domain %q", lineNo, trimmed)
+		}
+		if _, dup := seen.suffix[d]; dup {
+			return nil
+		}
+		seen.suffix[d] = struct{}{}
+		rs.suffix = append(rs.suffix, d)
+		rs.count++
+		return nil
+	}
+
+	switch kind {
+	case "domain":
+		d := normalizeSuffixRule(val)
+		if !isValidDomain(d) {
+			return fmt.Errorf("line %d: invalid domain %q", lineNo, val)
+		}
+		if _, dup := seen.suffix[d]; dup {
+			return nil
+		}
+		seen.suffix[d] = struct{}{}
+		rs.suffix = append(rs.suffix, d)
+		rs.count++
+	case "full":
+		d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(val), "."))
+		if !isValidDomain(d) {
+			return fmt.Errorf("line %d: invalid full domain %q", lineNo, val)
+		}
+		if _, dup := seen.exact[d]; dup {
+			return nil
+		}
+		seen.exact[d] = struct{}{}
+		rs.exact = append(rs.exact, d)
+		rs.count++
+	case "keyword":
+		kw := strings.ToLower(strings.TrimSpace(val))
+		if kw == "" || strings.ContainsAny(kw, " \t") {
+			return fmt.Errorf("line %d: invalid keyword %q", lineNo, val)
+		}
+		if _, dup := seen.keyword[kw]; dup {
+			return nil
+		}
+		seen.keyword[kw] = struct{}{}
+		rs.keywords = append(rs.keywords, kw)
+		rs.count++
+	default:
+		return fmt.Errorf("line %d: unsupported rule prefix %q", lineNo, kind)
+	}
+	return nil
 }
 
 func isValidDomain(d string) bool {
@@ -348,8 +453,7 @@ func isValidDomain(d string) bool {
 	return true
 }
 
-// LoadFile reads, hashes, and parses a domain list file bounded by MaxListBytes.
-func LoadFile(path string, group config.Group) (*RuleSet, [32]byte, error) {
+func readListFile(path string) ([]byte, [32]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, [32]byte{}, err
@@ -367,12 +471,34 @@ func LoadFile(path string, group config.Group) (*RuleSet, [32]byte, error) {
 	if len(raw) > MaxListBytes {
 		return nil, [32]byte{}, fmt.Errorf("domain list exceeds %d bytes", MaxListBytes)
 	}
-	sum := sha256.Sum256(raw)
+	return raw, sha256.Sum256(raw), nil
+}
+
+// LoadFile reads, hashes, and parses a domain list file bounded by MaxListBytes.
+func LoadFile(path string, group config.Group) (*RuleSet, [32]byte, error) {
+	raw, sum, err := readListFile(path)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
 	rs, err := Parse(bytes.NewReader(raw), group)
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
 	return rs, sum, nil
+}
+
+// LoadFileMixed reads, hashes, and parses a mixed domain list file whose lines
+// end with their own cn or foreign group.
+func LoadFileMixed(path string) ([]*RuleSet, [32]byte, error) {
+	raw, sum, err := readListFile(path)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	sets, err := ParseMixed(bytes.NewReader(raw))
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	return sets, sum, nil
 }
 
 // WriteFile atomically replaces path with data without following symlinks on
