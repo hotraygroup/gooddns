@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"gooddns/internal/config"
+	"gooddns/internal/domainlist"
 )
 
 func waitForCondition(t *testing.T, timeout time.Duration, fn func() bool, msg string) {
@@ -399,6 +400,200 @@ func TestRefreshLocalFileReloadAndBadReloadFallback(t *testing.T) {
 		g, ok := mgr.Matcher().Match("two.example.")
 		return ok && g == config.GroupCN
 	}, "local file reload did not take effect")
+}
+
+func TestLoadDomainListsMixedLocalAndRemote(t *testing.T) {
+	dir := t.TempDir()
+	localPath := filepath.Join(dir, "local-mixed.txt")
+	localContent := []byte("acb.com cn\nbcd.com foreign\n")
+	if err := os.WriteFile(localPath, localContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := loadDomainLists(context.Background(), &config.Config{
+		DomainLists: []config.DomainList{{Mixed: true, Path: localPath}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("loadDomainLists mixed local: %v", err)
+	}
+	if g, ok := mgr.Matcher().Match("www.acb.com."); !ok || g != config.GroupCN {
+		t.Fatalf("Match(acb) = (%q, %v), want cn", g, ok)
+	}
+	if g, ok := mgr.Matcher().Match("bcd.com."); !ok || g != config.GroupForeign {
+		t.Fatalf("Match(bcd) = (%q, %v), want foreign", g, ok)
+	}
+
+	remoteContent := []byte("sha.example cn\nhub.example foreign\n")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(remoteContent)
+	}))
+	defer srv.Close()
+	cachePath := filepath.Join(dir, "mixed-cache.txt")
+	dl := config.DomainList{
+		Mixed:     true,
+		URL:       srv.URL + "/mixed.txt",
+		CacheFile: cachePath,
+		Refresh:   time.Hour,
+	}
+	mgrRemote, err := loadDomainLists(context.Background(), &config.Config{
+		DomainLists: []config.DomainList{dl},
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("loadDomainLists mixed remote: %v", err)
+	}
+	if g, ok := mgrRemote.Matcher().Match("www.sha.example."); !ok || g != config.GroupCN {
+		t.Fatalf("remote Match(sha) = (%q, %v), want cn", g, ok)
+	}
+	if g, ok := mgrRemote.Matcher().Match("api.hub.example."); !ok || g != config.GroupForeign {
+		t.Fatalf("remote Match(hub) = (%q, %v), want foreign", g, ok)
+	}
+	if data, err := os.ReadFile(cachePath); err != nil || string(data) != string(remoteContent) {
+		t.Fatalf("cache = %q, err=%v, want %q", data, err, remoteContent)
+	}
+	before := hits.Load()
+	mgrCached, err := loadDomainLists(context.Background(), &config.Config{
+		DomainLists: []config.DomainList{dl},
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("loadDomainLists mixed from cache: %v", err)
+	}
+	if hits.Load() != before {
+		t.Fatalf("HTTP hits = %d, want %d when fresh mixed cache exists", hits.Load(), before)
+	}
+	if g, ok := mgrCached.Matcher().Match("hub.example."); !ok || g != config.GroupForeign {
+		t.Fatalf("cached Match(hub) = (%q, %v), want foreign", g, ok)
+	}
+}
+
+func TestRefreshMixedLocalReloadAndBadReloadFallback(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mixed.txt")
+	if err := os.WriteFile(path, []byte("one.example cn\ntwo.example foreign\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := loadDomainLists(context.Background(), &config.Config{
+		DomainLists: []config.DomainList{{Mixed: true, Path: path, Refresh: 15 * time.Millisecond}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("loadDomainLists: %v", err)
+	}
+	if g, ok := mgr.Matcher().Match("one.example."); !ok || g != config.GroupCN {
+		t.Fatalf("initial Match(one) = (%q, %v), want cn", g, ok)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		mgr.Refresh(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	if err := os.WriteFile(path, []byte("bad line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if g, ok := mgr.Matcher().Match("one.example."); !ok || g != config.GroupCN {
+		t.Fatalf("old rule lost after invalid mixed reload: (%q, %v)", g, ok)
+	}
+	if err := os.WriteFile(path, []byte("one.example foreign\nthree.example cn\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		g1, ok1 := mgr.Matcher().Match("one.example.")
+		g3, ok3 := mgr.Matcher().Match("three.example.")
+		_, old := mgr.Matcher().Match("two.example.")
+		return ok1 && g1 == config.GroupForeign && ok3 && g3 == config.GroupCN && !old
+	}, "mixed local reload did not take effect")
+}
+
+func TestFetchDomainListMixed(t *testing.T) {
+	var body atomic.Value
+	body.Store("a.example cn\nb.example foreign\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, body.Load().(string))
+	}))
+	defer srv.Close()
+	dl := config.DomainList{Mixed: true, URL: srv.URL + "/mixed.txt"}
+
+	sets, raw, sum, _, _, notMod, err := fetchDomainList(context.Background(), srv.Client(), dl, "", "")
+	if err != nil {
+		t.Fatalf("fetchDomainList mixed: %v", err)
+	}
+	if notMod {
+		t.Fatal("first fetch reported not modified")
+	}
+	if string(raw) != "a.example cn\nb.example foreign\n" || sum == [32]byte{} {
+		t.Fatalf("raw=%q sum=%x", raw, sum)
+	}
+	m := domainlist.Compile(sets...)
+	if g, ok := m.Match("x.a.example."); !ok || g != config.GroupCN {
+		t.Fatalf("Match(a) = (%q, %v), want cn", g, ok)
+	}
+	if g, ok := m.Match("b.example."); !ok || g != config.GroupForeign {
+		t.Fatalf("Match(b) = (%q, %v), want foreign", g, ok)
+	}
+
+	body.Store("# no rules\n")
+	if _, _, _, _, _, _, err := fetchDomainList(context.Background(), srv.Client(), dl, "", ""); err == nil || !strings.Contains(err.Error(), "no rules") {
+		t.Fatalf("empty remote mixed list error = %v, want no rules", err)
+	}
+	body.Store("bad line\n")
+	if _, _, _, _, _, _, err := fetchDomainList(context.Background(), srv.Client(), dl, "", ""); err == nil || !strings.Contains(err.Error(), "line 1") {
+		t.Fatalf("invalid remote mixed list error = %v, want line 1", err)
+	}
+}
+
+func TestRefreshMixedRemoteUpdatesGroups(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "mixed-remote.txt")
+	var body atomic.Value
+	body.Store("a.example cn\nb.example foreign\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, body.Load().(string))
+	}))
+	defer srv.Close()
+
+	mgr, err := loadDomainLists(context.Background(), &config.Config{
+		DomainLists: []config.DomainList{{
+			Mixed:     true,
+			URL:       srv.URL + "/mixed.txt",
+			CacheFile: cachePath,
+			Refresh:   15 * time.Millisecond,
+		}},
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("loadDomainLists: %v", err)
+	}
+	if g, ok := mgr.Matcher().Match("a.example."); !ok || g != config.GroupCN {
+		t.Fatalf("initial Match(a) = (%q, %v), want cn", g, ok)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		mgr.Refresh(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	body.Store("a.example foreign\nc.example cn\n")
+	waitForCondition(t, 5*time.Second, func() bool {
+		ga, oka := mgr.Matcher().Match("a.example.")
+		gc, okc := mgr.Matcher().Match("c.example.")
+		_, old := mgr.Matcher().Match("b.example.")
+		return oka && ga == config.GroupForeign && okc && gc == config.GroupCN && !old
+	}, "mixed remote refresh did not take effect")
+	if data, err := os.ReadFile(cachePath); err != nil || string(data) != "a.example foreign\nc.example cn\n" {
+		t.Fatalf("refreshed cache = %q, err=%v", data, err)
+	}
 }
 
 func TestStaleCacheRetriesWithBackoffAndTouchesMtime(t *testing.T) {

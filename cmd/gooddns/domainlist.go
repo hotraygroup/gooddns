@@ -45,7 +45,7 @@ type domainListEntry struct {
 
 type domainListManager struct {
 	entries      []domainListEntry
-	sets         []*domainlist.RuleSet
+	sets         [][]*domainlist.RuleSet
 	ptr          atomic.Pointer[domainlist.Matcher]
 	mu           sync.Mutex
 	client       *http.Client
@@ -62,12 +62,64 @@ func (m *domainListManager) Matcher() *domainlist.Matcher {
 
 type domainFetchResult struct {
 	idx     int
-	rs      *domainlist.RuleSet
+	sets    []*domainlist.RuleSet
 	raw     []byte
 	sum     [32]byte
 	etag    string
 	lastMod string
 	err     error
+}
+
+func domainListLabel(dl config.DomainList) string {
+	if dl.Mixed {
+		return "mixed"
+	}
+	return string(dl.Group)
+}
+
+func ruleSetCount(sets []*domainlist.RuleSet) int {
+	total := 0
+	for _, rs := range sets {
+		total += rs.Len()
+	}
+	return total
+}
+
+func loadDomainListFile(path string, dl config.DomainList) ([]*domainlist.RuleSet, [32]byte, error) {
+	if dl.Mixed {
+		return domainlist.LoadFileMixed(path)
+	}
+	rs, sum, err := domainlist.LoadFile(path, dl.Group)
+	if err != nil {
+		return nil, sum, err
+	}
+	return []*domainlist.RuleSet{rs}, sum, nil
+}
+
+func parseDomainList(raw []byte, dl config.DomainList) ([]*domainlist.RuleSet, error) {
+	if dl.Mixed {
+		return domainlist.ParseMixed(bytes.NewReader(raw))
+	}
+	rs, err := domainlist.Parse(bytes.NewReader(raw), dl.Group)
+	if err != nil {
+		return nil, err
+	}
+	return []*domainlist.RuleSet{rs}, nil
+}
+
+// compile replaces the active matcher from the ordered per-list rule sets.
+// Callers hold m.mu when refreshing; startup loads before the manager is
+// published.
+func (m *domainListManager) compile() {
+	total := 0
+	for _, sets := range m.sets {
+		total += len(sets)
+	}
+	flat := make([]*domainlist.RuleSet, 0, total)
+	for _, sets := range m.sets {
+		flat = append(flat, sets...)
+	}
+	m.ptr.Store(domainlist.Compile(flat...))
 }
 
 func loadDomainLists(ctx context.Context, cfg *config.Config, client *http.Client) (*domainListManager, error) {
@@ -80,7 +132,7 @@ func loadDomainLists(ctx context.Context, cfg *config.Config, client *http.Clien
 	}
 	m := &domainListManager{
 		entries:      make([]domainListEntry, len(lists)),
-		sets:         make([]*domainlist.RuleSet, len(lists)),
+		sets:         make([][]*domainlist.RuleSet, len(lists)),
 		client:       client,
 		retryInitial: domainListRetryInitial,
 		retryMax:     domainListRetryMax,
@@ -94,27 +146,27 @@ func loadDomainLists(ctx context.Context, cfg *config.Config, client *http.Clien
 	for i, dl := range lists {
 		m.entries[i].cfg = dl
 		if dl.URL == "" {
-			rs, sum, err := domainlist.LoadFile(dl.Path, dl.Group)
+			sets, sum, err := loadDomainListFile(dl.Path, dl)
 			if err != nil {
 				return nil, fmt.Errorf("load domain list %s: %w", dl.Path, err)
 			}
-			m.sets[i] = rs
+			m.sets[i] = sets
 			m.entries[i].hash = sum
 			m.entries[i].loaded = true
-			slog.Info("loaded domain list from file", "group", dl.Group, "path", dl.Path, "rules", rs.Len())
+			slog.Info("loaded domain list from file", "group", domainListLabel(dl), "path", dl.Path, "rules", ruleSetCount(sets))
 			continue
 		}
 
 		if dl.CacheFile != "" {
-			rs, sum, err := domainlist.LoadFile(dl.CacheFile, dl.Group)
-			if err == nil && rs.Len() > 0 {
-				m.sets[i] = rs
+			sets, sum, err := loadDomainListFile(dl.CacheFile, dl)
+			if err == nil && ruleSetCount(sets) > 0 {
+				m.sets[i] = sets
 				m.entries[i].hash = sum
 				m.entries[i].loaded = true
 				if info, statErr := os.Stat(dl.CacheFile); statErr == nil && dl.Refresh > 0 && time.Since(info.ModTime()) >= dl.Refresh {
 					m.entries[i].stale = true
 				}
-				slog.Info("loaded domain list from cache", "group", dl.Group, "path", dl.CacheFile, "rules", rs.Len())
+				slog.Info("loaded domain list from cache", "group", domainListLabel(dl), "path", dl.CacheFile, "rules", ruleSetCount(sets))
 				continue
 			}
 			if err == nil {
@@ -122,7 +174,7 @@ func loadDomainLists(ctx context.Context, cfg *config.Config, client *http.Clien
 			}
 			if !errors.Is(err, os.ErrNotExist) {
 				slog.Warn("could not load cached domain list; fetching remote URL",
-					"group", dl.Group, "path", dl.CacheFile, "url", redactURL(dl.URL), "error", err)
+					"group", domainListLabel(dl), "path", dl.CacheFile, "url", redactURL(dl.URL), "error", err)
 			}
 		}
 		pendingRemote = append(pendingRemote, i)
@@ -136,9 +188,9 @@ func loadDomainLists(ctx context.Context, cfg *config.Config, client *http.Clien
 			wg.Add(1)
 			go func(slot, entryIdx int, dl config.DomainList) {
 				defer wg.Done()
-				rs, raw, sum, etag, lastMod, _, err := fetchDomainList(fetchCtx, client, dl, "", "")
+				sets, raw, sum, etag, lastMod, _, err := fetchDomainList(fetchCtx, client, dl, "", "")
 				results[slot] = domainFetchResult{
-					idx: entryIdx, rs: rs, raw: raw, sum: sum,
+					idx: entryIdx, sets: sets, raw: raw, sum: sum,
 					etag: etag, lastMod: lastMod, err: err,
 				}
 			}(k, idx, m.entries[idx].cfg)
@@ -152,31 +204,31 @@ func loadDomainLists(ctx context.Context, cfg *config.Config, client *http.Clien
 
 		for _, res := range results {
 			dl := m.entries[res.idx].cfg
-			if res.err == nil && res.rs != nil && res.rs.Len() > 0 {
+			if res.err == nil && ruleSetCount(res.sets) > 0 {
 				if dl.CacheFile != "" {
 					if err := domainlist.WriteFile(dl.CacheFile, res.raw); err != nil {
 						slog.Warn("could not cache domain list on disk; continuing with in-memory table",
-							"group", dl.Group, "path", dl.CacheFile, "error", err)
+							"group", domainListLabel(dl), "path", dl.CacheFile, "error", err)
 					}
 				}
-				m.sets[res.idx] = res.rs
+				m.sets[res.idx] = res.sets
 				m.entries[res.idx].hash = res.sum
 				m.entries[res.idx].etag = res.etag
 				m.entries[res.idx].lastModified = res.lastMod
 				m.entries[res.idx].loaded = true
-				slog.Info("loaded domain list from remote URL", "group", dl.Group, "url", redactURL(dl.URL), "rules", res.rs.Len())
+				slog.Info("loaded domain list from remote URL", "group", domainListLabel(dl), "url", redactURL(dl.URL), "rules", ruleSetCount(res.sets))
 			} else {
 				slog.Warn("could not load remote domain list at startup; retrying in background",
-					"group", dl.Group, "url", redactURL(dl.URL), "cache_file", dl.CacheFile, "error", res.err)
+					"group", domainListLabel(dl), "url", redactURL(dl.URL), "cache_file", dl.CacheFile, "error", res.err)
 			}
 		}
 	}
 
-	m.ptr.Store(domainlist.Compile(m.sets...))
+	m.compile()
 	return m, nil
 }
 
-func fetchDomainList(ctx context.Context, client *http.Client, dl config.DomainList, etag, lastModified string) (rs *domainlist.RuleSet, raw []byte, sum [32]byte, newETag, newLastMod string, notModified bool, err error) {
+func fetchDomainList(ctx context.Context, client *http.Client, dl config.DomainList, etag, lastModified string) (sets []*domainlist.RuleSet, raw []byte, sum [32]byte, newETag, newLastMod string, notModified bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dl.URL, nil)
 	if err != nil {
 		return nil, nil, [32]byte{}, "", "", false, err
@@ -211,15 +263,15 @@ func fetchDomainList(ctx context.Context, client *http.Client, dl config.DomainL
 		return nil, nil, [32]byte{}, "", "", false, fmt.Errorf("truncated response: got %d of %d bytes", len(raw), resp.ContentLength)
 	}
 
-	rs, err = domainlist.Parse(bytes.NewReader(raw), dl.Group)
+	sets, err = parseDomainList(raw, dl)
 	if err != nil {
 		return nil, nil, [32]byte{}, "", "", false, err
 	}
-	if rs.Len() == 0 {
+	if ruleSetCount(sets) == 0 {
 		return nil, nil, [32]byte{}, "", "", false, errors.New("remote domain list contains no rules")
 	}
 	sum = sha256.Sum256(raw)
-	return rs, raw, sum, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), false, nil
+	return sets, raw, sum, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), false, nil
 }
 
 func (m *domainListManager) Refresh(ctx context.Context) {
@@ -289,7 +341,7 @@ func (m *domainListManager) refreshEntry(ctx context.Context, i int) {
 		}
 
 		if dl.URL == "" {
-			rs, sum, err := domainlist.LoadFile(dl.Path, dl.Group)
+			sets, sum, err := loadDomainListFile(dl.Path, dl)
 			if err != nil {
 				slog.Warn("failed to reload domain list file; keeping the current rules",
 					"path", dl.Path, "error", err)
@@ -299,11 +351,11 @@ func (m *domainListManager) refreshEntry(ctx context.Context, i int) {
 				continue
 			}
 			m.mu.Lock()
-			m.sets[i] = rs
-			m.ptr.Store(domainlist.Compile(m.sets...))
+			m.sets[i] = sets
+			m.compile()
 			m.mu.Unlock()
 			entry.hash = sum
-			slog.Info("domain list file reloaded", "group", dl.Group, "path", dl.Path, "rules", rs.Len())
+			slog.Info("domain list file reloaded", "group", domainListLabel(dl), "path", dl.Path, "rules", ruleSetCount(sets))
 			continue
 		}
 
@@ -312,7 +364,7 @@ func (m *domainListManager) refreshEntry(ctx context.Context, i int) {
 			etag, lastMod = entry.etag, entry.lastModified
 		}
 		fetchCtx, cancel := context.WithTimeout(ctx, domainListFetchTimeout)
-		rs, raw, sum, newETag, newLastMod, notMod, err := fetchDomainList(fetchCtx, m.client, dl, etag, lastMod)
+		sets, raw, sum, newETag, newLastMod, notMod, err := fetchDomainList(fetchCtx, m.client, dl, etag, lastMod)
 		cancel()
 
 		if notMod {
@@ -322,12 +374,12 @@ func (m *domainListManager) refreshEntry(ctx context.Context, i int) {
 			}
 			entry.stale = false
 			backoff = initialBackoff
-			slog.Debug("remote domain list not modified", "group", dl.Group, "url", redactURL(dl.URL))
+			slog.Debug("remote domain list not modified", "group", domainListLabel(dl), "url", redactURL(dl.URL))
 			continue
 		}
 		if err != nil {
 			slog.Warn("failed to refresh remote domain list; keeping the current rules",
-				"group", dl.Group, "url", redactURL(dl.URL), "error", err)
+				"group", domainListLabel(dl), "url", redactURL(dl.URL), "error", err)
 			if !entry.loaded || entry.stale {
 				backoff *= 2
 				if backoff > retryCap {
@@ -347,21 +399,21 @@ func (m *domainListManager) refreshEntry(ctx context.Context, i int) {
 				now := time.Now()
 				_ = os.Chtimes(dl.CacheFile, now, now)
 			}
-			slog.Debug("remote domain list unchanged", "group", dl.Group, "url", redactURL(dl.URL))
+			slog.Debug("remote domain list unchanged", "group", domainListLabel(dl), "url", redactURL(dl.URL))
 			continue
 		}
 		if dl.CacheFile != "" {
 			if err := domainlist.WriteFile(dl.CacheFile, raw); err != nil {
 				slog.Warn("failed to write refreshed domain list cache",
-					"group", dl.Group, "path", dl.CacheFile, "error", err)
+					"group", domainListLabel(dl), "path", dl.CacheFile, "error", err)
 			}
 		}
 		m.mu.Lock()
-		m.sets[i] = rs
-		m.ptr.Store(domainlist.Compile(m.sets...))
+		m.sets[i] = sets
+		m.compile()
 		m.mu.Unlock()
 		entry.hash = sum
 		entry.loaded = true
-		slog.Info("remote domain list refreshed", "group", dl.Group, "url", redactURL(dl.URL), "rules", rs.Len())
+		slog.Info("remote domain list refreshed", "group", domainListLabel(dl), "url", redactURL(dl.URL), "rules", ruleSetCount(sets))
 	}
 }
