@@ -48,11 +48,13 @@ type Upstream struct {
 	DropIPv6 bool
 }
 
-// DomainList is one configured domain routing list bound to a group ("cn" or
-// "foreign"). Either Path (a local file) or URL (an http/https resource,
-// cached on disk at CacheFile) is set.
+// DomainList is one configured domain routing list. A regular list is bound to
+// a single group ("cn" or "foreign"). A mixed list (Mixed=true, Group empty)
+// reads the group from each rule line. Either Path (a local file) or URL (an
+// http/https resource, cached on disk at CacheFile) is set.
 type DomainList struct {
 	Group     Group
+	Mixed     bool
 	Path      string
 	URL       string
 	CacheFile string
@@ -217,8 +219,12 @@ func (p *parser) applyDefaults() {
 				c.DomainLists[i].Refresh = defaultChnrouteRefresh
 			}
 			if c.DomainLists[i].CacheFile == "" {
-				sum := sha256.Sum256([]byte(string(c.DomainLists[i].Group) + "\x00" + c.DomainLists[i].URL))
-				c.DomainLists[i].CacheFile = filepath.Join(filepath.Dir(c.ChnrouteFile), fmt.Sprintf("domain-list-%s-%x.txt", c.DomainLists[i].Group, sum[:6]))
+				label := string(c.DomainLists[i].Group)
+				if c.DomainLists[i].Mixed {
+					label = "mixed"
+				}
+				sum := sha256.Sum256([]byte(label + "\x00" + c.DomainLists[i].URL))
+				c.DomainLists[i].CacheFile = filepath.Join(filepath.Dir(c.ChnrouteFile), fmt.Sprintf("domain-list-%s-%x.txt", label, sum[:6]))
 			}
 		}
 	}
@@ -422,13 +428,18 @@ func (p *parser) parseServer(fields []string) error {
 
 func (p *parser) parseDomainList(fields []string) error {
 	if len(fields) < 3 {
-		return errors.New(`domain-list: want "domain-list <cn|foreign> <path-or-url> [-file <cache-path>] [-refresh <duration>]"`)
+		return errors.New(`domain-list: want "domain-list <cn|foreign|mixed> <path-or-url> [-file <cache-path>] [-refresh <duration>]"`)
 	}
-	group, err := parseGroup(fields[1])
-	if err != nil {
-		return fmt.Errorf("domain-list: %w", err)
+	dl := DomainList{}
+	if fields[1] == "mixed" {
+		dl.Mixed = true
+	} else {
+		group, err := parseGroup(fields[1])
+		if err != nil {
+			return fmt.Errorf("domain-list: %w", err)
+		}
+		dl.Group = group
 	}
-	dl := DomainList{Group: group}
 	target := fields[2]
 	if strings.Contains(target, "://") {
 		if err := validateHTTPURL(target); err != nil {
@@ -629,7 +640,11 @@ func (c *Config) Validate() error {
 	seenCache := make(map[string]struct{}, len(c.DomainLists))
 	localPaths := make(map[string]struct{}, len(c.DomainLists))
 	for i, dl := range c.DomainLists {
-		if _, err := parseGroup(string(dl.Group)); err != nil {
+		if dl.Mixed {
+			if dl.Group != "" {
+				return fmt.Errorf("config: domain-list %d: mixed list must not set a group", i)
+			}
+		} else if _, err := parseGroup(string(dl.Group)); err != nil {
 			return fmt.Errorf("config: domain-list %d: %w", i, err)
 		}
 		hasPath := dl.Path != ""

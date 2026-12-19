@@ -487,6 +487,83 @@ domain-list foreign https://example.com/proxy.txt -file /var/cache/gooddns/proxy
 	}
 }
 
+func TestParseDomainListMixed(t *testing.T) {
+	c, err := Parse(strings.NewReader(`
+chnroute-file /var/cache/gooddns/china_ip.txt
+domain-list mixed /etc/gooddns/custom.txt
+domain-list mixed /etc/gooddns/custom-watch.txt -refresh 10m
+domain-list mixed https://example.com/custom.txt
+domain-list mixed https://example.com/custom2.txt -file /var/cache/gooddns/custom2.txt -refresh 6h
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(c.DomainLists) != 4 {
+		t.Fatalf("DomainLists = %d, want 4", len(c.DomainLists))
+	}
+	localStatic := c.DomainLists[0]
+	if !localStatic.Mixed || localStatic.Group != "" || localStatic.Path != "/etc/gooddns/custom.txt" || localStatic.URL != "" || localStatic.CacheFile != "" || localStatic.Refresh != 0 {
+		t.Errorf("localStatic = %+v", localStatic)
+	}
+	localWatch := c.DomainLists[1]
+	if !localWatch.Mixed || localWatch.Group != "" || localWatch.Path != "/etc/gooddns/custom-watch.txt" || localWatch.Refresh != 10*time.Minute {
+		t.Errorf("localWatch = %+v", localWatch)
+	}
+	remoteDefault := c.DomainLists[2]
+	if !remoteDefault.Mixed || remoteDefault.URL != "https://example.com/custom.txt" || remoteDefault.Refresh != defaultChnrouteRefresh {
+		t.Errorf("remoteDefault = %+v", remoteDefault)
+	}
+	if filepath.Dir(remoteDefault.CacheFile) != "/var/cache/gooddns" || !strings.HasPrefix(filepath.Base(remoteDefault.CacheFile), "domain-list-mixed-") {
+		t.Errorf("remoteDefault.CacheFile = %q, want domain-list-mixed-* under /var/cache/gooddns", remoteDefault.CacheFile)
+	}
+	remoteCustom := c.DomainLists[3]
+	if !remoteCustom.Mixed || remoteCustom.CacheFile != "/var/cache/gooddns/custom2.txt" || remoteCustom.Refresh != 6*time.Hour {
+		t.Errorf("remoteCustom = %+v", remoteCustom)
+	}
+}
+
+func TestParseDomainListMixedRejectsInvalidSyntax(t *testing.T) {
+	cases := []string{
+		"domain-list mixed\n",
+		"domain-list mixed /etc/gooddns/custom.txt -file /var/lib/gooddns/cache.txt\n",
+		"domain-list mixed ftp://example.com/custom.txt\n",
+		"domain-list mixed file:///etc/passwd\n",
+		"domain-list mixed https://example.com/custom.txt -refresh 500ms\n",
+		"domain-list mixed https://example.com/custom.txt -refresh 1m -refresh 2m\n",
+		"domain-list mixed https://example.com/custom.txt -bogus\n",
+	}
+	for _, in := range cases {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("Parse(%q) expected error, got nil", strings.TrimSpace(in))
+		}
+	}
+}
+
+func TestValidateDomainListMixed(t *testing.T) {
+	base := func(lists []DomainList) *Config {
+		return &Config{
+			Upstreams: []Upstream{
+				{Addr: "223.5.5.5:53", Group: GroupCN},
+				{Addr: "8.8.8.8:53", Group: GroupForeign},
+			},
+			ChnrouteFile:    "/var/lib/gooddns/china_ip.txt",
+			ChnrouteRefresh: time.Hour,
+			UpstreamTimeout: time.Second,
+			MaxInflight:     16,
+			DomainLists:     lists,
+		}
+	}
+	if err := base([]DomainList{{Mixed: true, Path: "/etc/gooddns/custom.txt"}}).Validate(); err != nil {
+		t.Errorf("Validate rejected a valid mixed local list: %v", err)
+	}
+	if err := base([]DomainList{{Mixed: true, URL: "https://example.com/custom.txt"}}).Validate(); err != nil {
+		t.Errorf("Validate rejected a valid mixed remote list: %v", err)
+	}
+	if err := base([]DomainList{{Mixed: true, Group: GroupCN, Path: "/etc/gooddns/custom.txt"}}).Validate(); err == nil {
+		t.Error("Validate accepted mixed list with a fixed Group")
+	}
+}
+
 func TestParseDomainListRejectsInvalidSyntax(t *testing.T) {
 	cases := []string{
 		"domain-list\n",
