@@ -6,7 +6,7 @@ gooddns 是一个用 Go 编写的精简版 SmartDNS 转发器。它并发查询�
 
 - 多个上游 DNS 固定分为 `cn` 与 `foreign` 两组；每组内部并发竞速。
 - 并发查询两组，根据 APNIC 中国 IPv4 网段判断采用哪组结果；一组失败时使用另一组的成功结果。
-- 支持通过 `domain-list` 指定本地文件或远程 URL，命中列表的域名强制仅走 `cn` 或 `foreign` 组解析（支持 `domain:`、`full:`、`keyword:`、`regexp:`，兼容 `v2ray-rules-dat`）；返回 IPv4 仍按 APNIC 中国 IP 段写入对应 nftables set。
+- 支持通过 `domain-list` 指定本地文件或远程 URL，命中列表的域名强制仅走 `cn` 或 `foreign` 组解析（支持 `domain:`、`full:`、`keyword:`、`regexp:`，兼容 `v2ray-rules-dat`）；也支持 `domain-list mixed` 单文件逐行写 `<规则> <cn|foreign>`（如 `acb.com cn`、`bcd.com foreign`）。返回 IPv4 仍按 APNIC 中国 IP 段写入对应 nftables set。
 - 支持 UDP 与 TCP 客户端连接，以及上游 UDP 查询失败或截断时回退到 TCP。
 - 支持 A 记录答案缓存、客户端 EDNS0 缓冲限制和 UDP 截断。
 - AAAA、HTTPS、SVCB 严格跟随同一域名的 IPv4 路由：IPv4 选中 `cn` 就只查 `cn`，选中 `foreign`（或没有可用的中国结论）就只查 `foreign`，**不回退也不向另一组发包（防止 DNS 泄漏）**。目标组返回 NODATA、NXDOMAIN 时直接保留；查询失败时直接返回 `SERVFAIL`。首次 AAAA 查询会先向 `cn` 组探测一次 A 记录确定路由（等待上限 `min(upstream-timeout/2, 500ms)`），结论按域名缓存，受 `cache-max-ttl` 约束。
@@ -35,7 +35,7 @@ go build -o gooddns ./cmd/gooddns
 | `bind <host:port>` | UDP 监听地址，可重复；默认 `[::]:53` |
 | `bind-tcp <host:port>` | TCP 监听地址，可重复；默认 `[::]:53` |
 | `server <ip[:port]> [-group cn\|foreign] [-drop-ipv6]` | 上游 DNS，可重复；未指定组时默认为 `foreign`；`cn` 与 `foreign` 都至少需要一个上游。`-drop-ipv6` 标记该上游不提供 IPv6 端点：类 IN 的 AAAA 查询不会发给它；它对其他类型查询的应答中，AAAA 记录与 HTTPS/SVCB 的 `ipv6hint` 会被剥离。类 IN 的 A 查询完全不受影响。AAAA/HTTPS/SVCB 的目标组由同一域名的 A 记录路由严格决定，详见下文「IPv6 选路」 |
-| `domain-list <cn\|foreign> <path\|url> [-file <path>] [-refresh <duration>]` | 域名分流列表，可重复；命中域名强制仅走指定组解析、不回退。`path` 为本地文件（可选 `-refresh` 定时重载）；`url` 为 `http`/`https` 地址，支持 `-file` 指定本地缓存路径（默认位于 `chnroute-file` 同目录）与 `-refresh`（默认 `24h`，最小 `1s`）。详见下文「域名列表分流」 |
+| `domain-list <cn\|foreign\|mixed> <path\|url> [-file <path>] [-refresh <duration>]` | 域名分流列表，可重复；命中域名强制仅走指定组解析、不回退。`cn`/`foreign` 把整个列表绑定到该组；`mixed` 从每行末尾的 `cn`/`foreign` 读取线路（如 `acb.com cn`）。`path` 为本地文件（可选 `-refresh` 定时重载）；`url` 为 `http`/`https` 地址，支持 `-file` 指定本地缓存路径（默认位于 `chnroute-file` 同目录）与 `-refresh`（默认 `24h`，最小 `1s`）。详见下文「域名列表分流」 |
 | `nftset cn #4:<family>#<table>#<set>` | 中国 IP 的 nftables 目标；可省略 |
 | `nftset foreign #4:<family>#<table>#<set>` | 非中国 IP 的 nftables 目标；可省略 |
 | `chnroute-file <path>` | 中国 IP 前缀本地文件；默认 `/var/lib/gooddns/china_ip.txt`。若使用符号链接，请直接配置真实文件：刷新会替换链接本身而非写入其目标 |
@@ -64,6 +64,10 @@ server 8.8.8.8 -group foreign
 # domain-list cn /etc/gooddns/direct-list.txt
 # domain-list foreign https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/gfw.txt \
 #   -file /var/lib/gooddns/gfw.txt -refresh 24h
+# 单文件逐行指定线路：文件每行写 "<规则> <cn|foreign>"，例如：
+#   acb.com cn
+#   bcd.com foreign
+# domain-list mixed /etc/gooddns/custom-domains.txt -refresh 1h
 
 nftset cn #4:inet#gooddns#cn_v4
 nftset foreign #4:inet#gooddns#foreign_v4
@@ -121,13 +125,35 @@ AAAA、HTTPS、SVCB 不参与中国/非中国地址判定，但它们**严格跟
 
 可通过多条 `domain-list` 指令为 `cn` 或 `foreign` 指定域名列表（支持本地文件路径与 `http://` / `https://` 远程地址），直接兼容 `Loyalsoldier/v2ray-rules-dat` 中的 `gfw.txt`、`direct-list.txt`、`proxy-list.txt` 等纯文本列表。
 
+如果希望**同一个自定义列表文件里逐行指定线路**，使用 `domain-list mixed <path|url> [-file ...] [-refresh ...]`，每行格式为 `<规则> <cn|foreign>`：
+
+```conf
+# gooddns.conf
+domain-list mixed /etc/gooddns/custom-domains.txt -refresh 1h
+```
+
+```text
+# /etc/gooddns/custom-domains.txt
+acb.com cn
+bcd.com foreign
+full:only.acb.com foreign
+keyword:corp-wifi foreign
+regexp:^ads[0-9]+\.example\.net$ cn
+```
+
+- 每条规则行最后一个空白分隔字段必须是 `cn` 或 `foreign`；规则前缀仍支持 `domain:`、`full:`、`keyword:`、`regexp:`。
+- `regexp:` 行的 pattern 可以包含空格和 `#`（`#` 不当作注释），但最后一个空白分隔字段始终被当作组名，所以 pattern 不能以 ` cn` / ` foreign` 结尾；`regexp:` 行不支持行内 `#` 注释。
+- 非 `regexp:` 行支持行内 `#` 注释；空行、`#` 整行注释与 UTF-8 BOM 同现有格式。
+- 同一 `mixed` 文件中同优先级的重复或冲突规则以**靠后的行**为准；跨多条 `domain-list` 指令仍以配置中靠后的指令优先。
+- `mixed` 列表的本地/URL 加载、`-file`/`-refresh`、缓存、ETag、失败保留旧规则与重载失效行为与现有 `domain-list` 完全一致；远程默认缓存文件名使用 `domain-list-mixed-<hash>.txt`。
+
 - **规则语法**：
   - 裸域名（`a.com`、`*.a.com`、`.a.com`、`a.com.`）或 `domain:<host>`（含 `domain:*.a.com`）：包含/后缀匹配域名自身及所有子域名（例如规则 `a.com` 或 `*.a.com` 会同时匹配 `a.com`、`x.a.com`、`y.a.com`）。
   - `full:<host>`：仅精确匹配该域名，不匹配子域名（不接受 `*.` 或前导 `.`）。
   - `keyword:<substr>`：子串匹配（不区分大小写）。
   - `regexp:<pattern>`：Go RE2 正则匹配（对去除末尾点号的小写域名执行匹配；模式中的大写转义如 `\D`、`\W` 会保持原样）。
-  - 解析阶段自动对同列表内重复规则去重；支持空行、UTF-8 BOM、`#` 整行注释，以及非 `regexp:` 行的行内 `#` 注释；格式错误或 HTTP 返回错误页会被拒绝加载，避免污染现有规则。
-- **匹配优先级**：`full:` 精确匹配 > 最长 `domain:` / 裸域名后缀 > `keyword:` > `regexp:`。同一优先级发生冲突时，配置文件中**靠后**的 `domain-list` 指令（以及靠后的关键字/正则）优先，可用于覆盖上游通用列表。
+  - 解析阶段自动对同列表同组内重复规则去重（`mixed` 文件中跨组重复规则按靠后行覆盖）；支持空行、UTF-8 BOM、`#` 整行注释，以及非 `regexp:` 行的行内 `#` 注释；格式错误或 HTTP 返回错误页会被拒绝加载，避免污染现有规则。
+- **匹配优先级**：`full:` 精确匹配 > 最长 `domain:` / 裸域名后缀 > `keyword:` > `regexp:`。同一优先级发生冲突时，配置文件中**靠后**的 `domain-list` 指令（以及靠后的关键字/正则）优先，可用于覆盖上游通用列表；`mixed` 文件内同优先级的后续行优先。
 - **解析与 nftables 行为**：命中列表的域名对所有查询类型（包括 `IN A`、`IN AAAA`、`IN HTTPS`、`IN SVCB`、`TXT`、`MX`、`ANY` 等）严格只查询目标组，不并发查询也不回退到另一组，且不触发 IPv4 路由探测；若目标组所有上游均带 `-drop-ipv6`，`IN AAAA` 直接返回合成 NODATA（带 SOA）且不发包。最终返回的 IPv4 地址仍依据 APNIC 中国 IPv4 网段表归类写入 `nftset cn` 或 `nftset foreign`。
 - **本地缓存与刷新**：
   - 本地列表启动时必须存在且合法，配置 `-refresh` 后按周期热重载；远程列表优先从 `-file`（默认存放在 `chnroute-file` 同目录）加载本地缓存以便离线秒级启动，超过 `-refresh`（默认 `24h`）则在后台异步更新（若异步更新失败按指数退避重试；返回 `304` 或内容一致时更新缓存文件时间戳，避免下次重启重复判过期）。
