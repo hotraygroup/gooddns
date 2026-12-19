@@ -210,6 +210,67 @@ func TestDomainListNFTSetStillUsesAPNICClassification(t *testing.T) {
 	}
 }
 
+func TestDomainListMixedForcesPerLineGroups(t *testing.T) {
+	cn := newScriptedUpstream(t, map[uint16][]string{
+		dns.TypeA:     {"acb.test. 60 IN A 1.2.3.4"},
+		dns.TypeAAAA:  {"acb.test. 60 IN AAAA 2400::1"},
+		dns.TypeHTTPS: {"acb.test. 60 IN HTTPS 1 . ipv4hint=1.2.3.4"},
+		dns.TypeSVCB:  {"acb.test. 60 IN SVCB 1 svc.acb.test. ipv4hint=1.2.3.4"},
+		dns.TypeTXT:   {`acb.test. 60 IN TXT "from-cn"`},
+	})
+	foreign := newScriptedUpstream(t, map[uint16][]string{
+		dns.TypeA:     {"bcd.test. 60 IN A 8.8.8.8"},
+		dns.TypeAAAA:  {"bcd.test. 60 IN AAAA 2606::1"},
+		dns.TypeHTTPS: {"bcd.test. 60 IN HTTPS 1 . ipv4hint=8.8.8.8"},
+		dns.TypeSVCB:  {"bcd.test. 60 IN SVCB 1 svc.bcd.test. ipv4hint=8.8.8.8"},
+		dns.TypeTXT:   {`bcd.test. 60 IN TXT "from-foreign"`},
+	})
+	sets, err := domainlist.ParseMixed(strings.NewReader("acb.test cn\nbcd.test foreign\n"))
+	if err != nil {
+		t.Fatalf("ParseMixed: %v", err)
+	}
+	matcher := domainlist.Compile(sets...)
+	s := New(Options{
+		UpstreamTimeout: time.Second,
+		CacheMaxTTL:     time.Minute,
+		DomainList:      func() *domainlist.Matcher { return matcher },
+	}, cn.group(t), foreign.group(t), func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), nftset.NewWriter(nil, nil))
+
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB, dns.TypeTXT} {
+		resp := s.Handle(requestForName("acb.test.", qtype))
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("acb %s response = %v, want one answer", dns.TypeToString[qtype], resp)
+		}
+	}
+	if got := cn.count(dns.TypeA); got != 1 {
+		t.Fatalf("cn A probes/count = %d, want exactly the forced A query (no IPv4 probe on IPv6 queries)", got)
+	}
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB, dns.TypeTXT} {
+		if got := cn.count(qtype); got != 1 {
+			t.Fatalf("cn %s count = %d, want 1 for acb-only rules", dns.TypeToString[qtype], got)
+		}
+		if got := foreign.count(qtype); got != 0 {
+			t.Fatalf("foreign %s count = %d, want 0 for acb cn rule", dns.TypeToString[qtype], got)
+		}
+	}
+
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB, dns.TypeTXT} {
+		resp := s.Handle(requestForName("bcd.test.", qtype))
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("bcd %s response = %v, want one answer", dns.TypeToString[qtype], resp)
+		}
+		if got := foreign.count(qtype); got != 1 {
+			t.Fatalf("foreign %s count = %d, want 1 for bcd-only rules", dns.TypeToString[qtype], got)
+		}
+		if got := cn.count(qtype); got != 1 {
+			t.Fatalf("cn %s count = %d, want no extra query for bcd foreign rule", dns.TypeToString[qtype], got)
+		}
+	}
+	if got := cn.count(dns.TypeA); got != 1 {
+		t.Fatalf("cn received A probe for bcd foreign-forced rule: count=%d", got)
+	}
+}
+
 func TestDomainListForcesIPv6HTTPSAndPassthrough(t *testing.T) {
 	t.Run("foreign forced skips cn and honors NODATA and SERVFAIL", func(t *testing.T) {
 		cn := newScriptedUpstream(t, map[uint16][]string{
