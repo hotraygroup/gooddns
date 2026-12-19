@@ -291,17 +291,18 @@ func ParseMixed(r io.Reader) ([]*RuleSet, error) {
 			sets = append(sets, current)
 			seen = newRuleSeen()
 		}
-		if strings.HasPrefix(rule, "regexp:") {
-			pat := strings.TrimSpace(strings.TrimPrefix(rule, "regexp:"))
-			if _, dup := seen.regexp[pat]; !dup && pat != "" {
-				regexpCount++
-				if regexpCount > maxRegexpsPerSet {
-					return nil, fmt.Errorf("line %d: too many regexp rules (max %d)", lineNo, maxRegexpsPerSet)
-				}
-			}
-		}
+		beforeRegexps := len(current.regexps)
 		if err := current.addRuleLine(rule, lineNo, seen); err != nil {
 			return nil, err
+		}
+		// Enforce the regexp cap across all blocks only after the line itself
+		// validated and compiled, so an invalid pattern reports its real error
+		// rather than a misleading cap error.
+		if len(current.regexps) > beforeRegexps {
+			regexpCount++
+			if regexpCount > maxRegexpsPerSet {
+				return nil, fmt.Errorf("line %d: too many regexp rules (max %d)", lineNo, maxRegexpsPerSet)
+			}
 		}
 	}
 	if err := sc.Err(); err != nil {

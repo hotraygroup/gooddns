@@ -271,6 +271,63 @@ func TestDomainListMixedForcesPerLineGroups(t *testing.T) {
 	}
 }
 
+func TestDomainListMixedNFTSetStillUsesAPNICClassification(t *testing.T) {
+	sets, err := domainlist.ParseMixed(strings.NewReader("cn-side.test cn\nforeign-side.test foreign\n"))
+	if err != nil {
+		t.Fatalf("ParseMixed: %v", err)
+	}
+	matcher := domainlist.Compile(sets...)
+	record := func(name, ip string, watchCN bool) []string {
+		t.Helper()
+		cn, _ := fakeGroup(t, fmt.Sprintf("%s 60 IN A %s", name, ip))
+		foreign, _ := fakeGroup(t, fmt.Sprintf("%s 60 IN A %s", name, ip))
+		var cnCfg, foreignCfg *config.NftSet
+		if watchCN {
+			cnCfg = &config.NftSet{Family: "inet", Table: "t", Set: "cn_v4"}
+		} else {
+			foreignCfg = &config.NftSet{Family: "inet", Table: "t", Set: "foreign_v4"}
+		}
+		writer := nftset.NewWriter(cnCfg, foreignCfg)
+		var mu sync.Mutex
+		var recorded []string
+		writer.SetWriteFunc(func(ips []net.IP) error {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, ip := range ips {
+				recorded = append(recorded, ip.String())
+			}
+			return nil
+		})
+		s := New(Options{
+			UpstreamTimeout: time.Second,
+			CacheMaxTTL:     time.Minute,
+			DomainList:      func() *domainlist.Matcher { return matcher },
+		}, cn, foreign, func() *chnroute.Set { return chinaSet(t) }, cache.New(8, time.Minute), writer)
+		resp := s.Handle(requestForName(name, dns.TypeA))
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("%s response = %v, want one A", name, resp)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return recorded
+	}
+
+	// Forced cn but non-China IP: still classified into foreign_v4 by APNIC.
+	if got := record("cn-side.test.", "8.8.8.8", false); len(got) != 1 || got[0] != "8.8.8.8" {
+		t.Fatalf("foreign_v4 writes for forced cn non-China IP = %v, want [8.8.8.8]", got)
+	}
+	if got := record("cn-side.test.", "8.8.8.8", true); len(got) != 0 {
+		t.Fatalf("cn_v4 writes for forced cn non-China IP = %v, want none", got)
+	}
+	// Forced foreign but China IP: still classified into cn_v4 by APNIC.
+	if got := record("foreign-side.test.", "1.2.3.4", true); len(got) != 1 || got[0] != "1.2.3.4" {
+		t.Fatalf("cn_v4 writes for forced foreign China IP = %v, want [1.2.3.4]", got)
+	}
+	if got := record("foreign-side.test.", "1.2.3.4", false); len(got) != 0 {
+		t.Fatalf("foreign_v4 writes for forced foreign China IP = %v, want none", got)
+	}
+}
+
 func TestDomainListForcesIPv6HTTPSAndPassthrough(t *testing.T) {
 	t.Run("foreign forced skips cn and honors NODATA and SERVFAIL", func(t *testing.T) {
 		cn := newScriptedUpstream(t, map[uint16][]string{

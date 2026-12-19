@@ -528,6 +528,25 @@ func TestParseMixedCapsRegexpRulesAcrossBlocks(t *testing.T) {
 	}
 }
 
+func TestParseMixedValidatesRegexpBeforeTotalCap(t *testing.T) {
+	var many strings.Builder
+	for i := 0; i < maxRegexpsPerSet; i++ {
+		group := "cn"
+		if i%2 == 1 {
+			group = "foreign"
+		}
+		fmt.Fprintf(&many, "regexp:^a%d$ %s\n", i, group)
+	}
+	many.WriteString("regexp:[unclosed cn\n")
+	_, err := ParseMixed(strings.NewReader(many.String()))
+	if err == nil {
+		t.Fatal("expected error for invalid regexp at the cap boundary")
+	}
+	if !strings.Contains(err.Error(), "invalid regexp") || !strings.Contains(err.Error(), "line 10001") {
+		t.Fatalf("error = %v, want invalid regexp at line 10001", err)
+	}
+}
+
 func TestParseMixedEmptyAndLoadFileMixed(t *testing.T) {
 	empty, err := ParseMixed(strings.NewReader("# only comments\n\n"))
 	if err != nil {
