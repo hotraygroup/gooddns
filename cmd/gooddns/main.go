@@ -273,6 +273,7 @@ func fetchAPNIC(ctx context.Context) (*chnroute.Set, error) {
 	if err != nil {
 		return nil, err
 	}
+	request.Header.Set("User-Agent", "gooddns/"+version)
 	client := &http.Client{Timeout: 30 * time.Second}
 	response, err := client.Do(request)
 	if err != nil {

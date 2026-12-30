@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,12 @@ import (
 	"gooddns/internal/chnroute"
 	"gooddns/internal/config"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 func TestRunHelpSucceeds(t *testing.T) {
 	if err := run([]string{"-h"}, io.Discard); err != nil {
@@ -95,6 +102,45 @@ func TestLoadFirstChinaFileSkipsEmptyCandidate(t *testing.T) {
 	}
 	if set.Len() == 0 || !set.IsChina(net.ParseIP("1.2.3.4")) {
 		t.Fatal("loaded set is not usable")
+	}
+}
+
+// APNIC rate-limits Go's default "Go-http-client/1.1" User-Agent with HTTP 429,
+// so every scheduled China IP refresh failed and the table on disk stayed
+// stale. fetchAPNIC must identify itself with a non-default User-Agent.
+func TestFetchAPNICIdentifiesItselfToAvoidRateLimit(t *testing.T) {
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+
+	var gotUA string
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotUA = req.Header.Get("User-Agent")
+		wireUA := gotUA
+		if wireUA == "" {
+			wireUA = "Go-http-client/1.1"
+		}
+		status, statusText, body := http.StatusOK, "200 OK", "apnic|CN|ipv4|1.0.0.0|256|20110414|allocated\n"
+		if wireUA == "Go-http-client/1.1" {
+			status, statusText, body = http.StatusTooManyRequests, "429 Too Many Requests", "Too Many Requests\n"
+		}
+		return &http.Response{
+			StatusCode: status,
+			Status:     statusText,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	})
+
+	set, err := fetchAPNIC(context.Background())
+	if err != nil {
+		t.Fatalf("fetchAPNIC() = %v (User-Agent sent: %q)", err, gotUA)
+	}
+	if want := "gooddns/" + version; gotUA != want {
+		t.Fatalf("User-Agent = %q, want %q", gotUA, want)
+	}
+	if !set.IsChina(net.ParseIP("1.0.0.1")) {
+		t.Fatal("fetched set does not contain 1.0.0.1")
 	}
 }
 
